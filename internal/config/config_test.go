@@ -1,0 +1,91 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const minimal = `
+[[watch]]
+id = "rolling-r0"
+slug = "rolling_guard"
+side = "sell"
+target_platinum = 15
+rank = 0
+interval = "75s"
+cooldown = "0s"
+crossplay = false
+`
+
+func TestLoad(t *testing.T) {
+	path := write(t, minimal+`
+[[watch]]
+id = "torid"
+slug = "torid"
+side = "buy"
+target_platinum = 25
+enabled = false
+`)
+	c, rules, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.HTTP.MaxRetries != 3 || c.Database.RetentionDays != 90 || c.Database.Path != filepath.Join(filepath.Dir(path), "formawatch.db") {
+		t.Fatalf("unexpected defaults: %+v", c)
+	}
+	rolling := rules[0]
+	if rolling.Rank == nil || *rolling.Rank != 0 || rolling.Crossplay || rolling.Interval != 75*time.Second || rolling.Cooldown != 0 {
+		t.Fatalf("unexpected rule: %+v", rolling)
+	}
+	if rules[1].Enabled || rules[1].Rank != nil || !rules[1].Crossplay || rules[1].Status != "ingame" {
+		t.Fatalf("unexpected rule: %+v", rules[1])
+	}
+}
+
+func TestInvalid(t *testing.T) {
+	for _, tc := range []struct{ name, text, want string }{
+		{"unknown", "[telegram]\ntoken='keep-this-private'\n" + minimal, "unknown TOML"},
+		{"bad duration", strings.Replace(minimal, "75s", "quickly", 1), "line"},
+		{"duplicate", minimal + minimal, "duplicate id"},
+		{"bad slug", strings.Replace(minimal, "rolling_guard", "../foo", 1), "id and slug"},
+		{"bad rate", "[market]\nrequests_per_second=4.0\n" + minimal, "0.01–3"},
+		{"bad price", strings.Replace(minimal, "15", "0", 1), "target_platinum"},
+		{"offline top", minimal + "\norder_source='top'\nseller_status='offline'", "requires order_source=all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := Load(write(t, tc.text))
+			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "keep-this-private") {
+				t.Fatalf("unexpected result: %v", err)
+			}
+		})
+	}
+}
+
+func TestCredentials(t *testing.T) {
+	token := write(t, "123:example_bOt\n")
+	chat := write(t, "-100123\n")
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("FORMAWATCH_TELEGRAM_TOKEN_FILE", token)
+	t.Setenv("FORMAWATCH_TELEGRAM_CHAT_ID_FILE", chat)
+	if got, recipient, err := Credentials(); err != nil || got != "123:example_bOt" || recipient != "-100123" {
+		t.Fatalf("credential file parsing failed: %v", err)
+	}
+	if err := os.Chmod(token, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Credentials(); err == nil {
+		t.Fatal("accepted public token file")
+	}
+}
+
+func write(t *testing.T, text string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "formawatch.toml")
+	if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}

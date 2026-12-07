@@ -1,0 +1,8 @@
+/formawatch
+/formawatch.toml
+/dist/
+/credentials/
+/.env
+/*.db
+/*.db-*
+/*.db.lock

@@ -1,0 +1,26 @@
+version: 2
+project_name: formawatch
+builds:
+  - id: formawatch
+    main: ./cmd/formawatch
+    binary: formawatch
+    env:
+      - CGO_ENABLED=0
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath, -mod=readonly]
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}} -X main.date={{.Date}}
+archives:
+  - formats: [tar.gz]
+    files:
+      - README.md
+      - LICENSE
+      - CHANGELOG.md
+      - formawatch.example.toml
+      - deploy/formawatch.service
+      - deploy/formawatch.sysusers.conf
+checksum:
+  name_template: checksums.txt
+changelog:
+  disable: true

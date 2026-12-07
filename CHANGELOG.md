@@ -1,0 +1,23 @@
+# Changelog
+
+## v0.1.0 · 2026-12-07
+
+- 新增 Linux Go 守护进程、TOML 配置校验、单次检查、诊断、版本信息和预演。
+- 支持多个 Warframe Market API v2 规则、全量可见订单和 Top 订单、双向阈值、挂牌统计、缓存、限流和低频故障恢复。
+- 新增 SQLite WAL 版本化迁移、挂牌快照、任务运行状态和持久化 Telegram 通知队列。
+- 新增 systemd 非 root 部署和 Credentials、GitHub Actions、GoReleaser 与 Linux AMD64/ARM64 构建配置。
+
+### 验证状态
+
+环境为 Fedora Linux 45、Go 1.27.4 和 SQLite 3.54.1，核验日期为 2026-12-07。
+
+| 项目 | 结果 |
+|---|---|
+| Go 标准库连通性探针 | CGO 关闭时成功编译为 Linux AMD64 和 ARM64 静态二进制。Fedora 沙箱运行时，Warframe Market 请求被网络权限阻断，Telegram 缺少凭据 |
+| Go 依赖与静态检查 | `go mod verify`、`go mod tidy -diff`、`go vet` 和 `gofmt` 检查均通过 |
+| 全量 Go 测试 | `go test -mod=readonly -race -count=1 ./...` 通过，使用锁定的 `modernc.org/sqlite`，覆盖迁移、持久化、429 重试及服务重启后的通知去重 |
+| Linux 二进制 | AMD64 和 ARM64 均通过 `CGO_ENABLED=0` 静态构建。当前工作区无法读取 Git 历史，验证构建使用 `-buildvcs=false` |
+| 本机进程验收 | AMD64 二进制通过版本与示例配置检查，启动后响应 SIGTERM 并以状态码 0 退出，数据库保留 WAL 模式且完整性检查通过。ARM64 已检查 ELF 架构与链接方式 |
+| 发布工具 | GitHub Actions、GoReleaser 和 golangci-lint 的 YAML 可解析。待运行独立的 golangci-lint 和 GoReleaser 检查 |
+| VPS 生产验收 | 待核对真实 Go HTTP 请求、Telegram 测试消息、systemd 启停和持续运行。当前环境限制外部网络和 systemd 验证所需套接字，且未提供 Telegram 测试凭据 |
+| Git 历史 | 当前工作区缺少可读取的仓库历史，文件已写到项目目录。导入原有仓库时可沿用其历史 |

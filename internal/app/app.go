@@ -1,0 +1,235 @@
+package app
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"formawatch/internal/config"
+	"formawatch/internal/domain"
+	"formawatch/internal/httpx"
+	"formawatch/internal/market"
+	"formawatch/internal/monitor"
+	"formawatch/internal/scheduler"
+	"formawatch/internal/storage"
+	"formawatch/internal/telegram"
+)
+
+type Service struct {
+	Config  config.Config
+	Rules   []domain.Rule
+	Log     *slog.Logger
+	Version string
+	DryRun  bool
+}
+
+func (s Service) Run(ctx context.Context, once bool) error {
+	path := s.Config.Database.Path
+	if s.DryRun {
+		dir, err := os.MkdirTemp("", "formawatch-preview-")
+		if err != nil {
+			return fmt.Errorf("create dry-run directory: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		path = filepath.Join(dir, "preview.db")
+	}
+	var sender *telegram.Client
+	var destination string
+	client := httpx.NewClient(s.Config.HTTP)
+	defer client.CloseIdleConnections()
+	if s.Config.Telegram.Enabled && !s.DryRun {
+		var err error
+		sender, destination, err = s.telegram(client)
+		if err != nil {
+			return err
+		}
+	}
+	unlock, err := storage.LockWriter(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	store, err := storage.Open(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = store.Close() }()
+	if err := store.SyncRules(ctx, s.Rules, destination, time.Now()); err != nil {
+		return fmt.Errorf("synchronize monitoring rules: %w", err)
+	}
+	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)
+	until, err := store.PausedUntil(ctx)
+	if err != nil {
+		return fmt.Errorf("read market pause: %w", err)
+	}
+	marketClient.RestorePause(until)
+	engine := monitor.Engine{
+		Store: store, Market: marketClient, Log: s.Log, MetadataTTL: s.Config.Market.MetadataTTL.Duration,
+		Destination: destination, DryRun: s.DryRun,
+	}
+	if err := s.prune(ctx, store); err != nil {
+		return err
+	}
+	if once {
+		err := scheduler.Run(ctx, s.Rules, s.Config.Monitoring.Workers, true, engine.Check)
+		if sender != nil && ctx.Err() == nil {
+			err = errors.Join(err, s.dispatch(ctx, store, sender, destination, true))
+		}
+		return err
+	}
+	s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(s.Rules), "telegram_enabled", sender != nil)
+	var wg sync.WaitGroup
+	bg, cancel := context.WithCancel(ctx)
+	defer cancel()
+	wg.Go(func() { s.retentionLoop(bg, store) })
+	if sender != nil {
+		wg.Go(func() {
+			if err := s.dispatch(bg, store, sender, destination, false); err != nil && bg.Err() == nil {
+				s.Log.Error("dispatcher stopped", "error", err)
+				cancel()
+			}
+		})
+	}
+	err = scheduler.Run(bg, s.Rules, s.Config.Monitoring.Workers, false, engine.Check)
+	cancel()
+	wg.Wait()
+	s.Log.Info("service_stopped")
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("service stopped unexpectedly: %w", err)
+	}
+	return nil
+}
+
+func (s Service) telegram(client *http.Client) (*telegram.Client, string, error) {
+	token, chat, err := config.Credentials()
+	if err != nil {
+		return nil, "", err
+	}
+	// The bot ID remains stable across token rotations. Neither chat nor token is logged.
+	id, _, _ := strings.Cut(token, ":")
+	destination := fmt.Sprintf("%x", sha256.Sum256([]byte(id+":"+chat)))
+	return telegram.New(config.TelegramURL, token, chat, client), destination, nil
+}
+
+func (s Service) prune(ctx context.Context, store *storage.Store) error {
+	now := time.Now()
+	before := now.AddDate(0, 0, -s.Config.Database.RetentionDays)
+	orderBefore := before
+	for _, rule := range s.Rules {
+		if keepSince := now.Add(-rule.Cooldown); keepSince.Before(orderBefore) {
+			orderBefore = keepSince
+		}
+	}
+	if err := store.Prune(ctx, before, orderBefore); err != nil {
+		return fmt.Errorf("prune old state: %w", err)
+	}
+	return nil
+}
+
+func (s Service) retentionLoop(ctx context.Context, store *storage.Store) {
+	ticker := time.NewTicker(24 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := s.prune(ctx, store); err != nil && ctx.Err() == nil {
+				s.Log.Warn("retention_failed", "error", err)
+			}
+		}
+	}
+}
+
+func (s Service) Doctor(ctx context.Context, sendTest bool) error {
+	s.Log.Info("runtime", "go", runtime.Version(), "os", runtime.GOOS, "arch", runtime.GOARCH)
+	client := httpx.NewClient(s.Config.HTTP)
+	defer client.CloseIdleConnections()
+	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)
+	store, dbErr := storage.Open(ctx, s.Config.Database.Path)
+	if dbErr == nil {
+		defer func() { _ = store.Close() }()
+		until, err := store.PausedUntil(ctx)
+		dbErr = err
+		if err == nil {
+			marketClient.RestorePause(until)
+			s.Log.Info("sqlite_ok", "journal_mode", "wal")
+		}
+	}
+	marketErr := s.doctorMarket(ctx, marketClient)
+	if store != nil && !s.DryRun {
+		var failure *httpx.Error
+		if errors.As(marketErr, &failure) && failure.Kind == httpx.Forbidden {
+			dbErr = errors.Join(dbErr, store.PauseMarket(ctx, time.Now().Add(failure.RetryAfter)))
+		}
+	}
+	var telegramErr error
+	switch {
+	case !s.Config.Telegram.Enabled:
+		s.Log.Info("telegram_skipped", "reason", "disabled")
+	case s.DryRun:
+		s.Log.Info("telegram_skipped", "reason", "dry_run")
+	default:
+		var sender *telegram.Client
+		sender, _, telegramErr = s.telegram(client)
+		if telegramErr == nil {
+			telegramErr = sender.GetMe(ctx)
+		}
+		if telegramErr == nil {
+			telegramErr = sender.GetChat(ctx)
+		}
+		if telegramErr == nil {
+			s.Log.Info("telegram_ok", "checks", "getMe,getChat")
+		}
+		if telegramErr == nil && sendTest {
+			_, telegramErr = sender.Send(ctx, "FormaWatch v"+s.Version+" · Telegram 连通性测试")
+			if telegramErr == nil {
+				s.Log.Info("telegram_test_sent")
+			}
+		}
+	}
+	return errors.Join(label("database", dbErr), label("market", marketErr), label("telegram", telegramErr))
+}
+
+func (s Service) doctorMarket(ctx context.Context, marketClient *market.Client) error {
+	for _, rule := range s.Rules {
+		if !rule.Enabled {
+			continue
+		}
+		q := rule.Query()
+		item, err := marketClient.Item(ctx, q)
+		if err != nil {
+			return err
+		}
+		if err := monitor.ValidateRank(item, rule.Rank); err != nil {
+			return err
+		}
+		orders, version, err := marketClient.Orders(ctx, q)
+		if err != nil {
+			return err
+		}
+		s.Log.Info("market_ok", "slug", q.Slug, "source", q.Source, "api_version", version, "orders", len(orders))
+		return nil
+	}
+	s.Log.Info("market_skipped", "reason", "no enabled rules")
+	return nil
+}
+
+func label(prefix string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
+}

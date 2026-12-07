@@ -1,0 +1,205 @@
+package storage
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"formawatch/internal/domain"
+)
+
+func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination string, now time.Time) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		at := now.UnixMilli()
+		if _, err := tx.ExecContext(ctx, `UPDATE rules SET active=0`); err != nil {
+			return err
+		}
+		for _, r := range rules {
+			raw, err := json.Marshal(r)
+			if err != nil {
+				return err
+			}
+			policy := r
+			policy.Enabled, policy.Interval, policy.Cooldown = false, 0, 0
+			policyRaw, err := json.Marshal(policy)
+			if err != nil {
+				return err
+			}
+			hash := fmt.Sprintf("%x", sha256.Sum256(append(policyRaw, destination...)))
+			if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
+				WHERE rule_id=? AND state='queued' AND EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, at, r.ID, r.ID, hash); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM order_state WHERE rule_id=? AND
+				EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, r.ID, r.ID, hash); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO rules VALUES (?,?,?,?)
+				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active`, r.ID, string(raw), hash, r.Enabled); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='uncertain',updated_at=?,error='interrupted in flight'
+			WHERE state='sending'`, at); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE outcome='running'`, at); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE EXISTS
+			(SELECT 1 FROM notifications n JOIN rules r ON r.id=n.rule_id WHERE r.active=0 AND n.state='queued' AND n.attempts=0
+			AND n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id)`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state='queued' AND
+			(destination<>? OR EXISTS (SELECT 1 FROM rules WHERE id=rule_id AND active=0))`, at, destination)
+		return err
+	})
+}
+
+type Observation struct {
+	Quote                                             domain.Quote
+	NewOrders, PriceChanges, ThresholdEntries, Queued int
+	Preview                                           []string
+}
+
+type orderState struct {
+	price               int
+	qualifying, handled bool
+	lastAttempt         int64
+}
+
+func (s *Store) Observe(ctx context.Context, r domain.Rule, item domain.Item, version string, orders []domain.Order, collected time.Time, destination string, dry bool) (Observation, error) {
+	result := Observation{Quote: domain.Summarize(r, orders)}
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		at := collected.UnixMilli()
+		expires := collected.Add(min(2*r.Interval, 30*time.Minute)).UnixMilli()
+		available := 0
+		if destination != "" {
+			var queued int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM notifications WHERE state IN ('queued','sending')`).Scan(&queued); err != nil {
+				return err
+			}
+			available = min(20, max(0, 1000-queued))
+		}
+		ruleJSON, err := json.Marshal(r)
+		if err != nil {
+			return err
+		}
+		quote, err := json.Marshal(result.Quote)
+		if err != nil {
+			return err
+		}
+		// Prefer the most favorable orders when a large batch hits the threshold.
+		ordered := slices.Clone(orders)
+		slices.SortStableFunc(ordered, func(a, b domain.Order) int {
+			if r.Side == "buy" {
+				return b.Platinum - a.Platinum
+			}
+			return a.Platinum - b.Platinum
+		})
+		for _, o := range ordered {
+			if o.Side != r.Side {
+				continue
+			}
+			change, err := observeOrder(ctx, tx, r, item, o, collected, expires, destination, available, dry && len(result.Preview) < 20)
+			if err != nil {
+				return err
+			}
+			result.NewOrders += change.NewOrders
+			result.PriceChanges += change.PriceChanges
+			result.ThresholdEntries += change.ThresholdEntries
+			result.Queued += change.Queued
+			available -= change.Queued
+			result.Preview = append(result.Preview, change.Preview...)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND last_seen<>? AND EXISTS
+			(SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
+			AND n.state='queued' AND n.attempts=0)`, r.ID, at); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued'
+			AND EXISTS (SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id AND s.last_seen<>?)`,
+			at, r.ID, at); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET present=0 WHERE rule_id=? AND present=1 AND last_seen<>?`, r.ID, at); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO listing_snapshots
+			(rule_id,collected_at,market_source,rule_config,api_version,quote_json,new_orders,price_changes,threshold_entries)
+			VALUES (?,?,?,?,?,?,?,?,?)`, r.ID, at, r.Source, string(ruleJSON), version, string(quote),
+			result.NewOrders, result.PriceChanges, result.ThresholdEntries)
+		return err
+	})
+	return result, err
+}
+
+func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, o domain.Order, collected time.Time, expires int64, destination string, available int, dry bool) (Observation, error) {
+	var result Observation
+	var previous orderState
+	at := collected.UnixMilli()
+	err := tx.QueryRowContext(ctx, `SELECT price,qualifying,handled,last_attempt FROM order_state WHERE rule_id=? AND order_id=?`,
+		r.ID, o.ID).Scan(&previous.price, &previous.qualifying, &previous.handled, &previous.lastAttempt)
+	fresh := errors.Is(err, sql.ErrNoRows)
+	if err != nil && !fresh {
+		return result, err
+	}
+	if fresh {
+		result.NewOrders++
+	}
+	matches := r.Matches(o)
+	if matches && !previous.qualifying {
+		result.ThresholdEntries++
+	}
+	changed := !fresh && previous.price != o.Platinum
+	if changed {
+		result.PriceChanges++
+	}
+	handled := previous.handled && matches && previous.qualifying && !changed
+	if previous.qualifying && (!matches || changed) {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
+			WHERE rule_id=? AND order_id=? AND state='queued'`, at, r.ID, o.ID); err != nil {
+			return result, err
+		}
+	}
+	if matches && handled {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET expires_at=?,text=?
+			WHERE rule_id=? AND order_id=? AND state='queued'`, expires, domain.Notification(item, r, o, collected), r.ID, o.ID); err != nil {
+			return result, err
+		}
+	}
+	if matches && !handled && (previous.lastAttempt == 0 || at-previous.lastAttempt >= r.Cooldown.Milliseconds()) {
+		if dry {
+			result.Preview = []string{domain.Notification(item, r, o, collected)}
+			handled = true
+		} else if available > 0 {
+			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at)
+				VALUES (?,?,?,?,'queued',?,?,?,?) ON CONFLICT DO NOTHING`,
+				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires)
+			if err != nil {
+				return result, err
+			}
+			n, err := insert.RowsAffected()
+			if err != nil {
+				return result, err
+			}
+			result.Queued = int(n)
+			handled = n > 0
+		}
+	}
+	payload, err := json.Marshal(o)
+	if err != nil {
+		return result, err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO order_state (rule_id,order_id,price,qualifying,handled,last_seen,payload) VALUES (?,?,?,?,?,?,?)
+		ON CONFLICT(rule_id,order_id) DO UPDATE SET price=excluded.price,qualifying=excluded.qualifying,
+		handled=excluded.handled,last_seen=excluded.last_seen,present=1,payload=excluded.payload`,
+		r.ID, o.ID, o.Platinum, matches, handled, at, string(payload))
+	return result, err
+}

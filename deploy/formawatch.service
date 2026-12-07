@@ -1,0 +1,43 @@
+[Unit]
+Description=FormaWatch Warframe Market monitor
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=formawatch
+Group=formawatch
+ExecStart=/usr/local/bin/formawatch run --config /etc/formawatch/formawatch.toml
+LoadCredential=telegram_token:/etc/formawatch/credentials/telegram_token
+LoadCredential=telegram_chat_id:/etc/formawatch/credentials/telegram_chat_id
+StateDirectory=formawatch
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/formawatch
+UMask=0077
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

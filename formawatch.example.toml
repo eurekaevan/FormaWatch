@@ -1,0 +1,49 @@
+[http]
+connect_timeout = "10s"
+request_timeout = "30s"
+max_retries = 3
+retry_base = "1s"
+retry_max = "20s"
+
+[market]
+platform = "pc"
+crossplay = true
+language = "en"
+order_source = "all"
+requests_per_second = 1.0
+forbidden_probe_interval = "30m"
+metadata_ttl = "24h"
+
+[monitoring]
+interval = "60s"
+cooldown = "1h"
+workers = 4
+
+[database]
+path = "formawatch.db"
+retention_days = 90
+
+[telegram]
+enabled = false
+
+[log]
+level = "info"
+
+[[watch]]
+id = "rolling-guard-sell"
+slug = "rolling_guard"
+side = "sell"
+rank = 0
+target_platinum = 15
+seller_status = "ingame"
+min_quantity = 1
+
+[[watch]]
+id = "transient-fortitude-buy"
+slug = "transient_fortitude"
+side = "buy"
+interval = "2m"
+target_platinum = 20
+rank = 0
+seller_status = "online"
+enabled = true

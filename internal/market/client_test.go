@@ -1,0 +1,142 @@
+package market
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"formawatch/internal/config"
+	"formawatch/internal/domain"
+	"formawatch/internal/httpx"
+	"formawatch/internal/testhttp"
+)
+
+const order = `{"id":"o1","type":"sell","platinum":12,"quantity":2,"rank":0,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Trader","status":"ingame"}}`
+
+func TestMarketContracts(t *testing.T) {
+	httpClient := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Platform") != "pc" || r.Header.Get("Crossplay") != "true" || r.Header.Get("Language") != "zh-hans" ||
+			r.Header.Get("Accept") != "application/json" || r.UserAgent() != "FormaWatch/test" {
+			t.Errorf("unexpected headers: %v", r.Header)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v2/item/rolling_guard":
+			_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":{"id":"item","slug":"rolling_guard","maxRank":10,"i18n":{"zh-hans":{"name":"翻滚防护"}}},"error":null}`)
+		case "/v2/orders/item/rolling_guard":
+			_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":[`+order+`],"error":null}`)
+		case "/v2/orders/item/rolling_guard/top":
+			if r.URL.Query().Get("rank") != "0" {
+				t.Error("rank 0 must be included")
+			}
+			_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":{"buy":[],"sell":[`+order+`]},"error":null}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	client := newTestClient(httpClient, 0, 1000)
+	q := domain.Query{Slug: "rolling_guard", Source: "all", Rank: -1, Platform: "pc", Crossplay: true, Language: "zh-hans"}
+	item, err := client.Item(t.Context(), q)
+	if err != nil || item.Name != "翻滚防护" || item.MaxRank == nil || *item.MaxRank != 10 {
+		t.Fatalf("item=%+v err=%v", item, err)
+	}
+	for _, source := range []string{"all", "top"} {
+		q.Source, q.Rank = source, 0
+		orders, version, err := client.Orders(t.Context(), q)
+		if err != nil || version != "0.25.0" || len(orders) != 1 || orders[0].Rank == nil || *orders[0].Rank != 0 || orders[0].UpdatedAt.IsZero() {
+			t.Fatalf("orders=%+v version=%s err=%v", orders, version, err)
+		}
+	}
+}
+
+func TestMarketFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		code  int
+		body  string
+		kind  httpx.Kind
+		calls int
+	}{
+		{"challenge", 403, "<html>blocked</html>", httpx.Forbidden, 1},
+		{"server", 502, "proxy error", httpx.Server, 3},
+		{"non-json", 200, "<html>proxy error</html>", httpx.Protocol, 1},
+		{"business", 200, `{"apiVersion":"0.25.0","error":{"some":["failure"]},"data":null}`, httpx.Business, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			httpClient := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.code)
+				_, _ = fmt.Fprint(w, tc.body)
+			})
+			client := newTestClient(httpClient, 2, 1000)
+			q := domain.Query{Slug: "test", Source: "all"}
+			_, _, err := client.Orders(t.Context(), q)
+			assertKind(t, err, tc.kind)
+			if tc.kind == httpx.Forbidden {
+				_, _, err = client.Orders(t.Context(), q)
+				assertKind(t, err, httpx.Paused)
+			}
+			if calls.Load() != int64(tc.calls) {
+				t.Fatalf("%d requests, want %d", calls.Load(), tc.calls)
+			}
+		})
+	}
+}
+
+func TestMarketRateLimitAndRetryAfter(t *testing.T) {
+	arrivals := make(chan time.Time, 2)
+	var calls atomic.Int64
+	httpClient := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals <- time.Now()
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":[],"error":null}`)
+	})
+	client := newTestClient(httpClient, 1, 10)
+	if _, _, err := client.Orders(t.Context(), domain.Query{Slug: "test", Source: "all"}); err != nil {
+		t.Fatal(err)
+	}
+	first, second := <-arrivals, <-arrivals
+	if second.Sub(first) < time.Second {
+		t.Fatalf("retry too early after %s", second.Sub(first))
+	}
+}
+
+func TestMarketLimiterAppliesAcrossItems(t *testing.T) {
+	arrivals := make(chan time.Time, 2)
+	httpClient := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals <- time.Now()
+		_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":[],"error":null}`)
+	})
+	client := newTestClient(httpClient, 0, 10)
+	for _, slug := range []string{"one", "two"} {
+		if _, _, err := client.Orders(t.Context(), domain.Query{Slug: slug, Source: "all"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, second := <-arrivals, <-arrivals
+	if second.Sub(first) < 80*time.Millisecond {
+		t.Fatal("requests were not globally spaced")
+	}
+}
+
+func assertKind(t *testing.T, err error, want httpx.Kind) {
+	t.Helper()
+	var failure *httpx.Error
+	if !errors.As(err, &failure) || failure.Kind != want {
+		t.Fatalf("failure %v, want %s", err, want)
+	}
+}
+
+func newTestClient(httpClient *http.Client, retries int, rate float64) *Client {
+	h := config.HTTP{MaxRetries: retries, RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: 2 * time.Second}}
+	m := config.Market{RequestsPerSecond: rate, ForbiddenProbeInterval: config.Duration{Duration: time.Minute}}
+	return New(testhttp.URL, "test", h, m, httpClient)
+}

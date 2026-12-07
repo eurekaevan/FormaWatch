@@ -1,0 +1,144 @@
+package domain
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+type Item struct {
+	ID      string
+	Slug    string
+	Name    string
+	MaxRank *int
+}
+
+type User struct {
+	Name   string `json:"ingameName"`
+	Status string `json:"status"`
+}
+
+type Order struct {
+	ID        string    `json:"id"`
+	Side      string    `json:"type"`
+	Platinum  int       `json:"platinum"`
+	Quantity  int       `json:"quantity"`
+	PerTrade  int       `json:"perTrade"`
+	Rank      *int      `json:"rank"`
+	UpdatedAt time.Time `json:"updatedAt"`
+	User      User      `json:"user"`
+}
+
+type Rule struct {
+	ID, Slug, Side, Source, Platform, Language, Status string
+	Crossplay, Enabled                                 bool
+	Rank                                               *int
+	Target, MinQuantity                                int
+	Interval, Cooldown                                 time.Duration
+}
+
+type Query struct {
+	Slug, Source, Platform, Language string
+	Crossplay                        bool
+	Rank                             int // -1 means fetch all ranks.
+}
+
+func (r Rule) Query() Query {
+	q := Query{r.Slug, r.Source, r.Platform, r.Language, r.Crossplay, -1}
+	if r.Source == "top" && r.Rank != nil {
+		q.Rank = *r.Rank
+	}
+	return q
+}
+
+func (r Rule) Eligible(o Order) bool {
+	if r.Rank != nil && (o.Rank == nil || *o.Rank != *r.Rank) {
+		return false
+	}
+	return o.Quantity >= r.MinQuantity && (r.Status == "any" || o.User.Status == r.Status ||
+		(r.Status == "online" && o.User.Status == "ingame"))
+}
+
+func (r Rule) Matches(o Order) bool {
+	if o.Side != r.Side || !r.Eligible(o) {
+		return false
+	}
+	if r.Side == "buy" {
+		return o.Platinum >= r.Target
+	}
+	return o.Platinum <= r.Target
+}
+
+type Stats struct {
+	Count  int      `json:"count"`
+	Min    *int     `json:"min,omitempty"`
+	Max    *int     `json:"max,omitempty"`
+	Mean   *float64 `json:"mean,omitempty"`
+	Median *float64 `json:"median,omitempty"`
+}
+
+type Quote struct {
+	Buy  Stats `json:"buy"`
+	Sell Stats `json:"sell"`
+}
+
+func Summarize(r Rule, orders []Order) Quote {
+	var buy, sell []int
+	for _, o := range orders {
+		if !r.Eligible(o) {
+			continue
+		}
+		if o.Side == "buy" {
+			buy = append(buy, o.Platinum)
+		} else {
+			sell = append(sell, o.Platinum)
+		}
+	}
+	return Quote{Buy: priceStats(buy), Sell: priceStats(sell)}
+}
+
+func priceStats(prices []int) Stats {
+	n := len(prices)
+	if n == 0 {
+		return Stats{}
+	}
+	slices.Sort(prices)
+	var sum float64
+	for _, price := range prices {
+		sum += float64(price)
+	}
+	minimum, maximum := prices[0], prices[n-1]
+	mean := sum / float64(n)
+	median := (float64(prices[(n-1)/2]) + float64(prices[n/2])) / 2
+	return Stats{n, &minimum, &maximum, &mean, &median}
+}
+
+func Notification(item Item, r Rule, o Order, collected time.Time) string {
+	name := singleLine(item.Name, 160)
+	player := singleLine(o.User.Name, 100)
+	verb, side := "buy", "卖单"
+	if o.Side == "buy" {
+		verb, side = "sell", "买单"
+	}
+	rank := ""
+	if o.Rank != nil {
+		rank = fmt.Sprintf("\nMod Rank：%d", *o.Rank)
+	}
+	perTrade := ""
+	quantity := max(o.PerTrade, 1)
+	if quantity > 1 {
+		perTrade = fmt.Sprintf("（每笔 %d 件）", quantity)
+	}
+	delta := o.Platinum - r.Target
+	percent := 100 * float64(delta) / math.Max(1, float64(r.Target))
+	return fmt.Sprintf("%s · %s\n挂牌价：%d p / 笔\n目标价：%d p / 笔\n价差：%+d p（%+.1f%%）\n玩家：%s（%s）\n库存：%d%s%s\nhttps://warframe.market/items/%s\n/w %s Hi! I'd like to %s %dx %s for %d platinum. (warframe.market)\n采集时间：%s",
+		name, side, o.Platinum, r.Target, delta, percent, player, singleLine(o.User.Status, 32),
+		o.Quantity, perTrade, rank, item.Slug, player, verb, quantity, name, o.Platinum, collected.UTC().Format(time.RFC3339))
+}
+
+func singleLine(s string, limit int) string {
+	runes := []rune(strings.Join(strings.Fields(s), " "))
+	return string(runes[:min(len(runes), limit)])
+}
