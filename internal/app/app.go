@@ -241,7 +241,7 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			var conflict bool
 			conflict, telegramErr = sender.GetWebhookInfo(ctx)
 			if telegramErr == nil && conflict {
-				telegramErr = errors.New("Telegram webhook is already configured")
+				telegramErr = errors.New("webhook is already configured")
 			}
 		}
 		if telegramErr == nil && sendTest {
