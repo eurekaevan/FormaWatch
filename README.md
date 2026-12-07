@@ -62,9 +62,44 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 `run --dry-run` 和 `check --dry-run` 用临时 SQLite 执行市场检查，输出最多 20 条每规则的提醒预览。它们不会修改生产状态或发送 Telegram 消息。`doctor --dry-run` 检查配置的数据库和市场 API，跳过 Telegram。生产实例运行时，使用日志观察实时状态，再安排独立的诊断窗口，以免额外查询消耗同一出口的限流配额。
 
+## 发布 GitHub Release
+
+把已通过 CI 的提交推送到 GitHub，再为同一提交创建并推送版本标签。以下命令适用于 Fedora Linux 45 上的 Git 和 Bash，以首次发布 `v0.1.0` 为例：
+
+```bash
+git tag -a v0.1.0 -m 'FormaWatch v0.1.0'
+git push origin refs/tags/v0.1.0
+```
+
+Release 工作流会运行依赖校验、测试和 lint，再由 GoReleaser 发布两种架构的静态二进制归档和 `checksums.txt`。归档包含示例配置和 systemd 部署文件。[GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
+
+## 在 VPS 上下载和预演
+
+以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
+
+```bash
+fw_tag=v0.1.0
+case "$(uname -m)" in
+    x86_64) fw_arch=amd64 ;;
+    aarch64) fw_arch=arm64 ;;
+    *) printf 'Unsupported architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
+esac
+fw_asset="formawatch_${fw_tag#v}_linux_${fw_arch}.tar.gz"
+fw_url="https://github.com/eurekaevan/FormaWatch/releases/download/$fw_tag"
+fw_dir=$(mktemp -d "./formawatch-${fw_tag}.XXXXXX") && cd "$fw_dir" &&
+    curl -fLsS --retry 3 -O "$fw_url/$fw_asset" &&
+    curl -fLsS --retry 3 -O "$fw_url/checksums.txt" &&
+    sha256sum --check --strict --ignore-missing checksums.txt &&
+    tar -xzf "$fw_asset" &&
+    ./formawatch version &&
+    ./formawatch check --config formawatch.example.toml --dry-run
+```
+
+看到 `listing_snapshot` 表示已成功从 Warframe Market 获取订单。预演使用示例规则和临时数据库，跳过 Telegram。
+
 ## 在 VPS 上安装
 
-以下命令适用于 Linux AMD64 或 ARM64、systemd 252 及以上、Bash。构建只在需要生成二进制的机器执行。使用 GitHub Release 时，从对应版本取二进制归档和 `checksums.txt`，在解压前以 `sha256sum --check --ignore-missing checksums.txt` 校验已下载文件。部署命令假设当前目录有发行归档内的文件，且对应架构的二进制已放在 `./formawatch`。
+以下命令适用于 Linux AMD64 或 ARM64、systemd 252 及以上、Bash。在已解压的发行归档目录执行。
 
 **覆盖提示**。下面的 `install` 和 `sudoedit` 会更新指定的应用二进制、服务定义与配置路径。升级已有安装时，先保留现有配置，且跳过复制示例配置的那一行。密钥写入命令启用了 Bash 的 `noclobber`，已有凭据文件会拒绝覆盖。
 
