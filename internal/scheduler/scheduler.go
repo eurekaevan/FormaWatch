@@ -3,75 +3,140 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"formawatch/internal/domain"
 )
 
 type scheduled struct {
-	rule domain.Rule
-	next time.Time
-	busy bool
-	done bool
+	rule       domain.Rule
+	next       time.Time
+	busy, done bool
 }
-
+type running struct {
+	cancel context.CancelFunc
+	jobs   []*scheduled
+	ctx    context.Context
+}
 type result struct {
 	query    domain.Query
-	indices  []int
 	finished time.Time
 	err      error
 }
+type Check func(context.Context, []domain.Rule) error
 
-// Run coalesces rules due at the same time and never overlaps requests for the
-// same query. Overdue rules are selected oldest first, with no job backlog.
-func Run(ctx context.Context, rules []domain.Rule, workers int, once bool, work func(context.Context, []domain.Rule) error) error {
-	var jobs []scheduled
-	now := time.Now()
-	for _, rule := range rules {
-		if rule.Enabled {
-			jobs = append(jobs, scheduled{rule: rule, next: now})
-		}
-	}
-	active := make(map[domain.Query]bool)
+func Run(ctx context.Context, rules []domain.Rule, workers int, once bool, work Check) error {
+	return run(ctx, rules, workers, once, nil, nil, work)
+}
+
+// RunDynamic reloads committed rules on a coalesced signal. Invalidated batches
+// are cancelled and retain their slot until they have exited.
+func RunDynamic(ctx context.Context, rules []domain.Rule, workers int, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check) error {
+	return run(ctx, rules, workers, false, changed, load, work)
+}
+
+func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check) error {
+	jobs := update(nil, rules)
+	active := make(map[domain.Query]running)
 	results := make(chan result, workers)
-	var runErr error
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	var runErr error
+	var retryAt time.Time
+	reload := func() {
+		current, err := load(ctx)
+		if err != nil {
+			retryAt = time.Now().Add(time.Second)
+			return
+		}
+		retryAt = time.Time{}
+		jobs = update(jobs, current)
+		for _, batch := range active {
+			for _, job := range batch.jobs {
+				if jobs[job.rule.ID] != job {
+					batch.cancel()
+					break
+				}
+			}
+		}
+	}
 	for ctx.Err() == nil {
-		due, index := nextJob(jobs, active)
-		switch {
-		case index >= 0 && len(active) < workers && !due.After(time.Now()):
-			query := jobs[index].rule.Query()
-			active[query] = true
-			indices, batch := collect(jobs, query, time.Now())
-			go func() {
-				err := work(ctx, batch)
-				results <- result{query, indices, time.Now(), err}
-			}()
+		select {
+		case <-changed:
+			reload()
+		default:
+		}
+		if !retryAt.IsZero() && !time.Now().Before(retryAt) {
+			reload()
+		}
+		var first *scheduled
+		for _, job := range jobs {
+			if _, busy := active[job.rule.Query()]; job.busy || job.done || busy {
+				continue
+			}
+			if first == nil || job.next.Before(first.next) || job.next.Equal(first.next) && job.rule.ID < first.rule.ID {
+				first = job
+			}
+		}
+		now := time.Now()
+		if first != nil && len(active) < workers && !first.next.After(now) {
+			query := first.rule.Query()
+			task, cancel := context.WithCancel(ctx)
+			batch := running{cancel: cancel, ctx: task}
+			var due []domain.Rule
+			for _, job := range jobs {
+				if job.busy || job.done || job.next.After(now) || job.rule.Query() != query {
+					continue
+				}
+				job.busy = true
+				batch.jobs = append(batch.jobs, job)
+				due = append(due, job.rule)
+			}
+			slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
+			active[query] = batch
+			go func() { err := work(task, due); results <- result{query, time.Now(), err} }()
 			continue
-		case index < 0 && len(active) == 0 && once:
+		}
+		if first == nil && len(active) == 0 && once {
 			return runErr
 		}
+		deadline := retryAt
+		if first != nil && len(active) < workers && (deadline.IsZero() || first.next.Before(deadline)) {
+			deadline = first.next
+		}
 		var tick <-chan time.Time
-		if index >= 0 && len(active) < workers {
-			timer.Reset(max(time.Until(due), 0))
+		if !deadline.IsZero() {
+			timer.Reset(max(time.Until(deadline), 0))
 			tick = timer.C
 		}
 		select {
 		case <-ctx.Done():
 		case <-tick:
-		case completed := <-results:
-			delete(active, completed.query)
-			for _, i := range completed.indices {
-				jobs[i].busy = false
-				jobs[i].done = once
-				jobs[i].next = completed.finished.Add(jobs[i].rule.Interval)
+		case <-changed:
+			reload()
+		case finish := <-results:
+			batch := active[finish.query]
+			delete(active, finish.query)
+			canceled := batch.ctx.Err() != nil
+			batch.cancel()
+			for _, job := range batch.jobs {
+				job.busy = false
+				job.done = once
+				job.next = finish.finished
+				if !canceled {
+					job.next = job.next.Add(job.rule.Interval)
+				}
 			}
 			if once {
-				runErr = errors.Join(runErr, completed.err)
+				runErr = errors.Join(runErr, finish.err)
 			}
 		}
 		timer.Stop()
+	}
+	for _, batch := range active {
+		batch.cancel()
 	}
 	for range len(active) {
 		<-results
@@ -79,30 +144,18 @@ func Run(ctx context.Context, rules []domain.Rule, workers int, once bool, work 
 	return errors.Join(runErr, ctx.Err())
 }
 
-func nextJob(jobs []scheduled, active map[domain.Query]bool) (time.Time, int) {
-	var earliest time.Time
-	index := -1
-	for i, job := range jobs {
-		if job.done || job.busy || active[job.rule.Query()] {
+func update(old map[string]*scheduled, rules []domain.Rule) map[string]*scheduled {
+	jobs := make(map[string]*scheduled, len(rules))
+	now := time.Now()
+	for _, rule := range rules {
+		if !rule.Enabled {
 			continue
 		}
-		if index < 0 || job.next.Before(earliest) {
-			index, earliest = i, job.next
+		job := old[rule.ID]
+		if job == nil || job.rule.Revision != rule.Revision {
+			job = &scheduled{rule: rule, next: now}
 		}
+		jobs[rule.ID] = job
 	}
-	return earliest, index
-}
-
-func collect(jobs []scheduled, query domain.Query, now time.Time) ([]int, []domain.Rule) {
-	var indices []int
-	var batch []domain.Rule
-	for i, job := range jobs {
-		if job.done || job.busy || job.next.After(now) || job.rule.Query() != query {
-			continue
-		}
-		jobs[i].busy = true
-		indices = append(indices, i)
-		batch = append(batch, job.rule)
-	}
-	return indices, batch
+	return jobs
 }

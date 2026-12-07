@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"formawatch/internal/bot"
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
@@ -34,7 +35,15 @@ type Service struct {
 
 func (s Service) Run(ctx context.Context, once bool) error {
 	path := s.Config.Database.Path
+	started := time.Now()
 	if s.DryRun {
+		rules, exists, err := storage.PreviewRules(ctx, path)
+		if err != nil {
+			return err
+		}
+		if exists {
+			s.Rules = rules
+		}
 		dir, err := os.MkdirTemp("", "formawatch-preview-")
 		if err != nil {
 			return fmt.Errorf("create dry-run directory: %w", err)
@@ -48,7 +57,9 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	defer client.CloseIdleConnections()
 	if s.Config.Telegram.Enabled && !s.DryRun {
 		var err error
-		sender, destination, err = s.telegram(client)
+		telegramHTTP := httpx.NewClient(s.Config.HTTP)
+		defer telegramHTTP.CloseIdleConnections()
+		sender, destination, err = s.telegram(telegramHTTP)
 		if err != nil {
 			return err
 		}
@@ -63,10 +74,15 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	if err := store.SyncRules(ctx, s.Rules, destination, time.Now()); err != nil {
+	if err := store.BootstrapRules(ctx, s.Rules, destination, time.Now()); err != nil {
 		return fmt.Errorf("synchronize monitoring rules: %w", err)
 	}
+	rules, err := store.Rules(ctx)
+	if err != nil {
+		return fmt.Errorf("read monitoring rules: %w", err)
+	}
 	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)
+	marketClient.EnableCache(s.Config.Telegram.QueryTTL.Duration)
 	until, err := store.PausedUntil(ctx)
 	if err != nil {
 		return fmt.Errorf("read market pause: %w", err)
@@ -79,27 +95,48 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	if err := s.prune(ctx, store); err != nil {
 		return err
 	}
+	changed := make(chan struct{}, 1)
+	var controller *bot.Bot
+	if sender != nil && s.Config.Telegram.Interactive {
+		controller = &bot.Bot{Config: s.Config, Store: store, Market: marketClient, Out: sender,
+			Log: s.Log, Version: s.Version, Destination: destination, Started: started, Changed: changed, Refresh: make(chan struct{}, 1)}
+	}
 	if once {
-		err := scheduler.Run(ctx, s.Rules, s.Config.Monitoring.Workers, true, engine.Check)
+		err := scheduler.Run(ctx, rules, s.Config.Monitoring.Workers, true, engine.Check)
 		if sender != nil && ctx.Err() == nil {
-			err = errors.Join(err, s.dispatch(ctx, store, sender, destination, true))
+			err = errors.Join(err, s.dispatchWithBot(ctx, store, sender, destination, true, controller))
 		}
 		return err
 	}
-	s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(s.Rules), "telegram_enabled", sender != nil)
+	s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(rules), "telegram_enabled", sender != nil)
 	var wg sync.WaitGroup
 	bg, cancel := context.WithCancel(ctx)
 	defer cancel()
 	wg.Go(func() { s.retentionLoop(bg, store) })
+	if controller != nil {
+		unlockBot, err := bot.LockConsumer(sender.BotID())
+		if err != nil {
+			s.Log.Error("telegram_consumer_lock_unavailable")
+		} else {
+			defer unlockBot()
+			pollSettings := s.Config.HTTP
+			pollSettings.RequestTimeout = config.Duration{Duration: max(s.Config.HTTP.ConnectTimeout.Duration, s.Config.Telegram.PollTimeout.Duration) + 10*time.Second}
+			pollingHTTP := httpx.NewClient(pollSettings)
+			defer pollingHTTP.CloseIdleConnections()
+			controller.Poll = sender.WithHTTP(pollingHTTP)
+			wg.Go(func() { controller.Run(bg) })
+			wg.Go(func() { controller.CatalogLoop(bg) })
+		}
+	}
 	if sender != nil {
 		wg.Go(func() {
-			if err := s.dispatch(bg, store, sender, destination, false); err != nil && bg.Err() == nil {
+			if err := s.dispatchWithBot(bg, store, sender, destination, false, controller); err != nil && bg.Err() == nil {
 				s.Log.Error("dispatcher stopped", "error", err)
 				cancel()
 			}
 		})
 	}
-	err = scheduler.Run(bg, s.Rules, s.Config.Monitoring.Workers, false, engine.Check)
+	err = scheduler.RunDynamic(bg, rules, s.Config.Monitoring.Workers, changed, store.Rules, engine.Check)
 	cancel()
 	wg.Wait()
 	s.Log.Info("service_stopped")
@@ -127,7 +164,11 @@ func (s Service) prune(ctx context.Context, store *storage.Store) error {
 	now := time.Now()
 	before := now.AddDate(0, 0, -s.Config.Database.RetentionDays)
 	orderBefore := before
-	for _, rule := range s.Rules {
+	rules, err := store.Rules(ctx)
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
 		if keepSince := now.Add(-rule.Cooldown); keepSince.Before(orderBefore) {
 			orderBefore = keepSince
 		}
@@ -135,7 +176,7 @@ func (s Service) prune(ctx context.Context, store *storage.Store) error {
 	if err := store.Prune(ctx, before, orderBefore); err != nil {
 		return fmt.Errorf("prune old state: %w", err)
 	}
-	return nil
+	return store.PruneBot(ctx, now)
 }
 
 func (s Service) retentionLoop(ctx context.Context, store *storage.Store) {
@@ -168,6 +209,9 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			s.Log.Info("sqlite_ok", "journal_mode", "wal")
 		}
 	}
+	if stored, exists, err := storage.PreviewRules(ctx, s.Config.Database.Path); err == nil && exists {
+		s.Rules = stored
+	}
 	marketErr := s.doctorMarket(ctx, marketClient)
 	if store != nil && !s.DryRun {
 		var failure *httpx.Error
@@ -192,6 +236,13 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 		}
 		if telegramErr == nil {
 			s.Log.Info("telegram_ok", "checks", "getMe,getChat")
+		}
+		if telegramErr == nil && s.Config.Telegram.Interactive {
+			var conflict bool
+			conflict, telegramErr = sender.GetWebhookInfo(ctx)
+			if telegramErr == nil && conflict {
+				telegramErr = errors.New("Telegram webhook is already configured")
+			}
 		}
 		if telegramErr == nil && sendTest {
 			_, telegramErr = sender.Send(ctx, "FormaWatch v"+s.Version+" · Telegram 连通性测试")

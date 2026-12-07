@@ -18,7 +18,13 @@ archives:
       - README.md
       - LICENSE
       - CHANGELOG.md
+      - docs/telegram.md
+      - docs/new-low.md
+      - docs/upgrade.md
+      - docs/verification.md
       - formawatch.example.toml
+      - deploy/install.sh
+      - deploy/formawatch.toml
       - deploy/formawatch.service
       - deploy/formawatch.sysusers.conf
 checksum:

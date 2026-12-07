@@ -89,3 +89,31 @@ func write(t *testing.T, text string) string {
 	}
 	return path
 }
+
+func TestNewLowConfigUsesVisibleSellOrders(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "watch.toml")
+	raw := `[market]
+ order_source="top"
+ [[watch]]
+ id="record"
+ slug="rolling_guard"
+ mode="new_low"
+ rank=0
+ `
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	_, rules, err := Load(path)
+	if err != nil || len(rules) != 1 || rules[0].WatchMode() != "new_low" || rules[0].Target != 0 || rules[0].Side != "sell" ||
+		rules[0].Query().Source != "all" || rules[0].Query().Rank != -1 {
+		t.Fatalf("rules=%+v err=%v", rules, err)
+	}
+	for _, bad := range []string{"target_platinum=42", "side=\"buy\"", "order_source=\"top\""} {
+		if err := os.WriteFile(path, []byte(raw+bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := Load(path); err == nil {
+			t.Fatalf("accepted incompatible new_low setting %s", bad)
+		}
+	}
+}

@@ -28,7 +28,10 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 	var runnable []domain.Rule
 	var runErr error
 	for _, r := range rules {
-		if err := e.Store.Start(ctx, r.ID, started); err != nil {
+		if err := e.Store.StartRule(ctx, r, started); err != nil {
+			if errors.Is(err, storage.ErrRuleChanged) {
+				continue
+			}
 			e.Log.Error("record task start", "rule", r.ID, "error", err)
 			runErr = errors.Join(runErr, fmt.Errorf("%s: %w", r.ID, err))
 			continue
@@ -53,19 +56,32 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 	if len(valid) == 0 {
 		return runErr
 	}
-	orders, version, err := e.Market.Orders(ctx, q)
-	collected := time.Now()
+	sample, err := e.Market.Snapshot(ctx, q)
+	orders, version, collected := sample.Orders, sample.Version, sample.At
 	if err != nil {
 		return errors.Join(runErr, e.finishBatch(ctx, valid, err))
 	}
+	lowItem := item
 	for _, r := range valid {
-		result, err := e.Store.Observe(ctx, r, item, version, orders, collected, e.Destination, e.DryRun)
+		if r.WatchMode() == domain.NewLow {
+			if _, found := r.LowestSell(orders); found {
+				lowItem = e.lowNames(ctx, q, item)
+				break
+			}
+		}
+	}
+	for _, r := range valid {
+		noticeItem := item
+		if r.WatchMode() == domain.NewLow {
+			noticeItem = lowItem
+		}
+		result, err := e.Store.Observe(ctx, r, noticeItem, version, orders, collected, e.Destination, e.DryRun)
 		if err == nil {
 			e.Log.Info("listing_snapshot", "rule", r.ID, "slug", r.Slug, "source", r.Source,
 				"platform", r.Platform, "crossplay", r.Crossplay, "api_version", version,
 				"lowest_ask", result.Quote.Sell.Min, "highest_bid", result.Quote.Buy.Max,
 				"listings", result.Quote, "new_orders", result.NewOrders,
-				"price_changes", result.PriceChanges, "threshold_entries", result.ThresholdEntries, "queued", result.Queued)
+				"price_changes", result.PriceChanges, "threshold_entries", result.ThresholdEntries, "new_low", result.NewLow, "queued", result.Queued)
 			for _, message := range result.Preview {
 				e.Log.Info("dry_run_match", "rule", r.ID, "message", message)
 			}
@@ -129,6 +145,9 @@ func (e *Engine) finishBatch(ctx context.Context, rules []domain.Rule, cause err
 
 func (e *Engine) finish(ctx context.Context, r domain.Rule, cause error) error {
 	outcome, detail := "ok", ""
+	if errors.Is(cause, storage.ErrRuleChanged) {
+		return nil
+	}
 	if cause != nil {
 		outcome, detail = "error", cause.Error()
 		var failure *httpx.Error
@@ -144,7 +163,7 @@ func (e *Engine) finish(ctx context.Context, r domain.Rule, cause error) error {
 	}
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := e.Store.Finish(saveCtx, r.ID, outcome, detail, time.Now()); err != nil {
+	if err := e.Store.FinishRule(saveCtx, r, outcome, detail, time.Now()); err != nil {
 		e.Log.Error("record task finish", "rule", r.ID, "error", err)
 		cause = errors.Join(cause, err)
 	}
@@ -152,4 +171,39 @@ func (e *Engine) finish(ctx context.Context, r domain.Rule, cause error) error {
 		return fmt.Errorf("rule %s: %w", r.ID, cause)
 	}
 	return nil
+}
+
+func (e *Engine) lowNames(ctx context.Context, q domain.Query, item domain.Item) domain.Item {
+	catalog, err := e.Store.CatalogItem(ctx, q.Slug)
+	if err == nil && catalog.ID != "" {
+		if name := catalog.Languages["en"].Name; name != "" {
+			item.EnglishName = name
+		}
+		if name := catalog.Languages["zh-hans"].Name; name != "" {
+			item.ChineseName = name
+		}
+	}
+	for _, entry := range []struct {
+		lang string
+		name *string
+	}{{"en", &item.EnglishName}, {"zh-hans", &item.ChineseName}} {
+		if *entry.name != "" {
+			continue
+		}
+		if q.Language == entry.lang {
+			*entry.name = item.Name
+			continue
+		}
+		localized := q
+		localized.Language = entry.lang
+		lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		alternate, err := e.item(lookup, localized)
+		cancel()
+		if err == nil {
+			*entry.name = alternate.Name
+		} else {
+			_ = e.finishBatch(ctx, nil, err)
+		}
+	}
+	return item
 }

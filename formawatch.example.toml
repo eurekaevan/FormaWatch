@@ -25,10 +25,24 @@ retention_days = 90
 
 [telegram]
 enabled = false
+interactive = false
+# Enable both switches and set these IDs to use Telegram commands.
+allowed_user_ids = []
+allowed_chat_ids = []
+poll_timeout = "30s"
+conversation_ttl = "10m"
+default_locale = "zh-hans"
+catalog_refresh_interval = "24h"
+query_cache_ttl = "15s"
+search_page_size = 6
+watchlist_page_size = 6
+max_watch_rules = 256
+commands_per_second = 1.0
 
 [log]
 level = "info"
 
+# Optional initial rules. Imported into SQLite on the first run only.
 [[watch]]
 id = "rolling-guard-sell"
 slug = "rolling_guard"
@@ -47,3 +61,11 @@ target_platinum = 20
 rank = 0
 seller_status = "online"
 enabled = true
+
+# Track record lows for eligible sell orders. The first valid sample sets the baseline.
+# [[watch]]
+# id = "rolling-guard-record"
+# slug = "rolling_guard"
+# mode = "new_low"
+# rank = 0
+# seller_status = "ingame"

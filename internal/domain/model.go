@@ -9,10 +9,11 @@ import (
 )
 
 type Item struct {
-	ID      string
-	Slug    string
-	Name    string
-	MaxRank *int
+	ID                       string
+	Slug                     string
+	Name                     string
+	MaxRank                  *int
+	EnglishName, ChineseName string
 }
 
 type User struct {
@@ -21,20 +22,30 @@ type User struct {
 }
 
 type Order struct {
-	ID        string    `json:"id"`
-	Side      string    `json:"type"`
-	Platinum  int       `json:"platinum"`
-	Quantity  int       `json:"quantity"`
-	PerTrade  int       `json:"perTrade"`
-	Rank      *int      `json:"rank"`
-	UpdatedAt time.Time `json:"updatedAt"`
-	User      User      `json:"user"`
+	ID         string    `json:"id"`
+	Side       string    `json:"type"`
+	Platinum   int       `json:"platinum"`
+	Quantity   int       `json:"quantity"`
+	PerTrade   int       `json:"perTrade"`
+	Rank       *int      `json:"rank"`
+	Charges    *int      `json:"charges"`
+	AmberStars *int      `json:"amberStars"`
+	CyanStars  *int      `json:"cyanStars"`
+	Subtype    string    `json:"subtype"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	User       User      `json:"user"`
 }
 
 type Rule struct {
+	Mode                                               WatchMode `json:"Mode,omitempty"`
+	Revision                                           int64     `json:"-"`
 	ID, Slug, Side, Source, Platform, Language, Status string
 	Crossplay, Enabled                                 bool
 	Rank                                               *int
+	Charges                                            *int   `json:"Charges,omitempty"`
+	AmberStars                                         *int   `json:"AmberStars,omitempty"`
+	CyanStars                                          *int   `json:"CyanStars,omitempty"`
+	Subtype                                            string `json:"Subtype,omitempty"`
 	Target, MinQuantity                                int
 	Interval, Cooldown                                 time.Duration
 }
@@ -47,13 +58,29 @@ type Query struct {
 
 func (r Rule) Query() Query {
 	q := Query{r.Slug, r.Source, r.Platform, r.Language, r.Crossplay, -1}
-	if r.Source == "top" && r.Rank != nil {
+	if r.WatchMode() == NewLow {
+		q.Source = "all"
+	}
+	if q.Source == "top" && r.Rank != nil {
 		q.Rank = *r.Rank
 	}
 	return q
 }
 
+func (r Rule) HasExtraVariant() bool {
+	return r.Charges != nil || r.AmberStars != nil || r.CyanStars != nil || r.Subtype != ""
+}
+
 func (r Rule) Eligible(o Order) bool {
+	if r.WatchMode() == NewLow && (o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 ||
+		o.ID == "" || o.User.Name == "" || o.User.Status == "" || (o.Side != "sell" && o.Side != "buy")) {
+		return false
+	}
+	matches := func(want, actual *int) bool { return want == nil || actual != nil && *want == *actual }
+	if !matches(r.Charges, o.Charges) || !matches(r.AmberStars, o.AmberStars) || !matches(r.CyanStars, o.CyanStars) ||
+		(r.Subtype != "" && r.Subtype != o.Subtype) {
+		return false
+	}
 	if r.Rank != nil && (o.Rank == nil || *o.Rank != *r.Rank) {
 		return false
 	}

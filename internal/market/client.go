@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -24,6 +25,9 @@ type Client struct {
 	probeInterval time.Duration
 	limiter       *rate.Limiter
 	slot          chan struct{}
+	snapshots     snapshots
+	healthMu      sync.Mutex
+	health        Health
 	blockedUntil  time.Time // Protected by slot, including during in-flight requests.
 }
 
@@ -63,7 +67,7 @@ func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) 
 	if name == "" {
 		name = data.Slug
 	}
-	return domain.Item{ID: data.ID, Slug: data.Slug, Name: name, MaxRank: data.MaxRank}, nil
+	return domain.Item{ID: data.ID, Slug: data.Slug, Name: name, MaxRank: data.MaxRank, EnglishName: data.Languages["en"].Name, ChineseName: data.Languages["zh-hans"].Name}, nil
 }
 
 func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, string, error) {
@@ -135,7 +139,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 	}
 }
 
-func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (string, error) {
+func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (_ string, result error) {
 	select {
 	case c.slot <- struct{}{}:
 		defer func() { <-c.slot }()
@@ -157,6 +161,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	req.Header.Set("Crossplay", strconv.FormatBool(q.Crossplay))
 	req.Header.Set("Language", q.Language)
 	req.Header.Set("User-Agent", c.agent)
+	defer func() { c.record(result) }()
 	status, delay, body, err := httpx.Do(c.http, req, 16<<20)
 	if err != nil {
 		return "", err

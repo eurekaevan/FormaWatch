@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"formawatch/internal/httpx"
 )
@@ -13,10 +16,11 @@ import (
 type Client struct {
 	base, token, recipient string
 	http                   *http.Client
+	outgoingUntil          *atomic.Int64
 }
 
 func New(base, token, recipient string, client *http.Client) *Client {
-	return &Client{base: base, token: token, recipient: recipient, http: client}
+	return &Client{base: base, token: token, recipient: recipient, http: client, outgoingUntil: &atomic.Int64{}}
 }
 
 func (c *Client) GetMe(ctx context.Context) error {
@@ -46,25 +50,16 @@ func (c *Client) GetChat(ctx context.Context) error {
 }
 
 func (c *Client) Send(ctx context.Context, text string) (int64, error) {
-	var result struct {
-		MessageID int64 `json:"message_id"`
-	}
-	err := c.call(ctx, "sendMessage", struct {
-		Chat    string `json:"chat_id"`
-		Text    string `json:"text"`
-		Preview struct {
-			Disabled bool `json:"is_disabled"`
-		} `json:"link_preview_options"`
-	}{Chat: c.recipient, Text: text, Preview: struct {
-		Disabled bool `json:"is_disabled"`
-	}{Disabled: true}}, &result)
-	if err == nil && result.MessageID <= 0 {
-		err = &httpx.Error{Kind: httpx.Protocol}
-	}
-	return result.MessageID, err
+	return c.send(ctx, c.recipient, text, nil)
 }
 
 func (c *Client) call(ctx context.Context, method string, payload, result any) error {
+	outgoing := method == "sendMessage" || method == "editMessageText" || method == "editMessageReplyMarkup" || method == "answerCallbackQuery"
+	if outgoing {
+		if after := time.Until(time.UnixMilli(c.outgoingUntil.Load())); after > 0 {
+			return httpx.StatusError(http.StatusTooManyRequests, after)
+		}
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return errors.New("cannot encode Telegram request")
@@ -75,20 +70,38 @@ func (c *Client) call(ctx context.Context, method string, payload, result any) e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	status, delay, body, err := httpx.Do(c.http, req, 1<<20)
+	limit := int64(1 << 20)
+	if method == "getUpdates" {
+		limit = 4 << 20
+	}
+	status, delay, body, err := httpx.Do(c.http, req, limit)
 	if err != nil {
 		return err
 	}
 	var envelope struct {
-		OK         *bool           `json:"ok"`
-		Code       int             `json:"error_code"`
-		Result     json.RawMessage `json:"result"`
-		Parameters struct {
+		Description string          `json:"description"`
+		OK          *bool           `json:"ok"`
+		Code        int             `json:"error_code"`
+		Result      json.RawMessage `json:"result"`
+		Parameters  struct {
 			RetryAfter int64 `json:"retry_after"`
 		} `json:"parameters"`
 	}
 	decodeErr := httpx.JSON(body, &envelope)
 	delay = max(delay, httpx.Seconds(envelope.Parameters.RetryAfter))
+	if outgoing && (status == http.StatusTooManyRequests || envelope.Code == http.StatusTooManyRequests) {
+		until := time.Now().Add(max(delay, time.Second)).UnixMilli()
+		for prior := c.outgoingUntil.Load(); until > prior; prior = c.outgoingUntil.Load() {
+			if c.outgoingUntil.CompareAndSwap(prior, until) {
+				break
+			}
+		}
+	}
+	if (method == "editMessageText" || method == "editMessageReplyMarkup") &&
+		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) &&
+		strings.HasPrefix(strings.ToLower(envelope.Description), "bad request: message is not modified") {
+		return nil
+	}
 	if status < 200 || status >= 300 {
 		return httpx.StatusError(status, delay)
 	}

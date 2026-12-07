@@ -48,20 +48,25 @@ type Market struct {
 }
 
 type Watch struct {
-	ID          string    `toml:"id"`
-	Slug        string    `toml:"slug"`
-	Side        string    `toml:"side"`
-	Target      int       `toml:"target_platinum"`
-	Enabled     *bool     `toml:"enabled"`
-	Rank        *int      `toml:"rank"`
-	MinQuantity *int      `toml:"min_quantity"`
-	Status      string    `toml:"seller_status"`
-	Platform    string    `toml:"platform"`
-	Language    string    `toml:"language"`
-	Crossplay   *bool     `toml:"crossplay"`
-	Source      string    `toml:"order_source"`
-	Interval    *Duration `toml:"interval"`
-	Cooldown    *Duration `toml:"cooldown"`
+	Mode        domain.WatchMode `toml:"mode"`
+	ID          string           `toml:"id"`
+	Slug        string           `toml:"slug"`
+	Side        string           `toml:"side"`
+	Target      int              `toml:"target_platinum"`
+	Enabled     *bool            `toml:"enabled"`
+	Rank        *int             `toml:"rank"`
+	Charges     *int             `toml:"charges"`
+	AmberStars  *int             `toml:"amber_stars"`
+	CyanStars   *int             `toml:"cyan_stars"`
+	Subtype     string           `toml:"subtype"`
+	MinQuantity *int             `toml:"min_quantity"`
+	Status      string           `toml:"seller_status"`
+	Platform    string           `toml:"platform"`
+	Language    string           `toml:"language"`
+	Crossplay   *bool            `toml:"crossplay"`
+	Source      string           `toml:"order_source"`
+	Interval    *Duration        `toml:"interval"`
+	Cooldown    *Duration        `toml:"cooldown"`
 }
 
 type Config struct {
@@ -76,10 +81,8 @@ type Config struct {
 		Path          string `toml:"path"`
 		RetentionDays int    `toml:"retention_days"`
 	} `toml:"database"`
-	Telegram struct {
-		Enabled bool `toml:"enabled"`
-	} `toml:"telegram"`
-	Log struct {
+	Telegram Telegram `toml:"telegram"`
+	Log      struct {
 		Level string `toml:"level"`
 	} `toml:"log"`
 	Watches []Watch `toml:"watch"`
@@ -97,6 +100,7 @@ func Load(path string) (Config, []domain.Rule, error) {
 	c.Database.Path = "formawatch.db"
 	c.Database.RetentionDays = 90
 	c.Log.Level = "info"
+	c.Telegram = telegramDefaults()
 	file, err := os.Open(path)
 	if err != nil {
 		return c, nil, fmt.Errorf("open config: %w", err)
@@ -179,27 +183,48 @@ func (c Config) validate() error {
 		return errors.New("database.retention_days must be 1–3650")
 	case !slices.Contains([]string{"debug", "info", "warn", "error"}, c.Log.Level):
 		return errors.New("log.level must be debug, info, warn or error")
-	case len(c.Watches) == 0 || len(c.Watches) > 256:
-		return errors.New("configure 1–256 [[watch]] rules")
+	case len(c.Watches) > 256:
+		return errors.New("configure at most 256 [[watch]] rules")
+	}
+	if err := c.Telegram.validate(); err != nil {
+		return err
 	}
 	return marketOptions(c.Market.Platform, c.Market.Language, c.Market.Source, c.Market.Crossplay)
 }
 
 func (c Config) rule(w Watch) (domain.Rule, error) {
 	r := domain.Rule{
-		ID: w.ID, Slug: w.Slug, Side: w.Side, Rank: w.Rank, Target: w.Target,
+		ID: w.ID, Slug: w.Slug, Side: w.Side, Rank: w.Rank, Target: w.Target, Mode: w.Mode,
+		Charges: w.Charges, AmberStars: w.AmberStars, CyanStars: w.CyanStars, Subtype: w.Subtype,
 		Platform: inherit(w.Platform, c.Market.Platform), Language: inherit(w.Language, c.Market.Language),
 		Source: inherit(w.Source, c.Market.Source), Status: inherit(w.Status, "ingame"),
 		Crossplay: value(w.Crossplay, c.Market.Crossplay), Enabled: value(w.Enabled, true),
 		MinQuantity: value(w.MinQuantity, 1), Interval: value(w.Interval, c.Monitoring.Interval).Duration,
 		Cooldown: value(w.Cooldown, c.Monitoring.Cooldown).Duration,
 	}
+	if r.WatchMode() == domain.NewLow {
+		r.Side = inherit(w.Side, "sell")
+		r.Source = inherit(w.Source, "all")
+	}
+	for _, attribute := range []*int{r.Charges, r.AmberStars, r.CyanStars} {
+		if attribute != nil && (*attribute < 0 || *attribute > 255) {
+			return r, errors.New("charges and star counts must be 0–255")
+		}
+	}
 	switch {
+	case len(r.Subtype) > 64:
+		return r, errors.New("subtype must be at most 64 bytes")
+	case r.Source == "top" && r.HasExtraVariant():
+		return r, errors.New("charges, stars and subtype require order_source=all")
 	case !identifier.MatchString(r.Slug), !identifier.MatchString(r.ID):
 		return r, errors.New("id and slug must use 1–128 lowercase letters, digits, underscores or hyphens")
 	case r.Side != "buy" && r.Side != "sell":
 		return r, errors.New("side must be buy or sell")
-	case r.Target < 1 || r.Target > 900000:
+	case r.WatchMode() != domain.Threshold && r.WatchMode() != domain.NewLow:
+		return r, errors.New("mode must be threshold or new_low")
+	case r.WatchMode() == domain.NewLow && (r.Side != "sell" || r.Source != "all" || r.Target != 0):
+		return r, errors.New("new_low requires sell, order_source=all and no target_platinum")
+	case r.WatchMode() == domain.Threshold && (r.Target < 1 || r.Target > 900000):
 		return r, errors.New("target_platinum must be 1–900000")
 	case r.Rank != nil && (*r.Rank < 0 || *r.Rank > 255):
 		return r, errors.New("rank must be 0–255 and at most the item's maxRank")

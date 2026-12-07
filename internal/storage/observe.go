@@ -39,7 +39,7 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 				EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, r.ID, r.ID, hash); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO rules VALUES (?,?,?,?)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO rules(id,config,policy,active) VALUES (?,?,?,?)
 				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active`, r.ID, string(raw), hash, r.Enabled); err != nil {
 				return err
 			}
@@ -65,6 +65,7 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 type Observation struct {
 	Quote                                             domain.Quote
 	NewOrders, PriceChanges, ThresholdEntries, Queued int
+	NewLow                                            bool
 	Preview                                           []string
 }
 
@@ -77,16 +78,18 @@ type orderState struct {
 func (s *Store) Observe(ctx context.Context, r domain.Rule, item domain.Item, version string, orders []domain.Order, collected time.Time, destination string, dry bool) (Observation, error) {
 	result := Observation{Quote: domain.Summarize(r, orders)}
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		at := collected.UnixMilli()
-		expires := collected.Add(min(2*r.Interval, 30*time.Minute)).UnixMilli()
-		available := 0
-		if destination != "" {
-			var queued int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM notifications WHERE state IN ('queued','sending')`).Scan(&queued); err != nil {
+		var since int64
+		if r.Revision != 0 || r.WatchMode() == domain.NewLow {
+			var current int64
+			err := tx.QueryRowContext(ctx, `SELECT revision,low_since FROM rules WHERE id=? AND active=1 AND removed=0`, r.ID).Scan(&current, &since)
+			if errors.Is(err, sql.ErrNoRows) || err == nil && current != max(r.Revision, 1) {
+				return ErrRuleChanged
+			}
+			if err != nil {
 				return err
 			}
-			available = min(20, max(0, 1000-queued))
 		}
+		at := collected.UnixMilli()
 		ruleJSON, err := json.Marshal(r)
 		if err != nil {
 			return err
@@ -95,49 +98,72 @@ func (s *Store) Observe(ctx context.Context, r domain.Rule, item domain.Item, ve
 		if err != nil {
 			return err
 		}
-		// Prefer the most favorable orders when a large batch hits the threshold.
-		ordered := slices.Clone(orders)
-		slices.SortStableFunc(ordered, func(a, b domain.Order) int {
-			if r.Side == "buy" {
-				return b.Platinum - a.Platinum
-			}
-			return a.Platinum - b.Platinum
-		})
-		for _, o := range ordered {
-			if o.Side != r.Side {
-				continue
-			}
-			change, err := observeOrder(ctx, tx, r, item, o, collected, expires, destination, available, dry && len(result.Preview) < 20)
-			if err != nil {
+		if r.WatchMode() == domain.NewLow {
+			if err := observeNewLow(ctx, tx, r, item, orders, collected, since, destination, dry, &result); err != nil {
 				return err
 			}
-			result.NewOrders += change.NewOrders
-			result.PriceChanges += change.PriceChanges
-			result.ThresholdEntries += change.ThresholdEntries
-			result.Queued += change.Queued
-			available -= change.Queued
-			result.Preview = append(result.Preview, change.Preview...)
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND last_seen<>? AND EXISTS
-			(SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-			AND n.state='queued' AND n.attempts=0)`, r.ID, at); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued'
-			AND EXISTS (SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id AND s.last_seen<>?)`,
-			at, r.ID, at); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET present=0 WHERE rule_id=? AND present=1 AND last_seen<>?`, r.ID, at); err != nil {
+		} else if err := observeThreshold(ctx, tx, r, item, orders, collected, destination, dry, &result); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO listing_snapshots
 			(rule_id,collected_at,market_source,rule_config,api_version,quote_json,new_orders,price_changes,threshold_entries)
-			VALUES (?,?,?,?,?,?,?,?,?)`, r.ID, at, r.Source, string(ruleJSON), version, string(quote),
-			result.NewOrders, result.PriceChanges, result.ThresholdEntries)
+			SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+			 SELECT 1 FROM listing_snapshots WHERE rule_id=? AND collected_at=? AND rule_config=?)`, r.ID, at, r.Source, string(ruleJSON), version, string(quote),
+			result.NewOrders, result.PriceChanges, result.ThresholdEntries, r.ID, at, string(ruleJSON))
 		return err
 	})
 	return result, err
+}
+
+func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, orders []domain.Order,
+	collected time.Time, destination string, dry bool, result *Observation) error {
+	at := collected.UnixMilli()
+	expires := collected.Add(min(2*r.Interval, 30*time.Minute)).UnixMilli()
+	available := 0
+	if destination != "" {
+		var queued int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM notifications WHERE state IN ('queued','sending') AND low_event_id IS NULL`).Scan(&queued); err != nil {
+			return err
+		}
+		available = min(20, max(0, 1000-queued))
+	}
+	// Prefer the most favorable orders when a large batch hits the threshold.
+	ordered := slices.Clone(orders)
+	slices.SortStableFunc(ordered, func(a, b domain.Order) int {
+		if r.Side == "buy" {
+			return b.Platinum - a.Platinum
+		}
+		return a.Platinum - b.Platinum
+	})
+	for _, o := range ordered {
+		if o.Side != r.Side {
+			continue
+		}
+		change, err := observeOrder(ctx, tx, r, item, o, collected, expires, destination, available, dry && len(result.Preview) < 20)
+		if err != nil {
+			return err
+		}
+		result.NewOrders += change.NewOrders
+		result.PriceChanges += change.PriceChanges
+		result.ThresholdEntries += change.ThresholdEntries
+		result.Queued += change.Queued
+		available -= change.Queued
+		result.Preview = append(result.Preview, change.Preview...)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND last_seen<>? AND EXISTS
+			(SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
+			AND n.state='queued' AND n.attempts=0)`, r.ID, at); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued'
+			AND EXISTS (SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id AND s.last_seen<>?)`,
+		at, r.ID, at); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET present=0 WHERE rule_id=? AND present=1 AND last_seen<>?`, r.ID, at); err != nil {
+		return err
+	}
+	return nil
 }
 
 func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, o domain.Order, collected time.Time, expires int64, destination string, available int, dry bool) (Observation, error) {
@@ -179,9 +205,9 @@ func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.It
 			result.Preview = []string{domain.Notification(item, r, o, collected)}
 			handled = true
 		} else if available > 0 {
-			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at)
-				VALUES (?,?,?,?,'queued',?,?,?,?) ON CONFLICT DO NOTHING`,
-				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires)
+			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at,rule_revision)
+				VALUES (?,?,?,?,'queued',?,?,?,?,?) ON CONFLICT DO NOTHING`,
+				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires, max(r.Revision, 1))
 			if err != nil {
 				return result, err
 			}

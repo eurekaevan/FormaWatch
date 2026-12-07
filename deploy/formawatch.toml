@@ -1,0 +1,20 @@
+[market]
+order_source = "top"
+
+[database]
+path = "/var/lib/formawatch/formawatch.db"
+
+[telegram]
+enabled = true
+# Set interactive = true and add your own private Telegram numeric ID.
+interactive = false
+allowed_user_ids = []
+allowed_chat_ids = []
+
+[[watch]]
+id = "rolling-guard-sell"
+slug = "rolling_guard"
+side = "sell"
+rank = 0
+seller_status = "ingame"
+target_platinum = 15

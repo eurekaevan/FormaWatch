@@ -1,0 +1,146 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+)
+
+type BotKey struct {
+	Bot        string
+	User, Chat int64
+}
+type BotAction struct {
+	Key                                              BotKey
+	Session, Preference, Reply, Conflict, LimitReply []byte
+	SaveSession                                      bool
+	Rule                                             *RuleChange
+	Expires                                          time.Time
+}
+
+func (s *Store) Offset(ctx context.Context, bot string) (int64, time.Time, error) {
+	var id, at int64
+	err := s.db.QueryRowContext(ctx, `SELECT next_id,updated_at FROM bot_offsets WHERE bot=?`, bot).Scan(&id, &at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, time.Time{}, nil
+	}
+	return id, time.UnixMilli(at), err
+}
+
+func (s *Store) ResetOffset(ctx context.Context, bot string, cutoff time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM bot_offsets WHERE bot=? AND updated_at<=?`, bot, cutoff.UnixMilli())
+	return err
+}
+
+func (s *Store) Session(ctx context.Context, key BotKey, now time.Time) ([]byte, error) {
+	var body []byte
+	err := s.db.QueryRowContext(ctx, `SELECT body FROM bot_sessions WHERE bot=? AND user_id=? AND chat_id=? AND expires_at>?`,
+		key.Bot, key.User, key.Chat, now.UnixMilli()).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return body, err
+}
+
+func (s *Store) Preference(ctx context.Context, key BotKey) (string, error) {
+	var body string
+	err := s.db.QueryRowContext(ctx, `SELECT body FROM bot_preferences WHERE bot=? AND user_id=?`, key.Bot, key.User).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return body, err
+}
+
+// CommitUpdate acknowledges an update locally only after its state and reply are durable.
+func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action BotAction, now time.Time) (bool, error) {
+	changed := false
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `INSERT INTO bot_offsets VALUES(?,?,?) ON CONFLICT(bot) DO UPDATE SET
+    next_id=excluded.next_id, updated_at=excluded.updated_at WHERE bot_offsets.next_id<excluded.next_id`, bot, id+1, now.UnixMilli())
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count == 0 {
+			return err
+		}
+		if action.Rule != nil {
+			switch err := changeRule(ctx, tx, *action.Rule, now); {
+			case errors.Is(err, ErrRuleChanged):
+				action.Reply = action.Conflict
+			case errors.Is(err, ErrRuleLimit):
+				action.Reply = action.LimitReply
+			case err != nil:
+				return err
+			default:
+				changed = true
+			}
+		}
+		if action.SaveSession {
+			if len(action.Session) == 0 {
+				_, err = tx.ExecContext(ctx, `DELETE FROM bot_sessions WHERE bot=? AND user_id=? AND chat_id=?`, bot, action.Key.User, action.Key.Chat)
+			} else {
+				_, err = tx.ExecContext(ctx, `INSERT INTO bot_sessions VALUES(?,?,?,?,?) ON CONFLICT(bot,user_id,chat_id) DO UPDATE SET
+    body=excluded.body,expires_at=excluded.expires_at`, bot, action.Key.User, action.Key.Chat, action.Session, action.Expires.UnixMilli())
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if len(action.Preference) > 0 {
+			_, err = tx.ExecContext(ctx, `INSERT INTO bot_preferences VALUES(?,?,?) ON CONFLICT(bot,user_id) DO UPDATE SET body=excluded.body`,
+				bot, action.Key.User, string(action.Preference))
+			if err != nil {
+				return err
+			}
+		}
+		if len(action.Reply) > 0 {
+			_, err = tx.ExecContext(ctx, `INSERT INTO bot_replies VALUES(?,?,?,?)`, bot, id, action.Reply, action.Expires.UnixMilli())
+		}
+		return err
+	})
+	return changed && err == nil, err
+}
+
+func (s *Store) PendingReply(ctx context.Context, bot string, now time.Time) (int64, []byte, error) {
+	var id int64
+	var body []byte
+	err := s.db.QueryRowContext(ctx, `SELECT update_id,body FROM bot_replies WHERE bot=? AND expires_at>? ORDER BY update_id LIMIT 1`,
+		bot, now.UnixMilli()).Scan(&id, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil, nil
+	}
+	return id, body, err
+}
+
+func (s *Store) CompleteReply(ctx context.Context, bot string, id int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM bot_replies WHERE bot=? AND update_id=?`, bot, id)
+	return err
+}
+
+func (s *Store) SaveCallback(ctx context.Context, bot, token string, chat int64, id string, rev int64, expires time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO bot_callbacks VALUES(?,?,?,?,?,?)`, token, bot, chat, id, rev, expires.UnixMilli())
+	return err
+}
+func (s *Store) Callback(ctx context.Context, bot, token string, chat int64, now time.Time) (string, int64, error) {
+	var id string
+	var rev int64
+	err := s.db.QueryRowContext(ctx, `SELECT rule_id,revision FROM bot_callbacks
+  WHERE token=? AND bot=? AND chat_id=? AND expires_at>?`, token, bot, chat, now.UnixMilli()).Scan(&id, &rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, nil
+	}
+	return id, rev, err
+}
+
+func (s *Store) PruneBot(ctx context.Context, now time.Time) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{"bot_replies", "bot_sessions", "bot_callbacks"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE expires_at<=?", now.UnixMilli()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

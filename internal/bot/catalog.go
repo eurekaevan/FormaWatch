@@ -1,0 +1,365 @@
+package bot
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"formawatch/internal/config"
+	"formawatch/internal/domain"
+	"formawatch/internal/market"
+)
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
+
+func itemURL(slug string) string { return "https://warframe.market/items/" + url.PathEscape(slug) }
+func trim(value string, limit int) string {
+	r := []rune(strings.Join(strings.Fields(value), " "))
+	return string(r[:min(len(r), limit)])
+}
+func (b *Bot) query(slug string, rank *int, source string) domain.Query {
+	return domain.Rule{Slug: slug, Rank: rank, Source: source, Platform: b.Config.Market.Platform,
+		Crossplay: b.Config.Market.Crossplay, Language: b.Config.Market.Language}.Query()
+}
+
+func (i *interaction) locale(ctx context.Context) string {
+	p, err := i.bot.Store.Preference(ctx, i.key)
+	if err == nil && p != "" {
+		return p
+	}
+	return i.bot.Config.Telegram.DefaultLocale
+}
+func displayName(item market.CatalogItem, locale string) string {
+	name, en := trim(item.Name("zh-hans"), 120), trim(item.Name("en"), 120)
+	if item.Languages["zh-hans"].Name == "" || name == en {
+		return en
+	}
+	if locale == "en" {
+		return en + " / " + name
+	}
+	return name + " / " + en
+}
+
+func (i *interaction) item(ctx context.Context, slug string) (market.CatalogItem, error) {
+	if !slugPattern.MatchString(slug) {
+		return market.CatalogItem{}, fmt.Errorf("请输入有效的商品 slug，或使用 /search。")
+	}
+	item, err := i.bot.Store.CatalogItem(ctx, slug)
+	if err != nil {
+		return item, fmt.Errorf("本地商品目录读取失败。")
+	}
+	if item.ID != "" {
+		return item, nil
+	}
+	lookup, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	item, err = i.bot.Market.CatalogItem(lookup, i.bot.query(slug, nil, "all"))
+	if err != nil {
+		i.bot.marketError(ctx, err)
+		return item, fmt.Errorf("商品不存在或市场暂时不可用。可使用 /search 查询本地目录。")
+	}
+	return item, nil
+}
+
+func normalized(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, s)
+}
+func relevance(needle, name string) int {
+	switch {
+	case name == needle:
+		return 0
+	case strings.HasPrefix(name, needle):
+		return 1
+	case strings.Contains(name, needle):
+		return 2
+	case len([]rune(needle)) >= 4 && fuzzy(needle, name):
+		return 3
+	}
+	return 4
+}
+
+// A small edit-distance window against prefixes and shorter names.
+func fuzzy(needle, name string) bool {
+	a, b := []rune(needle), []rune(name)
+	if len(a) > 48 || len(b) < len(a)-1 {
+		return false
+	}
+	b = b[:min(len(b), len(a)+1)]
+	var prev, cur [50]int
+	for j := range len(b) + 1 {
+		prev[j] = j
+	}
+	for n, r := range a {
+		cur[0] = n + 1
+		for j, c := range b {
+			cost := 1
+			if r == c {
+				cost = 0
+			}
+			cur[j+1] = min(prev[j]+cost, prev[j+1]+1, cur[j]+1)
+		}
+		prev, cur = cur, prev
+	}
+	for n := len(a) - 1; n <= len(b); n++ {
+		if prev[n] <= 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func matchItems(items []market.CatalogItem, query string) []market.CatalogItem {
+	needle := normalized(query)
+	if needle == "" {
+		return nil
+	}
+	type match struct {
+		item  market.CatalogItem
+		score int
+	}
+	var found []match
+	for _, item := range items {
+		score := relevance(needle, normalized(item.Slug))
+		for _, lang := range []string{"en", "zh-hans"} {
+			score = min(score, relevance(needle, normalized(item.Languages[lang].Name)))
+		}
+		if score < 4 {
+			found = append(found, match{item, score})
+		}
+	}
+	slices.SortFunc(found, func(a, b match) int {
+		if a.score != b.score {
+			return a.score - b.score
+		}
+		return strings.Compare(a.item.Slug, b.item.Slug)
+	})
+	result := make([]market.CatalogItem, 0, len(found))
+	for _, f := range found {
+		result = append(result, f.item)
+	}
+	return result
+}
+
+func (i *interaction) searchInput() error {
+	label := "请输入商品名称或 slug。"
+	if i.session.Mode == "watch" {
+		label = "添加监控：请输入商品名称或 slug。"
+	}
+	return i.view(label, "search-input", []choice{button("主菜单", "cmd start"), button("取消", "cmd cancel")})
+}
+func (i *interaction) search(ctx context.Context, query string, page int) error {
+	i.session.Search, i.session.Page = query, page
+	if len([]rune(query)) > 64 || normalized(query) == "" {
+		return i.say("请输入 1–64 个有效字符。")
+	}
+	items, err := i.bot.Store.Catalog(ctx)
+	if err != nil {
+		return err
+	}
+	if len(items) == 0 {
+		return i.view("本地商品目录尚未同步。已知 slug 可用 /price slug 查询。", "search-input",
+			[]choice{button("刷新目录", "refresh"), button("主菜单", "cmd start")})
+	}
+	found := matchItems(items, query)
+	if len(found) == 0 {
+		return i.view("没有匹配商品，请重新输入关键词。", "search-input", []choice{button("主菜单", "cmd start")})
+	}
+	start, end, last := pageBounds(len(found), page, i.bot.Config.Telegram.SearchPageSize)
+	rows := make([][]choice, 0, 12)
+	locale := i.locale(ctx)
+	for _, item := range found[start:end] {
+		rows = append(rows, []choice{button(displayName(item, locale), "choose "+item.Slug)})
+	}
+	rows = append(rows, pager(page, last, "search "), []choice{button("重新搜索", "search-input"), button("取消", "cmd cancel")})
+	title := fmt.Sprintf("搜索 %s · %d 项 · 第 %d/%d 页", query, len(found), page+1, last+1)
+	if locale == "en" {
+		title = fmt.Sprintf("Search %s · %d items · Page %d/%d", query, len(found), page+1, last+1)
+	}
+	return i.view(title, "search-results", rows...)
+}
+
+func pageBounds(n, page, size int) (int, int, int) {
+	size = max(size, 1)
+	last := max(n-1, 0) / size
+	start := min(max(page, 0), last) * size
+	return start, min(start+size, n), last
+}
+func pager(page, last int, command string) []choice {
+	var row []choice
+	if page > 0 {
+		row = append(row, button("上一页", command+strconv.Itoa(page-1)))
+	}
+	if page < last {
+		row = append(row, button("下一页", command+strconv.Itoa(page+1)))
+	}
+	return row
+}
+
+func (i *interaction) priceRule(slug string) domain.Rule {
+	c := i.bot.Config.Market
+	return domain.Rule{Slug: slug, Source: c.Source, Platform: c.Platform, Crossplay: c.Crossplay, Language: c.Language,
+		Status: "any", MinQuantity: 1}
+}
+
+func (i *interaction) chooseItem(ctx context.Context, item market.CatalogItem) error {
+	r := i.priceRule(item.Slug)
+	if i.session.Mode == "watch" {
+		var err error
+		r, err = i.bot.Config.Rule(config.Watch{ID: "w-" + strings.ToLower(token()), Slug: item.Slug, Side: "sell", Target: 1})
+		if err != nil {
+			return err
+		}
+	}
+	i.session.Draft = r
+	i.session.ThresholdSource = r.Source
+	return i.rankView(ctx)
+}
+func (i *interaction) rankView(ctx context.Context) error {
+	item, err := i.item(ctx, i.session.Draft.Slug)
+	if err != nil {
+		return i.say(err.Error())
+	}
+	if item.MaxRank == nil {
+		return i.nextVariant(ctx, item)
+	}
+	var rows [][]choice
+	if *item.MaxRank <= 20 {
+		for n := 0; n <= *item.MaxRank; n++ {
+			if n%5 == 0 {
+				rows = append(rows, nil)
+			}
+			rows[len(rows)-1] = append(rows[len(rows)-1], button(strconv.Itoa(n), "rank "+strconv.Itoa(n)))
+		}
+	}
+	rows = append(rows, backCancel(i.searchBack()))
+	return i.view(fmt.Sprintf("%s · 请选择 Rank 0–%d，也可输入数字。", displayName(item, i.locale(ctx)), *item.MaxRank), "rank", rows...)
+}
+func (i *interaction) selectRank(ctx context.Context, input string) error {
+	r := i.session.Draft
+	item, err := i.item(ctx, r.Slug)
+	if err != nil {
+		return i.say(err.Error())
+	}
+	n, ok := parseInt(input)
+	if item.MaxRank == nil {
+		return i.say("该商品没有 Rank，请省略 Rank 参数。")
+	}
+	if !ok || n < 0 || n > *item.MaxRank {
+		return i.say(fmt.Sprintf("请输入 0–%d 的 Rank。", *item.MaxRank))
+	}
+	i.session.Draft.Rank = &n
+	return i.nextVariant(ctx, item)
+}
+
+type variantField struct {
+	key   string
+	max   *int
+	value *int
+}
+
+func variants(item market.CatalogItem, r domain.Rule) []variantField {
+	return []variantField{{"rank", item.MaxRank, r.Rank}, {"charges", item.MaxCharges, r.Charges},
+		{"amber_stars", item.MaxAmberStars, r.AmberStars}, {"cyan_stars", item.MaxCyanStars, r.CyanStars}}
+}
+func validateItem(item market.CatalogItem, r domain.Rule) error {
+	for _, field := range variants(item, r) {
+		switch {
+		case field.max == nil && field.value != nil:
+			return fmt.Errorf("商品不支持 %s。", field.key)
+		case field.max != nil && (field.value == nil || *field.value < 0 || *field.value > *field.max):
+			return fmt.Errorf("请指定 %s（0–%d）。", field.key, *field.max)
+		}
+	}
+	if (len(item.Subtypes) > 0 && !slices.Contains(item.Subtypes, r.Subtype)) || (len(item.Subtypes) == 0 && r.Subtype != "") {
+		return fmt.Errorf("请选择商品支持的 subtype。")
+	}
+	if r.Source == "top" && r.HasExtraVariant() {
+		return fmt.Errorf("该属性组合需使用 source=all。")
+	}
+	return nil
+}
+func (i *interaction) nextVariant(ctx context.Context, item market.CatalogItem) error {
+	r := &i.session.Draft
+	var instructions []string
+	for _, v := range variants(item, *r) {
+		if v.key != "rank" && v.max != nil && v.value == nil {
+			instructions = append(instructions, fmt.Sprintf("%s=0（范围 0–%d）", v.key, *v.max))
+		}
+	}
+	if len(item.Subtypes) > 0 && r.Subtype == "" {
+		instructions = append(instructions, "subtype="+strings.Join(item.Subtypes, " / "))
+	}
+	if len(instructions) > 0 {
+		return i.view("请输入以空格分隔的商品属性。\n"+strings.Join(instructions, "\n"), "variant", backCancel("rank-view"))
+	}
+	if r.HasExtraVariant() {
+		r.Source = "all"
+		i.session.ThresholdSource = "all"
+	}
+	if err := validateItem(item, *r); err != nil {
+		return i.say(err.Error())
+	}
+	if i.session.Mode == "watch" {
+		return i.watchMode()
+	}
+	return i.price(ctx, *r)
+}
+func (i *interaction) variant(ctx context.Context, input string) error {
+	r := i.session.Draft
+	for _, field := range strings.Fields(input) {
+		key, _, _ := strings.Cut(field, "=")
+		if !slices.Contains([]string{"charges", "subtype", "amber_stars", "cyan_stars"}, key) {
+			return i.say("请输入所列的交易属性。")
+		}
+	}
+	if err := applyFields(&r, strings.Fields(input)); err != nil {
+		return i.say(err.Error())
+	}
+	item, err := i.item(ctx, r.Slug)
+	if err != nil {
+		return i.say(err.Error())
+	}
+	r.Source = "all"
+	if err := validateItem(item, r); err != nil {
+		return i.say(err.Error())
+	}
+	i.session.Draft = r
+	return i.nextVariant(ctx, item)
+}
+
+func (i *interaction) searchBack() string {
+	if i.session.Search != "" {
+		return "search " + strconv.Itoa(i.session.Page)
+	}
+	return "search-input"
+}
+
+func (i *interaction) attributeBack(ctx context.Context) error {
+	r := &i.session.Draft
+	if r.HasExtraVariant() {
+		r.Charges, r.AmberStars, r.CyanStars, r.Subtype = nil, nil, nil, ""
+		item, err := i.item(ctx, r.Slug)
+		if err != nil {
+			return i.say(err.Error())
+		}
+		return i.nextVariant(ctx, item)
+	}
+	if r.Rank != nil {
+		return i.rankView(ctx)
+	}
+	if i.session.Search != "" {
+		return i.search(ctx, i.session.Search, i.session.Page)
+	}
+	return i.searchInput()
+}

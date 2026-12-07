@@ -6,12 +6,17 @@ import (
 	"fmt"
 	"time"
 
+	"formawatch/internal/bot"
 	"formawatch/internal/httpx"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
 
 func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool) error {
+	return s.dispatchWithBot(ctx, store, sender, destination, once, nil)
+}
+
+func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool, controller *bot.Bot) error {
 	// One delivery per second at most, including retries and health alerts.
 	var deliveryErr error
 	for ctx.Err() == nil {
@@ -39,7 +44,26 @@ func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *tel
 			continue
 		}
 		started := time.Now()
-		messageID, err := sender.Send(ctx, n.Text)
+		var keys telegram.Keyboard
+		if controller != nil {
+			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n.RuleID, n.Revision, n.Slug, n.Text, n.NewLow)
+		}
+		valid, err := store.CurrentNotification(ctx, n)
+		if err != nil {
+			return err
+		}
+		if !valid {
+			if err := store.Complete(ctx, n, destination, "cancelled", 0, "rule revision superseded", time.Time{}, time.Time{}, time.Now()); err != nil {
+				return err
+			}
+			continue
+		}
+		var messageID int64
+		if len(keys) > 0 {
+			messageID, err = sender.SendKeyboard(ctx, sender.RecipientID(), n.Text, keys)
+		} else {
+			messageID, err = sender.Send(ctx, n.Text)
+		}
 		final, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
 		if saveErr != nil {
 			return saveErr
@@ -65,7 +89,7 @@ func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n s
 		case ctx.Err() != nil:
 			state = "uncertain"
 		case errors.As(err, &failure) && failure.Retryable():
-			next = now.Add(max(httpx.Delay(s.Config.HTTP, n.Attempts-1), failure.RetryAfter))
+			next = now.Add(max(httpx.Delay(s.Config.HTTP, min(n.Attempts-1, 32)), failure.RetryAfter))
 			if failure.Kind == httpx.Throttled {
 				block = next
 			}
@@ -76,6 +100,21 @@ func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n s
 			}
 		case errors.As(err, &failure) && failure.Kind == httpx.Protocol:
 			state = "uncertain"
+		}
+		if n.NewLow {
+			// A price record survives an unavailable destination or an uncertain send.
+			// Keep retrying durable events after the regular notification retry budget.
+			state = "queued"
+			if next.IsZero() {
+				next = now.Add(time.Hour)
+				if ctx.Err() != nil {
+					next = now.Add(s.Config.HTTP.RetryBase.Duration)
+				}
+			} else if n.Attempts > s.Config.HTTP.MaxRetries {
+				if minimum := now.Add(time.Minute); next.Before(minimum) {
+					next = minimum
+				}
+			}
 		}
 		s.Log.Warn("telegram_delivery_error", "notification", n.ID, "state", state, "attempt", n.Attempts, "error", err)
 	} else {
