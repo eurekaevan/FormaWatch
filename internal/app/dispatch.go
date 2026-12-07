@@ -30,7 +30,7 @@ func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *tel
 				}
 				delay = max(time.Until(next), 0)
 				if delay > s.Config.HTTP.RetryMax.Duration {
-					return errors.Join(deliveryErr, fmt.Errorf("Telegram notification deferred until %s", next.UTC().Format(time.RFC3339)))
+					return errors.Join(deliveryErr, fmt.Errorf("deferred Telegram notification until %s", next.UTC().Format(time.RFC3339)))
 				}
 			}
 			if err := httpx.Wait(ctx, delay); err != nil {
@@ -45,7 +45,7 @@ func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *tel
 			return saveErr
 		}
 		if once && final {
-			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("Telegram notification %d: %w", n.ID, err))
+			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("deliver Telegram notification %d: %w", n.ID, err))
 		}
 		if err := httpx.Wait(ctx, max(time.Second-time.Since(started), 0)); err != nil {
 			return err
