@@ -27,10 +27,11 @@ func main() {
 	ctx := context.Background()
 	marketErr := market(ctx, client)
 	telegramErr := telegram(ctx, client)
-	for _, err := range []error{marketErr, telegramErr} {
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-		}
+	if marketErr != nil {
+		fmt.Fprintf(os.Stderr, "Warframe Market: %v\n", marketErr)
+	}
+	if telegramErr != nil {
+		fmt.Fprintf(os.Stderr, "Telegram getMe: %v\n", telegramErr)
 	}
 	if marketErr != nil || telegramErr != nil {
 		os.Exit(1)
@@ -54,10 +55,10 @@ func market(ctx context.Context, client *http.Client) error {
 		Data    struct{ Buy, Sell []json.RawMessage }
 	}
 	if err := probe(client, req, &result); err != nil {
-		return fmt.Errorf("Warframe Market: %w", err)
+		return err
 	}
 	if result.Version == "" || string(result.Error) != "null" || result.Data.Buy == nil || result.Data.Sell == nil {
-		return errors.New("Warframe Market: unexpected API response")
+		return errors.New("unexpected API response")
 	}
 	fmt.Printf("Warframe Market HTTP 200 apiVersion=%s buy=%d sell=%d\n", result.Version, len(result.Data.Buy), len(result.Data.Sell))
 	return nil
@@ -69,25 +70,25 @@ func telegram(ctx context.Context, client *http.Client) error {
 		path = filepath.Join(dir, "telegram_token")
 	}
 	if path == "" {
-		return errors.New("Telegram getMe: pending (no token file supplied)")
+		return errors.New("pending (no token file supplied)")
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return errors.New("Telegram getMe: credential file unavailable")
+		return errors.New("credential file unavailable")
 	}
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-		return errors.New("Telegram getMe: credential file must be regular and private")
+		return errors.New("credential file must be regular and private")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 513))
 	token := strings.TrimSpace(string(data))
 	if err != nil || len(data) > 512 || !tokenPattern.MatchString(token) {
-		return errors.New("Telegram getMe: invalid credential")
+		return errors.New("invalid credential")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.telegram.org/bot"+token+"/getMe", nil)
 	if err != nil {
-		return errors.New("Telegram getMe: cannot construct request")
+		return errors.New("cannot construct request")
 	}
 	var result struct {
 		OK     bool `json:"ok"`
@@ -96,10 +97,10 @@ func telegram(ctx context.Context, client *http.Client) error {
 		} `json:"result"`
 	}
 	if err := probe(client, req, &result); err != nil {
-		return fmt.Errorf("Telegram getMe: %w", err)
+		return err
 	}
 	if !result.OK || !result.Result.IsBot {
-		return errors.New("Telegram getMe: unexpected API response")
+		return errors.New("unexpected API response")
 	}
 	fmt.Println("Telegram getMe HTTP 200 ok=true")
 	return nil
