@@ -64,14 +64,16 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 ## 发布 GitHub Release
 
-把已通过 CI 的提交推送到 GitHub，再为同一提交创建并推送版本标签。以下命令适用于 Fedora Linux 45 上的 Git 和 Bash，以首次发布 `v0.1.0` 为例：
+把提交推送到 `main` 时，Release 工作流会检查新增提交的消息。消息含有 `v0.1.0` 或 `v0.2.0-rc.1` 这样的版本文字时，对应提交通过依赖校验、测试和 lint 后，工作流会自动创建同名 Git 标签并发布。
+
+以下命令适用于 Fedora Linux 45 上的 Git 和 Bash。以首次发布 `v0.1.0` 为例，在 `main` 上暂存本次要发布的变更后执行：
 
 ```bash
-git tag -a v0.1.0 -m 'FormaWatch v0.1.0'
-git push origin refs/tags/v0.1.0
+git commit -m '发布 v0.1.0'
+git push origin main
 ```
 
-Release 工作流会运行依赖校验、测试和 lint，再由 GoReleaser 发布两种架构的静态二进制归档和 `checksums.txt`。归档包含示例配置和 systemd 部署文件。[GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
+每条发布提交消息应只写一个版本。有多个不同版本时，工作流会报错并列出候选版本。提交消息里单独出现的 `v` 开头的语义版本也会被当作发布指令，包括对依赖版本的引用。一次推送包含多条发布提交时，各版本从各自的提交构建，同一版本重复出现时采用本次推送中最后一个匹配的提交。GoReleaser 会发布两种架构的静态二进制归档和 `checksums.txt`。归档包含示例配置和 systemd 部署文件。[GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
 
 ## 在 VPS 上下载和预演
 

@@ -1,7 +1,7 @@
 name: Release
 on:
   push:
-    tags: ['v*']
+    branches: [main]
 
 permissions:
   contents: read
@@ -10,7 +10,62 @@ env:
   GOTOOLCHAIN: local
 
 jobs:
+  detect:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    outputs:
+      releases: ${{ steps.versions.outputs.releases }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find version tags in commit messages
+        id: versions
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          number = r"(?:0|[1-9][0-9]*)"
+          identifier = rf"(?:{number}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          version = re.compile(
+              rf"(?<![A-Za-z0-9_./+-])v{number}\.{number}\.{number}"
+              rf"(?:-{identifier}(?:\.{identifier})*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?![A-Za-z0-9_+/-]|\.[A-Za-z0-9_-])"
+          )
+          before = os.environ["BEFORE_SHA"]
+          revision = ["-1", "HEAD"] if before == "0" * 40 else [f"{before}..HEAD"]
+          fields = subprocess.check_output(
+              ["git", "log", "--reverse", "-z", "--format=%H%x00%B", *revision], text=True
+          ).split("\0")
+          releases = {}
+          for sha, message in zip(fields[::2], fields[1::2]):
+              tags = set(version.findall(message))
+              if len(tags) > 1:
+                  raise SystemExit(f"Commit {sha[:12]} has multiple release versions: {', '.join(sorted(tags))}")
+              if tags:
+                  tag = tags.pop()
+                  releases[tag] = {"tag": tag, "sha": sha}
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("releases=" + json.dumps(list(releases.values())), file=output)
+          PY
+
   release:
+    needs: detect
+    if: ${{ needs.detect.outputs.releases != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.detect.outputs.releases) }}
+    concurrency:
+      group: release-${{ matrix.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -18,6 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ matrix.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -31,9 +87,31 @@ jobs:
         with:
           version: v2.14.0
           args: --modules-download-mode=readonly
+      - name: Create Git tag for the checked commit
+        id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ matrix.tag }}
+        run: |
+          tag_ref="refs/tags/$RELEASE_TAG"
+          commit=$(git rev-parse HEAD)
+          if git show-ref --verify --quiet "$tag_ref"; then
+            if [[ "$(git rev-parse "$tag_ref^{commit}")" != "$commit" ]]; then
+              printf 'Tag %s already points to a different commit.\n' "$RELEASE_TAG" >&2
+              exit 1
+            fi
+            if draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft' 2>/dev/null) && [[ "$draft" == false ]]; then
+              echo 'published=true' >> "$GITHUB_OUTPUT"
+            fi
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$tag_ref" -f sha="$commit" --silent
+            git tag "$RELEASE_TAG" "$commit"
+          fi
       - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+        if: ${{ steps.tag.outputs.published != 'true' }}
         with:
           version: v2.20.0
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ matrix.tag }}
