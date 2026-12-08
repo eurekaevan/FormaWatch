@@ -139,6 +139,14 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         run: |
+          # The hosted image makes /usr/local/bin and its contents writable for npm.
+          # Use a clean directory on the VM disk for the production install path.
+          stat -c 'Runner install directory: %a %U:%G %n' /usr/local/bin
+          install_dir=$(sudo /usr/bin/mktemp -d /var/tmp/formawatch-ci-bin.XXXXXXXX)
+          sudo /usr/bin/chmod 0755 "$install_dir"
+          sudo /usr/bin/mount --bind "$install_dir" /usr/local/bin
+          # Detach even when a failed test leaves a service using the mount.
+          trap 'sudo /usr/bin/umount --lazy /usr/local/bin' EXIT
           printf '%s\n' formawatch-systemd-acceptance | sudo tee /etc/formawatch-disposable-test >/dev/null
           sudo bash tests/deploy/systemd-upgrade.sh \
             "$RUNNER_TEMP/baseline/formawatch_0.3.0_linux_amd64.tar.gz" "$RUNNER_TEMP/baseline/checksums.txt" \
