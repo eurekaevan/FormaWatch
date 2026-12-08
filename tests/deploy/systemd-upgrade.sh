@@ -19,7 +19,7 @@ systemd-detect-virt --vm --quiet || fail 'a disposable virtual machine is requir
 [[ -f /etc/formawatch-disposable-test ]] || fail 'missing disposable VM marker'
 assert_eq formawatch-systemd-acceptance "$(< /etc/formawatch-disposable-test)"
 systemctl list-units --no-legend >/dev/null
-for cmd in curl flock journalctl openssl python3 setsid sha256sum sqlite3 systemd-sysusers tar; do
+for cmd in curl flock journalctl openssl python3 setsid sha256sum sqlite3 systemd-run systemd-sysusers tar; do
     command -v "$cmd" >/dev/null || fail "required tool missing: $cmd"
 done
 
@@ -137,6 +137,28 @@ printf '%s\n' '987654321:offline_acceptance_fixture' > "$conf/credentials/telegr
 printf '%s\n' 42 > "$conf/credentials/telegram_chat_id"
 install -d -m 0700 -o formawatch -g formawatch -- "$control"
 install -d -m 0755 -- "$dropin"
+
+# The original v0.3.0 binary rejects the ACL mask used by newer systemd
+# credential mounts. Cases that start v0.3.0 use private fixture copies.
+legacy_dropin="$dropin/legacy-test-credentials.conf"
+credential_mode=$(systemd-run --quiet --pipe --wait --collect -p User=formawatch -p Group=formawatch \
+    -p PrivateNetwork=yes -p "LoadCredential=probe:$conf/credentials/telegram_token" \
+    /bin/sh -c 'stat -c %a "$CREDENTIALS_DIRECTORY/probe"')
+case $credential_mode in
+    400) ;;
+    440)
+        install -d -m 0750 -o root -g formawatch -- "$work/legacy-credentials"
+        printf '[Service]\n' > "$legacy_dropin"
+        for credential in telegram_token telegram_chat_id; do
+            install -m 0400 -o formawatch -g formawatch -- "$conf/credentials/$credential" "$work/legacy-credentials/$credential"
+            printf 'BindReadOnlyPaths=%s:/run/credentials/%s/%s\n' \
+                "$work/legacy-credentials/$credential" "$unit" "$credential" >> "$legacy_dropin"
+        done
+        printf 'systemd credential mode 440: using private fixture copies for v0.3.0 compatibility.\n'
+        ;;
+    *) fail "Unexpected systemd credential mode: $credential_mode" ;;
+esac
+
 cat > "$dropin/acceptance.conf" <<EOF
 [Service]
 ReadWritePaths=$control
@@ -314,6 +336,8 @@ sql 'DROP TABLE price_samples'
 check_fixture
 
 printf '\nD. A start failure after migration and READY restores the old release\n'
+# Keep each injected failure independent of previous systemd start attempts.
+systemctl reset-failed "$unit"
 touch "$control/break-start"
 expect_failure "${upgrade[@]}"
 assert_eq "$target_schema" "$(< "$control/failed-start-schema")"
@@ -322,6 +346,7 @@ check_fixture
 
 interrupt_upgrade() {
     local point=$1 schema=$2
+    systemctl reset-failed "$unit"
     touch "$control/hold-$point"
     setsid "${upgrade[@]}" >> "$work/interruption.log" 2>&1 &
     upgrade_pid=$!
@@ -350,6 +375,13 @@ printf '\nE. SIGKILL after migration and READY, before committing the upgrade\n'
 interrupt_upgrade post "$target_schema"
 
 printf '\nA/F/G/I. Upgrade actual v0.3.0 with uncheckpointed WAL, custom configuration and offline APIs\n'
+systemctl reset-failed "$unit"
+if [[ -f $legacy_dropin ]]; then
+    # The running legacy process keeps its mount namespace. The new process
+    # must start with the credentials issued directly by systemd.
+    mv -- "$legacy_dropin" "$work/"
+    systemctl daemon-reload
+fi
 # Pin the read snapshot until backup and startup have completed. A main-file-only
 # reader proves that the sentinel exists solely in the committed WAL.
 python3 - "$db" "$work/wal-ready" <<'PY' &
@@ -440,6 +472,10 @@ assert_eq "$committed_manifest" "$(grep -l -x 'status=committed' "$backup"/*/man
 check_fixture
 
 printf '\nJ. Manual rollback asks for confirmation and saves post-upgrade state\n'
+if [[ -f $work/${legacy_dropin##*/} ]]; then
+    mv -- "$work/${legacy_dropin##*/}" "$legacy_dropin"
+    systemctl daemon-reload
+fi
 sql "INSERT INTO service_state VALUES ('fixture-after-upgrade', 940)"
 expect_failure bash "$candidate/deploy/install.sh" rollback </dev/null
 assert_eq "$new_version" "$("$installed" version)"

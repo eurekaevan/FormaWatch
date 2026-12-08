@@ -1,11 +1,14 @@
 package config
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const minimal = `
@@ -78,6 +81,65 @@ func TestCredentials(t *testing.T) {
 	}
 	if _, _, err := Credentials(); err == nil {
 		t.Fatal("accepted public token file")
+	}
+}
+
+func TestManagedCredentialsACL(t *testing.T) {
+	dir := t.TempDir()
+	token := filepath.Join(dir, "telegram_token")
+	chat := filepath.Join(dir, "telegram_chat_id")
+	if err := os.WriteFile(token, []byte("123:example_bOt\n"), 0440); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(token, 0440); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(chat, []byte("-100123\n"), 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	if _, _, err := Credentials(); err == nil {
+		t.Fatal("accepted a group-readable file without a service ACL")
+	}
+
+	acl := binary.LittleEndian.AppendUint32(nil, 2)
+	noID := ^uint32(0)
+	for _, entry := range []struct {
+		tag, permission uint16
+		id              uint32
+	}{
+		{1, 4, noID},
+		{2, 4, uint32(os.Geteuid())},
+		{4, 0, noID},
+		{16, 4, noID},
+		{32, 0, noID},
+	} {
+		acl = binary.LittleEndian.AppendUint16(acl, entry.tag)
+		acl = binary.LittleEndian.AppendUint16(acl, entry.permission)
+		acl = binary.LittleEndian.AppendUint32(acl, entry.id)
+	}
+	if err := unix.Setxattr(token, "system.posix_acl_access", acl, 0); err != nil {
+		if err == unix.ENOTSUP {
+			t.Skip("test filesystem has no POSIX ACLs")
+		}
+		t.Fatal(err)
+	}
+	if got, recipient, err := Credentials(); err != nil || got != "123:example_bOt" || recipient != "-100123" {
+		t.Fatalf("managed credential ACL failed: %v", err)
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", "")
+	t.Setenv("FORMAWATCH_TELEGRAM_TOKEN_FILE", token)
+	t.Setenv("FORMAWATCH_TELEGRAM_CHAT_ID_FILE", chat)
+	if _, _, err := Credentials(); err == nil {
+		t.Fatal("accepted a service ACL on an explicit credential path")
+	}
+	t.Setenv("CREDENTIALS_DIRECTORY", dir)
+	binary.LittleEndian.PutUint16(acl[4+2*8+2:], 4) // grant read access to the owning group
+	if err := unix.Setxattr(token, "system.posix_acl_access", acl, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Credentials(); err == nil {
+		t.Fatal("accepted a service ACL that grants the owning group read access")
 	}
 }
 
