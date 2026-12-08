@@ -79,19 +79,20 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 	if err != nil {
 		return err
 	}
-	if kind == "restore" {
+	switch kind {
+	case "restore":
 		p = preferences{Version: 1}
-	} else if kind == "locale" {
+	case "locale":
 		if value != "zh-hans" && value != "en" {
 			return i.say("请选择简体中文或 English。")
 		}
 		p.Locale = value
-	} else if kind == "zone" {
+	case "zone":
 		if _, err := time.LoadLocation(value); err != nil || value == "" || value == "Local" || len(value) > 64 {
 			return i.say("请输入有效的 IANA 时区，例如 Asia/Taipei。")
 		}
 		p.Zone = value
-	} else {
+	default:
 		group, field, _ := strings.Cut(kind, "/")
 		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "interval", "cooldown", "source"}, field) {
 			return i.say("偏好字段无效。")

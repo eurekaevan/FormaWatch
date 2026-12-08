@@ -77,7 +77,7 @@ func TestItemFirstQuickWatchAndPreferences(t *testing.T) {
 		t.Fatal(response.Text)
 	}
 	input := d.text("/settings")
-	input = d.press(input, "时区")
+	d.press(input, "时区")
 	if response := d.text("invalid-zone"); !strings.Contains(response.Text, "IANA") {
 		t.Fatal(response.Text)
 	}
@@ -87,7 +87,7 @@ func TestItemFirstQuickWatchAndPreferences(t *testing.T) {
 	item = d.text("rolling_guard")
 	item = d.press(item, "10")
 	target := d.press(item, "设置目标价")
-	target = d.press(target, "我要卖出")
+	d.press(target, "我要卖出")
 	if response := d.text("torid"); !strings.Contains(response.Text, "整数") {
 		t.Fatal(response.Text)
 	}
