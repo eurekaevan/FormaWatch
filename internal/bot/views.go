@@ -226,6 +226,16 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 				state.Initial, state.Current, state.Lowest, domain.PriceDrop(state.Initial, state.Lowest), domain.PriceDrop(state.Initial, state.Current),
 				state.Breaks, i.time(ctx, state.Broken), i.time(ctx, state.Initialized), i.time(ctx, state.Checked))
 		}
+	} else if r.WatchMode().Intelligent() {
+		state, err := i.bot.Store.StrategyState(ctx, r.ID)
+		if err != nil {
+			return err
+		}
+		text += "\n" + i.signalDetails(ctx, r, state)
+		edit = ruleChoice(r, "高级设置", "edit")
+		if r.WatchMode() == domain.NewHigh {
+			edit = ruleChoice(r, "重置最高纪录", "reset-high")
+		}
 	} else {
 		summaries, _, err := i.bot.Store.WatchDashboard(ctx, "", "", r.ID, 0, 1)
 		if err != nil {
@@ -238,7 +248,11 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 	}
 	rows := [][]choice{
 		{ruleChoice(r, "当前价格", "price"), ruleChoice(r, "历史行情", "history")},
-		{edit, ruleChoice(r, "修改规则", "edit")},
+	}
+	if r.WatchMode() == domain.RollingLow || r.WatchMode() == domain.SmartLow {
+		rows = append(rows, []choice{edit})
+	} else {
+		rows = append(rows, []choice{edit, ruleChoice(r, "修改规则", "edit")})
 	}
 	if r.Lifecycle() == "completed" {
 		rows = append(rows, []choice{ruleChoice(r, "重新激活", "reactivate"), ruleChoice(r, "删除", "unwatch")})

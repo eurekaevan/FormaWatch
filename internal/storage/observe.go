@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 )
 
 func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination string, now time.Time) error {
@@ -66,6 +67,7 @@ type Observation struct {
 	Quote                                             domain.Quote
 	NewOrders, PriceChanges, ThresholdEntries, Queued int
 	NewLow                                            bool
+	Event                                             bool
 	Preview                                           []string
 }
 
@@ -76,18 +78,40 @@ type orderState struct {
 }
 
 func (s *Store) Observe(ctx context.Context, r domain.Rule, item domain.Item, version string, orders []domain.Order, collected time.Time, destination string, dry bool) (Observation, error) {
+	return s.ObserveSnapshot(ctx, r, item, market.Snapshot{At: collected, Version: version, Orders: orders}, destination, dry)
+}
+
+func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.Item, sample market.Snapshot, destination string, dry bool) (Observation, error) {
+	orders, collected := sample.Orders, sample.At
 	result := Observation{Quote: domain.Summarize(r, orders)}
+	buy, sell := r.BestListings(orders)
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
-		var since int64
-		if r.Revision != 0 || r.WatchMode() == domain.NewLow {
+		var since, strategySince int64
+		if r.Revision != 0 || r.WatchMode() == domain.NewLow || r.WatchMode().Intelligent() {
 			var current int64
-			err := tx.QueryRowContext(ctx, `SELECT revision,low_since FROM rules WHERE id=? AND active=1 AND removed=0`, r.ID).Scan(&current, &since)
+			err := tx.QueryRowContext(ctx, `SELECT revision,low_since,strategy_since FROM rules WHERE id=? AND active=1 AND removed=0`, r.ID).Scan(&current, &since, &strategySince)
 			if errors.Is(err, sql.ErrNoRows) || err == nil && current != max(r.Revision, 1) {
 				return ErrRuleChanged
 			}
 			if err != nil {
 				return err
 			}
+		}
+		if r.WatchMode().Intelligent() {
+			if sample.Cached {
+				return nil
+			}
+			best := sell
+			if r.Side == "buy" {
+				best = buy
+			}
+			if err := observeStrategy(ctx, tx, r, item, sample.At, best, strategySince, destination, dry, &result); err != nil {
+				return err
+			}
+			return savePriceSample(ctx, tx, r, sample, buy, sell)
+		}
+		if err := savePriceSample(ctx, tx, r, sample, buy, sell); err != nil {
+			return err
 		}
 		at := collected.UnixMilli()
 		ruleJSON, err := json.Marshal(r)
@@ -108,7 +132,7 @@ func (s *Store) Observe(ctx context.Context, r domain.Rule, item domain.Item, ve
 		_, err = tx.ExecContext(ctx, `INSERT INTO listing_snapshots
 			(rule_id,collected_at,market_source,rule_config,api_version,quote_json,new_orders,price_changes,threshold_entries)
 			SELECT ?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
-			 SELECT 1 FROM listing_snapshots WHERE rule_id=? AND collected_at=? AND rule_config=?)`, r.ID, at, r.Source, string(ruleJSON), version, string(quote),
+			 SELECT 1 FROM listing_snapshots WHERE rule_id=? AND collected_at=? AND rule_config=?)`, r.ID, at, r.Source, string(ruleJSON), sample.Version, string(quote),
 			result.NewOrders, result.PriceChanges, result.ThresholdEntries, r.ID, at, string(ruleJSON))
 		return err
 	})

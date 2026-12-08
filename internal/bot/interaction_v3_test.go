@@ -415,3 +415,177 @@ func TestQuoteRefreshUsesRuleFiltersAndOrderCopy(t *testing.T) {
 		t.Fatal(copy, result.Text, requests.Load())
 	}
 }
+
+func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	settings := d.text("/settings")
+	if got := d.press(settings, "Sensitive"); !strings.Contains(got.Text, "10%") {
+		t.Fatal(got.Text)
+	}
+	item := d.text("burston_prime_set")
+	menu := d.press(item, "智能监控")
+	newRolling := d.press(menu, "滚动低价 · 7 天")
+	if !strings.Contains(newRolling.Text, "正在积累历史数据，暂未达到滚动监控条件") {
+		t.Fatal(newRolling.Text)
+	}
+	item = d.press(newRolling, "返回商品")
+	menu = d.press(item, "智能监控")
+	advanced := d.press(menu, "高级设置")
+	draft := d.press(advanced, "智能低价")
+	if !strings.Contains(draft.Text, "10%") {
+		t.Fatal(draft.Text)
+	}
+	draft = d.press(draft, "30 天")
+	draft = d.press(draft, "Conservative 25%")
+	newSmart := d.press(draft, "创建监控")
+	if !strings.Contains(newSmart.Text, "30 天") {
+		t.Fatal(newSmart.Text)
+	}
+	item = d.press(newSmart, "返回商品")
+	menu = d.press(item, "智能监控")
+	newHigh := d.press(menu, "历史新高 · 买单")
+	detail := d.press(newHigh, "查看监控")
+	if !strings.Contains(detail.Text, "等待首个有效买单") {
+		t.Fatal(detail.Text)
+	}
+	paused := d.press(detail, "暂停")
+	resumed := d.press(paused, "恢复")
+	completed := d.press(resumed, "已售出")
+	active := d.press(completed, "重新激活")
+	reset := d.press(active, "重置最高纪录")
+	if reset = d.press(reset, "确认"); !strings.Contains(reset.Text, "已重置最高纪录") {
+		t.Fatal(reset.Text)
+	}
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 3 {
+		t.Fatalf("rules: %+v %v", rules, err)
+	}
+	for _, r := range rules {
+		switch r.WatchMode() {
+		case domain.NewHigh:
+			if r.Side != "buy" || !r.Enabled || !r.CompletedAt.IsZero() || r.Revision != 6 {
+				t.Fatalf("high: %+v", r)
+			}
+		case domain.SmartLow:
+			if r.SignalSettings().Discount != 25 || r.SignalSettings().Days != 30 {
+				t.Fatalf("smart: %+v", r)
+			}
+		case domain.RollingLow:
+			if r.SignalSettings().Days != 7 {
+				t.Fatalf("rolling: %+v", r)
+			}
+		default:
+			t.Fatalf("unexpected rule: %+v", r)
+		}
+	}
+}
+
+func TestMarketAnalysisHistoryDepthAndStandaloneMedia(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	var photos, documents atomic.Int32
+	h := testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/sendPhoto"), strings.HasSuffix(req.URL.Path, "/sendDocument"):
+			if err := req.ParseMultipartForm(2 << 20); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			field := "photo"
+			if strings.HasSuffix(req.URL.Path, "/sendDocument") {
+				field = "document"
+			}
+			file, _, err := req.FormFile(field)
+			if err != nil {
+				t.Error(err)
+			} else {
+				defer func() { _ = file.Close() }()
+				header := make([]byte, 8)
+				_, err := file.Read(header)
+				if req.FormValue("chat_id") != fmt.Sprint(owner) || err != nil {
+					t.Errorf("multipart recipient=%s error=%v", req.FormValue("chat_id"), err)
+				}
+				if field == "photo" {
+					if string(header) != "\x89PNG\r\n\x1a\n" {
+						t.Errorf("photo header: %q", header)
+					}
+					photos.Add(1)
+				} else {
+					if string(header) != "collecte" {
+						t.Errorf("CSV header: %q", header)
+					}
+					documents.Add(1)
+				}
+			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":901}}`)
+		case strings.Contains(req.URL.Path, "/v2/orders/item/"):
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[
+			 {"id":"sell","type":"sell","platinum":80,"quantity":7,"updatedAt":"2026-06-01T00:00:00Z","user":{"ingameName":"Seller","status":"ingame"}},
+			 {"id":"buy","type":"buy","platinum":90,"quantity":5,"updatedAt":"2026-06-01T00:00:00Z","user":{"ingameName":"Buyer","status":"online"}},
+			 {"id":"bulk","type":"sell","platinum":10,"quantity":12,"perTrade":3,"updatedAt":"2026-06-01T00:00:00Z","user":{"ingameName":"Bulk","status":"ingame"}}],"error":null}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":900}}`)
+		}
+	})
+	b.Out = telegram.New(testhttp.URL, "123:fake", fmt.Sprint(owner), h)
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, h)
+	item := d.text("burston_prime_set")
+	menu := d.press(item, "市场分析")
+	depth := d.press(menu, "市场深度")
+	for _, want := range []string{"价差 -10 p", "卖单 1", "卖家 1", "库存 7 件", "可能无法同时成交"} {
+		if !strings.Contains(depth.Text, want) {
+			t.Fatalf("depth missing %q: %s", want, depth.Text)
+		}
+	}
+	menu = d.press(depth, "市场分析")
+	menu = d.press(menu, "完整可见订单系列")
+	history := d.press(menu, "历史行情")
+	if !strings.Contains(history.Text, "实测最低 80 p") || !strings.Contains(history.Text, "实测最低 90 p") {
+		t.Fatal(history.Text)
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	nav, err := b.Store.Navigation(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := b.Store.Session(ctx, key, time.Now())
+	var session session
+	if err != nil || json.Unmarshal(raw, &session) != nil {
+		t.Fatalf("read session: %v", err)
+	}
+	for _, kind := range []string{"chart", "export"} {
+		i := interaction{bot: b, key: key, now: time.Now(), session: session, analysisKind: kind, analysisPeriod: "7d"}
+		i.loadAnalysis(ctx)
+		if len(i.analysisMedia) == 0 {
+			t.Fatal(i.analysisText)
+		}
+		i.result.Generation = "stale-generation"
+		if err := b.finishQuote(ctx, quoteTask{page: i}, ""); err != nil {
+			t.Fatal(err)
+		}
+		i.sendAnalysisMedia(ctx)
+	}
+	after, err := b.Store.Navigation(ctx, key)
+	if err != nil || after != nav || photos.Load() != 1 || documents.Load() != 1 {
+		t.Fatalf("navigation=%+v before=%+v, photos=%d documents=%d err=%v", after, nav, photos.Load(), documents.Load(), err)
+	}
+}
+
+func TestDepthCountsAccountIdentityAndFallbackNames(t *testing.T) {
+	rule := domain.Rule{Status: "any", MinQuantity: 1}
+	var orders []domain.Order
+	for _, owner := range []domain.User{
+		{ID: "a", Name: "Alice", Status: "ingame"},
+		{ID: "b", Name: "Alice", Status: "ingame"},
+		{ID: "a", Name: "Renamed", Status: "ingame"},
+		{Name: "Legacy", Status: "ingame"},
+		{Name: "legacy", Status: "ingame"},
+	} {
+		orders = append(orders, domain.Order{Side: "sell", Platinum: 80, Quantity: 2, User: owner})
+	}
+	if got := depthText(rule, orders); !strings.Contains(got, "卖单 5 · 卖家 3 · 库存 10 件") {
+		t.Fatal(got)
+	}
+}

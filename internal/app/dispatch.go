@@ -103,7 +103,7 @@ func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n s
 		case errors.As(err, &failure) && failure.Kind == httpx.Protocol:
 			state = "uncertain"
 		}
-		if n.NewLow {
+		if n.NewLow || n.PriceEvent {
 			// A price record survives an unavailable destination or an uncertain send.
 			// Keep retrying durable events after the regular notification retry budget.
 			state = "queued"

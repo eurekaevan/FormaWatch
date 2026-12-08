@@ -17,6 +17,7 @@ type Item struct {
 }
 
 type User struct {
+	ID     string `json:"id,omitempty"`
 	Name   string `json:"ingameName"`
 	Status string `json:"status"`
 }
@@ -45,10 +46,12 @@ type Rule struct {
 	ID, Slug, Side, Source, Platform, Language, Status string
 	Crossplay, Enabled                                 bool
 	Rank                                               *int
-	Charges                                            *int   `json:"Charges,omitempty"`
-	AmberStars                                         *int   `json:"AmberStars,omitempty"`
-	CyanStars                                          *int   `json:"CyanStars,omitempty"`
-	Subtype                                            string `json:"Subtype,omitempty"`
+	Charges                                            *int         `json:"Charges,omitempty"`
+	AmberStars                                         *int         `json:"AmberStars,omitempty"`
+	CyanStars                                          *int         `json:"CyanStars,omitempty"`
+	Subtype                                            string       `json:"Subtype,omitempty"`
+	PerTrade                                           int          `json:"PerTrade,omitempty"`
+	Signal                                             SignalPolicy `json:"Signal,omitzero"`
 	Target, MinQuantity                                int
 	Interval, Cooldown                                 time.Duration
 }
@@ -76,7 +79,8 @@ func (r Rule) ComparableTo(other Rule) bool {
 
 func (r Rule) EquivalentTo(other Rule) bool {
 	return r.ComparableTo(other) && r.WatchMode() == other.WatchMode() &&
-		(r.WatchMode() == NewLow || r.Target == other.Target)
+		(r.WatchMode() == NewLow || r.Target == other.Target) &&
+		(!r.WatchMode().Intelligent() || r.TradeUnit() == other.TradeUnit() && r.SignalSettings() == other.SignalSettings())
 }
 
 type Query struct {

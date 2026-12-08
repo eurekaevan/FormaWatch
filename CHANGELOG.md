@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.0 · Market Intelligence & Production Reliability
+
+- 新增滚动低价、智能低价和有效买单历史新高。阈值和观测新低保留原语义。
+- Schema 5 新增可共享的可比价格样本、策略状态、可追踪的价格事件及投递状态。
+- Telegram 商品中心新增智能监控、行情统计、市场深度、PNG 图表和 CSV。
+- systemd 安装器新增正式归档预检、一致性备份、本地就绪、事务恢复和自动及手动回退。
+- 发布改为手动触发，验证通过后发布同一批 AMD64 和 ARM64 归档。
+
+Watch smarter. Trade better. Upgrade safely.
+
 ## v0.3.0 · Interaction & UX Overhaul
 
 - 直接发送商品名称搜索，在统一商品详情查看报价、订单、历史，或一键创建新低价监控。固定目标价按买入或出售意图创建。

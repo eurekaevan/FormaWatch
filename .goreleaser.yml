@@ -17,16 +17,22 @@ archives:
     files:
       - README.md
       - LICENSE
+      - licenses/golang.org-x-image.txt
       - CHANGELOG.md
       - docs/telegram.md
       - docs/new-low.md
+      - docs/market-intelligence.md
       - docs/upgrade.md
+      - docs/recovery.md
       - docs/verification.md
       - formawatch.example.toml
-      - deploy/install.sh
+      - deploy/*.sh
       - deploy/formawatch.toml
       - deploy/formawatch.service
       - deploy/formawatch.sysusers.conf
+      - tests/deploy/*.sh
+      - tests/deploy/schema4-fixture.sql
+      - tests/deploy/providers.py
 checksum:
   name_template: checksums.txt
 changelog:

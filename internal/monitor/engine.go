@@ -57,7 +57,7 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 		return runErr
 	}
 	sample, err := e.Market.Snapshot(ctx, q)
-	orders, version, collected := sample.Orders, sample.Version, sample.At
+	orders, version := sample.Orders, sample.Version
 	if err != nil {
 		return errors.Join(runErr, e.finishBatch(ctx, valid, err))
 	}
@@ -75,13 +75,13 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 		if r.WatchMode() == domain.NewLow {
 			noticeItem = lowItem
 		}
-		result, err := e.Store.Observe(ctx, r, noticeItem, version, orders, collected, e.Destination, e.DryRun)
+		result, err := e.Store.ObserveSnapshot(ctx, r, noticeItem, sample, e.Destination, e.DryRun)
 		if err == nil {
 			e.Log.Info("listing_snapshot", "rule", r.ID, "slug", r.Slug, "source", r.Source,
 				"platform", r.Platform, "crossplay", r.Crossplay, "api_version", version,
 				"lowest_ask", result.Quote.Sell.Min, "highest_bid", result.Quote.Buy.Max,
 				"listings", result.Quote, "new_orders", result.NewOrders,
-				"price_changes", result.PriceChanges, "threshold_entries", result.ThresholdEntries, "new_low", result.NewLow, "queued", result.Queued)
+				"price_changes", result.PriceChanges, "threshold_entries", result.ThresholdEntries, "new_low", result.NewLow, "price_event", result.Event, "queued", result.Queued)
 			for _, message := range result.Preview {
 				e.Log.Info("dry_run_match", "rule", r.ID, "message", message)
 			}

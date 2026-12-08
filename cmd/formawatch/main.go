@@ -11,14 +11,16 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"syscall"
 
 	"formawatch/internal/app"
 	"formawatch/internal/config"
+	"formawatch/internal/storage"
 )
 
 var (
-	version = "0.3.0"
+	version = "0.4.0"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -29,7 +31,7 @@ func main() {
 
 func execute(args []string) int {
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "Usage: formawatch {run|check|validate|doctor|version} [--config PATH] [--dry-run]")
+		fmt.Fprintln(w, "Usage: formawatch {run|check|validate|doctor|preflight|db-check|db-backup|version} [options]")
 	}
 	if len(args) == 0 {
 		usage(os.Stderr)
@@ -47,7 +49,9 @@ func execute(args []string) int {
 		}
 		printVersion()
 		return 0
-	case "run", "check", "validate", "doctor":
+	case "db-check", "db-backup":
+		return databaseCommand(command, args[1:])
+	case "run", "check", "validate", "doctor", "preflight":
 	default:
 		usage(os.Stderr)
 		return 2
@@ -58,6 +62,10 @@ func execute(args []string) int {
 	path := flags.String("config", "formawatch.toml", "TOML configuration file")
 	dry := flags.Bool("dry-run", false, "preview results without sending Telegram messages")
 	var sendTest bool
+	var marker string
+	if command == "run" {
+		flags.StringVar(&marker, "maintenance-marker", "", "wait for removal of this file before scheduling or contacting external services")
+	}
 	if command == "doctor" {
 		flags.BoolVar(&sendTest, "telegram-test", false, "send one Telegram smoke-test message")
 	}
@@ -84,6 +92,13 @@ func execute(args []string) int {
 		fmt.Printf("valid configuration: %d rules\n", len(rules))
 		return 0
 	}
+	if command == "preflight" {
+		if err := preflight(cfg); err != nil {
+			fmt.Fprintln(os.Stderr, "preflight:", err)
+			return 1
+		}
+		return 0
+	}
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(cfg.Log.Level)); err != nil {
 		fmt.Fprintln(os.Stderr, "invalid log level")
@@ -92,7 +107,7 @@ func execute(args []string) int {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: *dry}
+	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: *dry, MaintenanceMarker: marker}
 	if command == "doctor" {
 		err = service.Doctor(ctx, sendTest)
 	} else {
@@ -105,6 +120,72 @@ func execute(args []string) int {
 		log.Error("command_failed", "command", command, "error", err)
 		return 1
 	}
+	return 0
+}
+
+func preflight(cfg config.Config) error {
+	if cfg.Telegram.Enabled {
+		if _, _, err := config.Credentials(); err != nil {
+			return err
+		}
+	}
+	path := cfg.Database.Path
+	if strings.ContainsAny(path, "\r\n") {
+		return errors.New("database path contains a line break")
+	}
+	ctx := context.Background()
+	current, err := storage.CheckDatabase(ctx, path)
+	if err != nil {
+		return err
+	}
+	target, err := storage.TargetSchema()
+	if err != nil {
+		return err
+	}
+	if current < 1 || current > target {
+		return fmt.Errorf("unsupported schema %d (target %d)", current, target)
+	}
+	rules, _, err := storage.PreviewRules(ctx, path)
+	if err != nil {
+		return err
+	}
+	for _, rule := range rules {
+		if rule.WatchMode().Intelligent() {
+			if err := cfg.ValidateRule(rule); err != nil {
+				return fmt.Errorf("existing rule %s: %w", rule.ID, err)
+			}
+		}
+	}
+	fmt.Printf("database_path=%s\nschema=%d\ntarget_schema=%d\ntelegram_enabled=%t\n", path, current, target, cfg.Telegram.Enabled)
+	return nil
+}
+
+func databaseCommand(command string, args []string) int {
+	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	path := flags.String("database", "", "absolute database path")
+	var output string
+	if command == "db-backup" {
+		flags.StringVar(&output, "output", "", "absolute path to a new backup file")
+	}
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil || flags.NArg() != 0 {
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var schema int
+	var err error
+	if command == "db-backup" {
+		schema, err = storage.BackupDatabase(ctx, *path, output)
+	} else {
+		schema, err = storage.CheckDatabase(ctx, *path)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, command+":", err)
+		return 1
+	}
+	fmt.Printf("schema=%d\n", schema)
 	return 0
 }
 

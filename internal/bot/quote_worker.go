@@ -31,7 +31,9 @@ func (b *Bot) startQuoteWorkers(ctx context.Context) (chan quoteTask, func()) {
 					if err != nil || nav.Generation != task.page.result.Generation {
 						continue
 					}
-					if task.page.orderRequested {
+					if task.page.analysisKind != "" {
+						task.page.loadAnalysis(ctx)
+					} else if task.page.orderRequested {
 						task.page.loadOrders(ctx)
 					} else {
 						task.page.loadItemQuote(ctx, task.page.quoteFresh)
@@ -56,7 +58,12 @@ func (b *Bot) finishQuote(ctx context.Context, task quoteTask, notice string) er
 	}
 	i.result.Callback = ""
 	oldToken, oldActions := i.session.Token, i.session.Actions
-	if i.orderRequested {
+	if i.analysisKind != "" {
+		if notice == "" {
+			i.sendAnalysisMedia(ctx)
+		}
+		err = i.renderAnalysis(ctx, notice)
+	} else if i.orderRequested {
 		err = i.renderOrders(ctx, notice)
 	} else {
 		err = i.itemPage(ctx, notice)

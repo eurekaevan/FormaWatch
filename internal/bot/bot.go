@@ -383,7 +383,7 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 					return err
 				}
 			}
-			if i.quoteRequested || i.orderRequested {
+			if i.quoteRequested || i.orderRequested || i.analysisKind != "" && b.quotes != nil {
 				quote = &quoteTask{page: i, update: u.ID}
 			}
 			response = i.result

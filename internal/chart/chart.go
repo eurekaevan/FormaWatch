@@ -1,0 +1,169 @@
+// Package chart renders bounded, local PNGs of observed market prices.
+package chart
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"image"
+	"image/color"
+	"image/draw"
+	"image/png"
+	"time"
+
+	"golang.org/x/image/font"
+	"golang.org/x/image/font/basicfont"
+	"golang.org/x/image/math/fixed"
+
+	"formawatch/internal/domain"
+)
+
+const (
+	width  = 900
+	height = 470
+	maxGap = 90 * time.Minute
+)
+
+var (
+	ink    = color.RGBA{26, 38, 57, 255}
+	grid   = color.RGBA{218, 227, 237, 255}
+	ask    = color.RGBA{14, 111, 121, 255}
+	bid    = color.RGBA{49, 91, 185, 255}
+	median = color.RGBA{152, 68, 128, 255}
+	band   = color.RGBA{227, 213, 232, 255}
+	event  = color.RGBA{174, 80, 24, 255}
+)
+
+type Series struct {
+	Buy, Sell, Events []domain.PricePoint
+}
+
+// Render draws representative observations. Lines and bands break when
+// consecutive observations are more than 90 minutes apart.
+func Render(ctx context.Context, title, attributes string, from, to time.Time, data Series) ([]byte, error) {
+	if !from.Before(to) || len(data.Sell)+len(data.Buy) == 0 {
+		return nil, fmt.Errorf("no prices in the chart interval")
+	}
+	const left, right, top, bottom = 72, width - 28, 78, height - 65
+	low, high := 900000, 0
+	for _, points := range [][]domain.PricePoint{data.Sell, data.Buy, data.Events} {
+		for _, p := range points {
+			low, high = min(low, p.Price), max(high, p.Price)
+		}
+	}
+	pad := max(2, (high-low)/12)
+	low, high = max(0, low-pad), high+pad
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	fill(canvas, canvas.Bounds(), color.RGBA{249, 251, 254, 255})
+	fill(canvas, image.Rect(left, top, right+1, bottom+1), color.White)
+	label(canvas, left, 27, title, ink)
+	label(canvas, left, 47, attributes, ink)
+	label(canvas, left, 65, "Listing price (p / trade)     Times shown in UTC", ink)
+	x := func(at time.Time) int {
+		return left + int(float64(right-left)*float64(at.Sub(from))/float64(to.Sub(from)))
+	}
+	y := func(price float64) int {
+		return bottom - int(float64(bottom-top)*(price-float64(low))/float64(high-low))
+	}
+	for i := 0; i <= 4; i++ {
+		price := low + (high-low)*i/4
+		h := y(float64(price))
+		fill(canvas, image.Rect(left, h, right+1, h+1), grid)
+		label(canvas, 14, h+4, fmt.Sprint(price), ink)
+		at := from.Add(to.Sub(from) * time.Duration(i) / 4)
+		pos := x(at)
+		fill(canvas, image.Rect(pos, top, pos+1, bottom), grid)
+		label(canvas, min(pos-20, width-82), bottom+20, at.UTC().Format("01-02 15:04"), ink)
+	}
+	points := data.Sell
+	if len(points) == 0 {
+		points = data.Buy
+	}
+	rolling := rollingPrices(points)
+	for i, d := range rolling {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i == 0 || points[i].At.Sub(points[i-1].At) > maxGap {
+			continue
+		}
+		prev := rolling[i-1]
+		if d.Count >= 20 && prev.Count >= 20 {
+			start, end := x(points[i-1].At), x(points[i].At)
+			for pos := start; pos <= end; pos++ {
+				part := float64(pos-start) / float64(max(1, end-start))
+				upper := y(prev.P90 + (d.P90-prev.P90)*part)
+				lower := y(prev.P10 + (d.P10-prev.P10)*part)
+				fill(canvas, image.Rect(pos, upper, pos+1, lower+1), band)
+			}
+		}
+	}
+	for i, d := range rolling {
+		if i != 0 && d.Count >= 5 && rolling[i-1].Count >= 5 && points[i].At.Sub(points[i-1].At) <= maxGap {
+			line(canvas, x(points[i-1].At), y(rolling[i-1].Median), x(points[i].At), y(d.Median), median)
+		}
+	}
+	for _, side := range []struct {
+		points []domain.PricePoint
+		color  color.RGBA
+	}{{data.Sell, ask}, {data.Buy, bid}} {
+		for i, p := range side.points {
+			px, py := x(p.At), y(float64(p.Price))
+			if i > 0 && p.At.Sub(side.points[i-1].At) <= maxGap {
+				last := side.points[i-1]
+				line(canvas, x(last.At), y(float64(last.Price)), px, py, side.color)
+			}
+			fill(canvas, image.Rect(px-1, py-1, px+2, py+2), side.color)
+		}
+	}
+	for _, p := range data.Events {
+		px, py := x(p.At), y(float64(p.Price))
+		fill(canvas, image.Rect(px-3, py-3, px+4, py+4), event)
+	}
+	label(canvas, left, height-14, "Best ask", ask)
+	label(canvas, left+100, height-14, "Best bid", bid)
+	label(canvas, left+198, height-14, "24h median / P10-P90", median)
+	label(canvas, left+380, height-14, "Price event", event)
+	label(canvas, left+496, height-14, "Gap > 90 min", ink)
+	var output bytes.Buffer
+	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := encoder.Encode(&output, canvas); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), ctx.Err()
+}
+
+func rollingPrices(points []domain.PricePoint) []domain.Distribution {
+	result := make([]domain.Distribution, len(points))
+	start := 0
+	for i, p := range points {
+		if i != 0 && p.At.Sub(points[i-1].At) > maxGap {
+			start = i
+		}
+		for p.At.Sub(points[start].At) > 24*time.Hour {
+			start++
+		}
+		result[i] = domain.SummarizePrices(points[start : i+1])
+	}
+	return result
+}
+
+func label(dst draw.Image, x, y int, text string, c color.Color) {
+	d := font.Drawer{Dst: dst, Src: image.NewUniform(c), Face: basicfont.Face7x13, Dot: fixed.P(x, y)}
+	d.DrawString(text)
+}
+
+func fill(dst draw.Image, r image.Rectangle, c color.Color) {
+	draw.Draw(dst, r, image.NewUniform(c), image.Point{}, draw.Src)
+}
+
+func line(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
+	if x0 == x1 {
+		fill(dst, image.Rect(x0, min(y0, y1), x0+1, max(y0, y1)+1), c)
+		return
+	}
+	for x := x0; x <= x1; x++ {
+		y := y0 + (y1-y0)*(x-x0)/(x1-x0)
+		dst.SetRGBA(x, y, c)
+	}
+}

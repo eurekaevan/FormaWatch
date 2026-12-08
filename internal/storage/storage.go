@@ -72,16 +72,23 @@ func LockWriter(path string) (func(), error) {
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) migrate(ctx context.Context) error {
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return err
+	}
+	current, err := s.Schema(ctx)
+	if err != nil {
+		return err
+	}
+	if current < 0 || current > len(entries) {
+		return fmt.Errorf("unsupported schema version %d", current)
+	}
 	var mode string
 	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
 		return err
 	}
 	if mode != "wal" {
 		return fmt.Errorf("WAL not available (journal mode %q)", mode)
-	}
-	entries, err := migrations.ReadDir("migrations")
-	if err != nil {
-		return err
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var current int
@@ -171,6 +178,11 @@ func (s *Store) Prune(ctx context.Context, before, ordersBefore time.Time) error
 		for _, query := range []string{
 			`DELETE FROM listing_snapshots WHERE collected_at < ?`,
 			`DELETE FROM notifications WHERE updated_at < ? AND state NOT IN ('queued','sending')`,
+			`DELETE FROM price_events WHERE collected_at < ? AND NOT EXISTS
+				(SELECT 1 FROM notifications WHERE price_event_id=price_events.id)`,
+			`DELETE FROM price_samples AS p WHERE collected_at < ? AND NOT EXISTS
+				(SELECT 1 FROM price_events e JOIN notifications n ON n.price_event_id=e.id
+				WHERE e.series=p.series AND e.collected_at=p.collected_at AND n.state IN ('queued','sending'))`,
 		} {
 			if _, err := tx.ExecContext(ctx, query, cutoff); err != nil {
 				return err

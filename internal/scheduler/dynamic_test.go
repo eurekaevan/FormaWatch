@@ -24,7 +24,7 @@ func TestDynamicPauseAndResumeCancelInFlight(t *testing.T) {
 				<-ctx.Done()
 				stopped <- rules[0]
 				return ctx.Err()
-			})
+			}, nil)
 	}()
 	wait := func(ch <-chan domain.Rule, want int64) {
 		select {

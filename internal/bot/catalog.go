@@ -287,6 +287,9 @@ func variants(item market.CatalogItem, r domain.Rule) []variantField {
 		{"amber_stars", item.MaxAmberStars, r.AmberStars}, {"cyan_stars", item.MaxCyanStars, r.CyanStars}}
 }
 func validateItem(item market.CatalogItem, r domain.Rule) error {
+	if r.PerTrade > 1 && (item.BulkTradable == nil || !*item.BulkTradable) {
+		return fmt.Errorf("此商品不支持 per_trade 大于 1。")
+	}
 	for _, field := range variants(item, r) {
 		switch {
 		case field.max == nil && field.value != nil:

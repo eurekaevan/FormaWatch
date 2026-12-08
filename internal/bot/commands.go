@@ -32,6 +32,9 @@ func navigatorSession() session { return session{Version: sessionVersion} }
 
 type session struct {
 	HistoryReturn             string
+	AnalysisReturn            string
+	AnalysisSource            string
+	AnalysisUnit              int
 	DetailReturn              string
 	Alerts                    []storage.Alert
 	Collection                []storage.CollectionEntry
@@ -58,26 +61,29 @@ type session struct {
 	ThresholdSource           string
 }
 type interaction struct {
-	orderRequested             bool
-	orderSource                string
-	orderPage                  int
-	orderSample                market.Snapshot
-	orderFailed                bool
-	quoteRequested, quoteFresh bool
-	bot                        *Bot
-	key                        storage.BotKey
-	now                        time.Time
-	session                    session
-	result                     reply
-	save                       bool
-	pref                       []byte
-	change                     *storage.RuleChange
-	nav                        storage.Navigation
-	callbackMessage            int64
-	collections                []storage.CollectionChange
-	batch                      []storage.RuleChange
-	resolveRule                func(domain.Rule)
-	resolveBatch               func(int, int)
+	analysisKind, analysisPeriod, analysisText string
+	analysisMedia                              []byte
+	exportFrom, exportTo, exportNext           time.Time
+	orderRequested                             bool
+	orderSource                                string
+	orderPage                                  int
+	orderSample                                market.Snapshot
+	orderFailed                                bool
+	quoteRequested, quoteFresh                 bool
+	bot                                        *Bot
+	key                                        storage.BotKey
+	now                                        time.Time
+	session                                    session
+	result                                     reply
+	save                                       bool
+	pref                                       []byte
+	change                                     *storage.RuleChange
+	nav                                        storage.Navigation
+	callbackMessage                            int64
+	collections                                []storage.CollectionChange
+	batch                                      []storage.RuleChange
+	resolveRule                                func(domain.Rule)
+	resolveBatch                               func(int, int)
 }
 
 func (i *interaction) say(text string) error {
@@ -156,6 +162,8 @@ func (i *interaction) input(ctx context.Context, text string) error {
 		return i.applyQuoteFilter(ctx, strings.Fields(text))
 	case "item-filter-input":
 		return i.applyQuoteFilter(ctx, []string{i.session.FilterDraft + "=" + text})
+	case "signal-input":
+		return i.signalFields(ctx, strings.Fields(text))
 	case "quick-price":
 		n, ok := parseInt(text)
 		if !ok || n < 1 || n > 900000 {
@@ -356,6 +364,8 @@ const help = `/search 关键词 · 支持中英文与 slug
 /price slug [rank] · 查询即时挂牌价
 /watch slug buy|sell 目标价 [rank] [字段=值 …]
 /watch slug new_low [rank] [字段=值 …] · 盯新低价
+商品详情 → 智能监控 · 滚动低价、智能低价、历史新高
+商品详情 → 市场分析 · 趋势、历史、深度、图表、CSV
 /list [规则 ID] · 监控列表或规则详情
 /edit 规则ID 字段=值 …
 /pause 规则ID · /resume 规则ID · /unwatch 规则ID
@@ -465,6 +475,32 @@ func (i *interaction) action(ctx context.Context, action string) error {
 			}
 			return i.commit(r, false, "已添加监控 "+r.ID)
 		}
+	case "intelligence-menu", "signal-settings", "signal-start", "signal-config", "signal-config-back", "signal-input", "signal-field", "signal-save":
+		return i.signalAction(ctx, kind, arg)
+	case "analysis-menu":
+		return i.analysisMenu(ctx)
+	case "analysis-unit":
+		unit, _ := parseInt(arg)
+		i.session.AnalysisUnit = min(6, max(1, unit))
+		return i.analysisMenu(ctx)
+	case "analysis-source":
+		i.session.AnalysisSource = arg
+		return i.analysisMenu(ctx)
+	case "analysis":
+		page, period, _ := strings.Cut(arg, " ")
+		return i.analysisPage(ctx, page, period, "")
+	case "analysis-export-older":
+		fields := strings.Fields(arg)
+		if len(fields) != 3 {
+			return i.say("导出分页已失效。")
+		}
+		from, firstErr := strconv.ParseInt(fields[1], 10, 64)
+		before, lastErr := strconv.ParseInt(fields[2], 10, 64)
+		if firstErr != nil || lastErr != nil || before <= from {
+			return i.say("导出分页已失效。")
+		}
+		i.exportFrom, i.exportTo = time.UnixMilli(from), time.UnixMilli(before)
+		return i.analysisPage(ctx, "export", fields[0], "")
 	case "item-history":
 		return i.rules(ctx, 0, "item-history")
 	case "rules":
@@ -510,6 +546,9 @@ func (i *interaction) action(ctx context.Context, action string) error {
 			}
 			if reset {
 				text = "已重置最低纪录。下一次有效采样将建立新基准。"
+				if r.WatchMode() == domain.NewHigh {
+					text = "已重置最高纪录。下一次有效买价将建立新基准。"
+				}
 			}
 			err := i.commit(r, false, text)
 			i.change.ResetLow = reset
@@ -610,6 +649,9 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		}
 		i.session.Mode, i.session.Draft, i.session.Revision = op, r, r.Revision
 		text := editHelp
+		if r.WatchMode().Intelligent() {
+			text += "\n" + signalHelp
+		}
 		if op == "target" {
 			if r.WatchMode() == domain.NewLow {
 				return i.say("新低价监控会自动建立价格基准。")
@@ -617,6 +659,11 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			text = "请输入新的目标价格（白金）。"
 		}
 		return i.view(text, "edit-input", backCancel("pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail"))
+	case "reset-high":
+		if r.WatchMode() != domain.NewHigh {
+			return i.say("此操作适用于历史新高监控。")
+		}
+		return i.lowConfirmation(r, "confirm-low-reset", "确定重置最高纪录？下一次有效买价将作为新基准，已有价格事件保留。")
 	case "reset-low":
 		if r.WatchMode() != domain.NewLow {
 			return i.say("此操作适用于新低价监控。")
@@ -644,6 +691,7 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			i.session.ItemReturn = ruleChoice(r, "", "detail").action
 		}
 		i.session.Item = r
+		i.session.AnalysisSource, i.session.AnalysisUnit, i.session.AnalysisReturn = "", 0, ""
 		i.session.Quote = nil
 		i.session.ItemFilters = nil
 		i.session.RuleReturn = r.ID
@@ -660,6 +708,13 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		period := "7d"
 		if len(args) == 1 {
 			period = args[0]
+		}
+		if r.WatchMode().Intelligent() {
+			i.session.Item, i.session.AnalysisUnit = r, r.TradeUnit()
+			i.session.AnalysisSource = ""
+			i.session.AnalysisReturn = ruleChoice(r, "", "detail").action
+			i.session.ItemReturn = i.session.AnalysisReturn
+			return i.analysisPage(ctx, "history", period, "")
 		}
 		return i.history(ctx, r, period)
 	default:
@@ -734,6 +789,22 @@ func applyFields(r *domain.Rule, args []string) error {
 			r.Target, err = strconv.Atoi(value)
 		case "min_quantity":
 			r.MinQuantity, err = strconv.Atoi(value)
+		case "per_trade":
+			r.PerTrade, err = strconv.Atoi(value)
+		case "window_days":
+			r.Signal.Days, err = strconv.Atoi(value)
+		case "min_samples":
+			r.Signal.MinSamples, err = strconv.Atoi(value)
+		case "coverage_percent":
+			r.Signal.CoveragePercent, err = strconv.Atoi(value)
+		case "coverage_hours":
+			r.Signal.CoverageHours, err = strconv.Atoi(value)
+		case "discount_percent":
+			r.Signal.Discount, err = strconv.Atoi(value)
+		case "min_change":
+			r.Signal.MinChange, err = strconv.Atoi(value)
+		case "percentile":
+			r.Signal.Percentile, err = strconv.Atoi(value)
 		case "interval":
 			r.Interval, err = time.ParseDuration(value)
 		case "cooldown":

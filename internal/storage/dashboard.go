@@ -30,6 +30,7 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	  WHEN 'paused' THEN r.active=0 AND r.completed_at IS NULL
 	  WHEN 'completed' THEN r.completed_at IS NOT NULL
 	  WHEN 'new_low' THEN json_extract(r.config,'$.Mode')='new_low'
+	  WHEN 'intelligent' THEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high')
 	  WHEN 'threshold' THEN COALESCE(json_extract(r.config,'$.Mode'),'threshold')='threshold'
 	  ELSE 1 END`
 	var total int
@@ -40,13 +41,14 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	  SELECT r.id,r.config,r.revision,r.active,r.removed,r.completed_at,r.created_at,r.trade_price,c.item,
 	    COALESCE(l.initial_price,0) initial,COALESCE(l.current_price,0) current_price,COALESCE(l.lowest_price,0) lowest,
 	    COALESCE(l.break_count,0) breaks,l.broken_at,l.checked_at,
-	    CASE WHEN json_extract(r.config,'$.Side')='buy' THEN json_extract(s.quote_json,'$.buy.max') ELSE json_extract(s.quote_json,'$.sell.min') END price,
+	    COALESCE(i.current_price,CASE WHEN json_extract(r.config,'$.Side')='buy' THEN json_extract(s.quote_json,'$.buy.max') ELSE json_extract(s.quote_json,'$.sell.min') END) price,
 	    s.collected_at AS sample,COALESCE(t.finished_at,t.started_at) task,COALESCE(t.outcome,'') outcome,
 	    NULLIF(max(COALESCE(l.broken_at/1000000,0),
 	      COALESCE((SELECT n.created_at FROM notifications n WHERE n.rule_id=r.id ORDER BY n.created_at DESC,n.id DESC LIMIT 1),0),
-	      COALESCE((SELECT e.collected_at/1000000 FROM low_price_events e WHERE e.rule_id=r.id ORDER BY e.id DESC LIMIT 1),0)),0) warning
+	      COALESCE((SELECT e.collected_at/1000000 FROM low_price_events e WHERE e.rule_id=r.id ORDER BY e.id DESC LIMIT 1),0),
+	      COALESCE((SELECT e.collected_at FROM price_events e WHERE e.rule_id=r.id ORDER BY e.collected_at DESC LIMIT 1),0)),0) warning
 	  FROM rules r LEFT JOIN catalog_items c ON c.slug=json_extract(r.config,'$.Slug')
-	  LEFT JOIN low_watch_state l ON l.rule_id=r.id LEFT JOIN task_state t ON t.rule_id=r.id
+	  LEFT JOIN low_watch_state l ON l.rule_id=r.id LEFT JOIN strategy_state i ON i.rule_id=r.id LEFT JOIN task_state t ON t.rule_id=r.id
 	  LEFT JOIN listing_snapshots s ON s.id=(`+snapshot+`) WHERE `+condition+`)
 	  SELECT config,revision,active,completed_at,created_at,trade_price,removed,item,initial,current_price,lowest,breaks,broken_at,checked_at,price,sample,task,outcome,warning
 	  FROM dashboard ORDER BY
@@ -101,12 +103,16 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 	rows, err := s.db.QueryContext(ctx, `SELECT * FROM (
 	  SELECT e.id,'new_low' kind,e.rule_id,e.slug,COALESCE(n.text,''),COALESCE(n.state,'none'),e.new_low,e.collected_at/1000000 AS at,COALESCE(n.attempts,0)
 	  FROM low_price_events e LEFT JOIN notifications n ON n.low_event_id=e.id
-	  WHERE e.collected_at>=? AND ?<>'threshold'
+	  WHERE e.collected_at>=? AND ? IN ('all','new_low')
 	  UNION ALL
 	  SELECT n.id,'threshold',n.rule_id,COALESCE(n.item_slug,json_extract(r.config,'$.Slug')),n.text,n.state,n.price,n.created_at,n.attempts
 	  FROM notifications n JOIN rules r ON r.id=n.rule_id
-	  WHERE n.low_event_id IS NULL AND n.created_at>=? AND ?<>'new_low'
-	) ORDER BY at DESC,kind,id DESC LIMIT ? OFFSET ?`, since.UnixNano(), filter, since.UnixMilli(), filter, limit+1, offset)
+	  WHERE n.low_event_id IS NULL AND n.price_event_id IS NULL AND n.created_at>=? AND ? IN ('all','threshold')
+	  UNION ALL
+	  SELECT e.id,e.strategy,e.rule_id,e.slug,COALESCE(n.text,e.summary),e.delivery_status,e.price,e.collected_at,COALESCE(n.attempts,0)
+	  FROM price_events e LEFT JOIN notifications n ON n.price_event_id=e.id
+	  WHERE e.collected_at>=? AND ? IN ('all','intelligent')
+	) ORDER BY at DESC,kind,id DESC LIMIT ? OFFSET ?`, since.UnixNano(), filter, since.UnixMilli(), filter, since.UnixMilli(), filter, limit+1, offset)
 	if err != nil {
 		return nil, false, err
 	}
@@ -127,6 +133,7 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 func (s *Store) PriceAlertCount(ctx context.Context, since time.Time) (int, error) {
 	var count int
 	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM low_price_events WHERE collected_at>=?)+
-	 (SELECT count(*) FROM notifications WHERE rule_id IS NOT NULL AND low_event_id IS NULL AND created_at>=?)`, since.UnixNano(), since.UnixMilli()).Scan(&count)
+	 (SELECT count(*) FROM notifications WHERE rule_id IS NOT NULL AND low_event_id IS NULL AND price_event_id IS NULL AND created_at>=?)+
+	 (SELECT count(*) FROM price_events WHERE collected_at>=?)`, since.UnixNano(), since.UnixMilli(), since.UnixMilli()).Scan(&count)
 	return count, err
 }

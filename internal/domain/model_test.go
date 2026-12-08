@@ -61,3 +61,25 @@ func TestNotification(t *testing.T) {
 		t.Errorf("wrong buy message: %q", text)
 	}
 }
+
+func TestPriceStatisticsUseTypeSevenQuantiles(t *testing.T) {
+	at := time.Date(2026, 8, 26, 0, 0, 0, 0, time.UTC)
+	points := []PricePoint{{At: at, Price: 50}, {At: at.Add(time.Hour), Price: 20}, {At: at.Add(2 * time.Hour), Price: 30}, {At: at.Add(3 * time.Hour), Price: 10}}
+	stats := SummarizePrices(points)
+	if stats.Min != 10 || stats.Max != 50 || stats.Mean != 27.5 || stats.Median != 25 ||
+		stats.P10 != 13 || stats.P25 != 17.5 || stats.P75 != 35 || stats.P90 != 44 ||
+		stats.IQR != 17.5 || stats.MAD != 10 || stats.First.Price != 50 || stats.Last.Price != 10 ||
+		stats.Coverage() != 3*time.Hour {
+		t.Fatalf("statistics: %+v", stats)
+	}
+	if cutoff := PriceQuantile(points, 40); cutoff != 22 {
+		t.Fatalf("configured percentile: %.4g", cutoff)
+	}
+	policy := (Rule{Mode: SmartLow, Signal: SignalPolicy{Percentile: 40, Discount: 10}}).SignalSettings()
+	if _, reason := policy.SmartSignal(22, 0, stats.Median, stats.P10); reason != "" {
+		t.Fatal("P10 unexpectedly accepts observation")
+	}
+	if _, reason := policy.SmartSignal(22, 0, stats.Median, PriceQuantile(points, policy.Percentile)); reason != "entered_discount_zone" {
+		t.Fatalf("configured percentile did not trigger: %s", reason)
+	}
+}

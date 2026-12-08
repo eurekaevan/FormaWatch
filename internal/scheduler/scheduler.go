@@ -28,21 +28,26 @@ type result struct {
 type Check func(context.Context, []domain.Rule) error
 
 func Run(ctx context.Context, rules []domain.Rule, workers int, once bool, work Check) error {
-	return run(ctx, rules, workers, once, nil, nil, work)
+	return run(ctx, rules, workers, once, nil, nil, work, nil)
 }
 
 // RunDynamic reloads committed rules on a coalesced signal. Invalidated batches
 // are cancelled and retain their slot until they have exited.
-func RunDynamic(ctx context.Context, rules []domain.Rule, workers int, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check) error {
-	return run(ctx, rules, workers, false, changed, load, work)
+func RunDynamic(ctx context.Context, rules []domain.Rule, workers int, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error) error {
+	return run(ctx, rules, workers, false, changed, load, work, ready)
 }
 
-func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check) error {
+func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error) error {
 	jobs := update(nil, rules)
 	active := make(map[domain.Query]running)
 	results := make(chan result, workers)
 	timer := time.NewTimer(time.Hour)
 	defer timer.Stop()
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
 	var runErr error
 	var retryAt time.Time
 	reload := func() {

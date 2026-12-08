@@ -8,9 +8,14 @@ import (
 type WatchMode string
 
 const (
-	Threshold WatchMode = "threshold"
-	NewLow    WatchMode = "new_low"
+	Threshold  WatchMode = "threshold"
+	NewLow     WatchMode = "new_low"
+	NewHigh    WatchMode = "new_high"
+	RollingLow WatchMode = "rolling_low"
+	SmartLow   WatchMode = "smart_low"
 )
+
+func (m WatchMode) Intelligent() bool { return m == NewHigh || m == RollingLow || m == SmartLow }
 
 func (r Rule) WatchMode() WatchMode {
 	if r.Mode == "" {

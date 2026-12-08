@@ -1,60 +1,35 @@
-# 升级到 FormaWatch v0.3.0
+# 从 v0.3.0 升级到 v0.4.0
 
-本指南适用于 Linux AMD64 或 ARM64、systemd 252 及以上、Bash 和 sqlite3 3.x 命令行。安装示例使用默认的 `/var/lib/formawatch/formawatch.db`，自定义安装请使用实际路径。备份和恢复可在 VPS 上执行，升级前保留当前可用的二进制与安装文件。
+目标为运行 systemd 的 Linux AMD64 或 ARM64 VPS。正式 v0.3.0 使用 Schema 4，v0.4.0 使用 Schema 5。现有 TOML、Telegram 凭据、动态规则、价格历史和通知状态继续使用。安装器从现有 TOML 解析数据库路径，并保留服务停用、启用及自定义 systemd drop-in 状态。升级入口核对服务身份及标准二进制、TOML 与凭据路径。自定义 SQLite 路径须允许服务用户写入、被 systemd 沙箱允许，并能安全恢复主文件与 WAL/SHM。将自定义的沙箱路径放在 systemd drop-in，发行包会更新主 Unit。
 
-## 1. 停止服务并备份
+## 取得并校验发行包
 
-以下命令在 VPS 的 root shell 中运行。停止服务会暂时停止采集和通知。
+从 [项目正式 Release](https://github.com/eurekaevan/FormaWatch/releases) 下载目标架构的 `formawatch_0.4.0_linux_amd64.tar.gz` 或 `formawatch_0.4.0_linux_arm64.tar.gz`，并从同一发行来源取得 `checksums.txt`。进入这些文件所在的专用目录：
 
 ```bash
-systemctl stop formawatch.service
-umask 077
-fw_db=/var/lib/formawatch/formawatch.db
-fw_backup=$(mktemp -d /var/backups/formawatch-XXXXXXXX)
-sqlite3 "$fw_db" ".backup '$fw_backup/formawatch.db'"
-sqlite3 -readonly "$fw_backup/formawatch.db" 'PRAGMA integrity_check; PRAGMA user_version;'
-cp -a /etc/formawatch "$fw_backup/etc-formawatch"
-install -m 0700 /usr/local/bin/formawatch "$fw_backup/formawatch-before-upgrade"
-printf 'Backup: %s\n' "$fw_backup"
+sha256sum --check --strict --ignore-missing checksums.txt
+tar -xzf formawatch_0.4.0_linux_amd64.tar.gz
+./formawatch version
 ```
 
-确认完整性检查为 `ok`，并记下备份目录。SQLite 的 `.backup` 包含已提交的 WAL 数据。备份目录含 Telegram 凭据，应保持仅 root 可读。服务在线时也可以用 SQLite `.backup` 创建数据库副本。
+ARM64 使用对应文件名。SHA256 用于检测下载错误和归档内容不一致；同时控制归档和校验文件的一方可以重新生成校验值。信任发行渠道仍是前提。
 
-## 2. 安装新二进制
-
-先从已核验的 v0.3.0 归档解压并运行 `./formawatch version`。如需立即启用 Telegram 交互，修改现有配置的 `[telegram]` 表，填入 [私聊授权配置](telegram.md)。`[[watch]]` 保持原样即可。
-
-**覆盖提示。** 下一步覆盖二进制和 systemd 单元，启动服务时数据库会应用版本化迁移。此版本使用 Schema 4。Schema 1–3 会按顺序应用缺少的迁移。请先完成备份。安装脚本会保留现有配置、凭据和数据库。
+## 预检及升级
 
 ```bash
-sudo bash deploy/install.sh
+sudo bash deploy/install.sh preflight --archive formawatch_0.4.0_linux_amd64.tar.gz --checksums checksums.txt
+sudo bash deploy/install.sh upgrade --archive formawatch_0.4.0_linux_amd64.tar.gz --checksums checksums.txt
+```
+
+如果解压目录中只有一份当前架构的归档且同目录含 `checksums.txt`，检测到已有安装时也可使用 `sudo bash deploy/install.sh`。本地开发构建请以非生产配置直接运行 `go build ./cmd/formawatch` 生成的程序。正式升级入口核对归档、校验和、架构及版本，拒绝意外降级。
+
+预检读取现行配置与凭据，检查当前运行进程、数据库 Schema、权限、安装事务和磁盘空间。预检阶段不接触第三方 API，也不升级 Schema。通过后短暂停机，以 SQLite 的一致性快照做备份，替换版本并检查本次新进程发出的 `READY=1`。在安装器提交前，新进程迁移并初始化本地组件，外部工作处于维护门控。默认就绪超时为 90 秒，安装器接受 `--health-timeout SECONDS`，systemd Unit 本身也有 `TimeoutStartSec`。成功的升级前备份默认保留 3 份，可使用 `--keep-backups COUNT` 调整。
+
+检查结果区分版本、Schema、备份目录、本地就绪和外部可用性。第三方故障只影响运行状态，本地就绪成功后服务可以降级运行。更晚的状态可从 systemd 和日志查看：
+
+```bash
 sudo systemctl status formawatch.service --no-pager
 sudo journalctl -u formawatch.service -b -n 80 --no-pager
 ```
 
-现有 Schema 3 数据库会保留规则、暂停状态、低价基准、突破事件、快照、通知、目录和消费位置。若数据库已有 TOML 导入标记，仍以 SQLite 规则为准；从 Schema 1 的首次导入可补齐缺失规则 ID。迁移事务失败会自动回滚。旧交互向导按钮会过期，可输入 `/start` 开始新的导航，已有语言偏好继续生效。
-
-在 Telegram 私聊发送 `/start`，再发送商品名称，选择必要属性后点击「盯新低价」。确认普通页面复用导航消息。查看已有规则的历史，测试暂停和恢复，然后在隔离测试规则上验证预警与「已购入」按钮。
-
-## 3. 恢复备份或回退
-
-**覆盖提示。** 恢复会把服务状态切回备份时间点。以下步骤先把当前数据库与 WAL 文件移到另一目录，以便保留备份之后的数据用于排查。旧版二进制无法打开 Schema 4。回退时成套恢复升级前的数据库、配置和二进制。
-
-在 VPS 的 root shell 运行。将 `fw_backup` 改为步骤 1 输出的路径。
-
-```bash
-fw_backup=/var/backups/formawatch-XXXXXXXX
-fw_db=/var/lib/formawatch/formawatch.db
-sqlite3 -readonly "$fw_backup/formawatch.db" 'PRAGMA integrity_check; PRAGMA user_version;'
-systemctl stop formawatch.service
-umask 077
-fw_previous=$(mktemp -d /var/lib/formawatch/before-restore-XXXXXXXX)
-for suffix in '' -wal -shm; do
-    if test -e "$fw_db$suffix"; then
-        mv "$fw_db$suffix" "$fw_previous/"
-    fi
-done
-install -o formawatch -g formawatch -m 0600 "$fw_backup/formawatch.db" "$fw_db"
-```
-
-仅当要回退版本时，将升级前的二进制和 TOML 恢复到服务使用的位置。确认原有凭据和 systemd 单元可用，再运行 `systemctl start formawatch.service`。恢复同一代数据库时，只需确认运行中的 FormaWatch 版本支持对应的 Schema。
+升级失败返回非零并尝试自动回滚。发现未完成的事务时从已解压发行包运行 `sudo bash deploy/install.sh recover`。成功之后的显式回滚及故障处理见 [备份与恢复](recovery.md)。在隔离的验收环境重跑完整升级场景可使用 `tests/deploy/systemd-upgrade.sh`，它会安装及替换来宾中的 systemd 服务和应用数据。参见 [验证报告](verification.md)。

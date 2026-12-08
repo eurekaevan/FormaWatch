@@ -19,10 +19,22 @@ type Client struct {
 	base, token, recipient string
 	http                   *http.Client
 	outgoingUntil          *atomic.Int64
+	availability           *atomic.Int32
 }
 
 func New(base, token, recipient string, client *http.Client) *Client {
-	return &Client{base: base, token: token, recipient: recipient, http: client, outgoingUntil: &atomic.Int64{}}
+	return &Client{base: base, token: token, recipient: recipient, http: client, outgoingUntil: &atomic.Int64{}, availability: &atomic.Int32{}}
+}
+
+func (c *Client) Availability() string {
+	switch c.availability.Load() {
+	case 1:
+		return "ok"
+	case -1:
+		return "unavailable"
+	default:
+		return "pending"
+	}
 }
 
 func (c *Client) GetMe(ctx context.Context) error {
@@ -56,12 +68,6 @@ func (c *Client) Send(ctx context.Context, text string) (int64, error) {
 }
 
 func (c *Client) call(ctx context.Context, method string, payload, result any) error {
-	outgoing := method == "sendMessage" || method == "editMessageText" || method == "editMessageReplyMarkup" || method == "answerCallbackQuery"
-	if outgoing {
-		if after := time.Until(time.UnixMilli(c.outgoingUntil.Load())); after > 0 {
-			return httpx.StatusError(http.StatusTooManyRequests, after)
-		}
-	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return errors.New("cannot encode Telegram request")
@@ -71,6 +77,26 @@ func (c *Client) call(ctx context.Context, method string, payload, result any) e
 		return errors.New("cannot construct Telegram request")
 	}
 	req.Header.Set("Content-Type", "application/json")
+	return c.request(ctx, method, req, result)
+}
+
+func (c *Client) request(ctx context.Context, method string, req *http.Request, result any) (outcome error) {
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if outcome == nil {
+			c.availability.Store(1)
+		} else if !errors.Is(outcome, ErrEditUnavailable) {
+			c.availability.Store(-1)
+		}
+	}()
+	outgoing := strings.HasPrefix(method, "send") || method == "editMessageText" || method == "editMessageReplyMarkup" || method == "answerCallbackQuery"
+	if outgoing {
+		if after := time.Until(time.UnixMilli(c.outgoingUntil.Load())); after > 0 {
+			return httpx.StatusError(http.StatusTooManyRequests, after)
+		}
+	}
 	req.Header.Set("Accept", "application/json")
 	limit := int64(1 << 20)
 	if method == "getUpdates" {

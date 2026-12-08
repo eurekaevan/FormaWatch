@@ -14,9 +14,10 @@ import (
 )
 
 type preferences struct {
-	Version      int
-	Locale, Zone string
-	Watch, Quote []string
+	Version       int
+	Locale, Zone  string
+	SmartDiscount int `json:"SmartDiscount,omitempty"`
+	Watch, Quote  []string
 }
 
 func (i *interaction) preferences(ctx context.Context) (preferences, error) {
@@ -87,6 +88,12 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 			return i.say("请选择简体中文或 English。")
 		}
 		p.Locale = value
+	case "smart-discount":
+		n, _ := parseInt(value)
+		if n != 10 && n != 15 && n != 25 {
+			return i.say("请选择 10%、15% 或 25%。")
+		}
+		p.SmartDiscount = n
 	case "zone":
 		if _, err := time.LoadLocation(value); err != nil || value == "" || value == "Local" || len(value) > 64 {
 			return i.say("请输入有效的 IANA 时区，例如 Asia/Taipei。")
@@ -148,11 +155,18 @@ func (i *interaction) preferenceView(ctx context.Context, notice string) error {
 	}
 	text := fmt.Sprintf("%s\n显示语言 %s · 时区 %s\n监控默认 · %s · 周期 %s · 冷却 %s\n报价默认 · %s",
 		title, locale, i.location(ctx), filterDescription(watch), watch.Interval, watch.Cooldown, filterDescription(quote))
+	discount := p.SmartDiscount
+	if discount == 0 {
+		discount = 15
+	}
+	text += fmt.Sprintf("\n智能低价默认折价 %d%%", discount)
 	return i.view(text, "settings",
 		[]choice{button("简体中文", "locale zh-hans"), button("English", "locale en"), button("时区", "pref-input zone")},
 		preferenceRow("watch", "interval", "自定义周期", "30s", "60s", "2m"),
 		[]choice{button("监控过滤", "pref-group watch"), button("报价过滤", "pref-group quote")},
 		[]choice{button("通知冷却", "pref-input watch/cooldown"), button("刷新目录", "refresh")},
+		[]choice{button("Conservative", "pref-set smart-discount 25"), button("Balanced", "pref-set smart-discount 15"),
+			button("Sensitive", "pref-set smart-discount 10")},
 		[]choice{button("恢复默认值", "pref-confirm"), button("主菜单", "cmd start")})
 }
 

@@ -56,6 +56,7 @@ func attributeLabel(key string) string {
 }
 
 func (i *interaction) openItem(ctx context.Context, item market.CatalogItem, back string) error {
+	i.session.AnalysisSource, i.session.AnalysisUnit, i.session.AnalysisReturn = "", 0, ""
 	p, err := i.preferences(ctx)
 	if err != nil {
 		return err
@@ -203,6 +204,13 @@ func (i *interaction) loadItemQuote(ctx context.Context, fresh bool) {
 		return
 	}
 	i.session.Quote = summarizeItemQuote(r, sample)
+	i.recordPriceSample(ctx, r, sample)
+}
+
+func (i *interaction) recordPriceSample(ctx context.Context, r domain.Rule, sample market.Snapshot) {
+	if err := i.bot.Store.RecordPriceSample(ctx, r, sample); err != nil && ctx.Err() == nil {
+		i.bot.Log.Warn("save_quote_sample", "slug", r.Slug, "error", err)
+	}
 }
 
 func summarizeItemQuote(r domain.Rule, sample market.Snapshot) *itemQuote {
@@ -322,7 +330,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 	}
 	var rows [][]choice
 	if attributesReady {
-		rows = append(rows, []choice{low, button("设置目标价", "quick-target")})
+		rows = append(rows, []choice{low, button("设置目标价", "quick-target")}, []choice{button("智能监控", "intelligence-menu"), button("市场分析", "analysis-menu")})
 	} else {
 		text += "\n沿用原监控的属性范围。选择具体交易属性后可新建监控或收藏。"
 	}
@@ -441,6 +449,7 @@ func (i *interaction) loadOrders(ctx context.Context) {
 		return
 	}
 	i.orderSample = sample
+	i.recordPriceSample(ctx, r, sample)
 }
 
 func (i *interaction) ordersPage(ctx context.Context, source string, page int) error {

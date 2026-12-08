@@ -167,3 +167,32 @@ func TestRuleRevisionProtectsConcurrentMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRejectFutureSchemaLeavesJournalUnchanged(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "future.db")
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = legacy.Close() }()
+	if _, err := legacy.ExecContext(ctx, "PRAGMA user_version=900"); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(ctx, path)
+	if err == nil {
+		_ = store.Close()
+		t.Fatal("opened unsupported schema")
+	}
+	var mode string
+	if err := legacy.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil || mode != "delete" {
+		t.Fatalf("journal mode=%s err=%v", mode, err)
+	}
+}

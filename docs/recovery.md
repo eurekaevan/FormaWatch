@@ -1,0 +1,35 @@
+# 备份与恢复
+
+安装器使用 `/var/backups/formawatch` 保存升级前的一致性备份。目录仅 root 可读，每个受管理目录含 Manifest、原二进制、TOML、主 Unit、sysusers 配置（若存在）及实际 SQLite 数据库快照。凭据留在生产凭据目录。备份包含使用者的本地交易及通知资料，复制到其他主机时也须限制访问。
+
+## 核对备份
+
+```bash
+sudo ./formawatch db-check --database '/var/backups/formawatch/<backup-id>/database'
+```
+
+将 `<backup-id>` 换成安装器报告的备份目录名，使用解压后且已经核验的 v0.4.0 或更新候选二进制。检查 SQLite 完整性、外键及 Schema，使用 Manifest 中的 SHA256 核对二进制。SQLite 快照由 `VACUUM INTO` 取得，包含已提交的 WAL 帧。安装器在旧服务及协作写入者退出后建立最终回滚备份。
+
+## 自动回滚与恢复事务
+
+新版本迁移、启动或就绪检查失败时，安装器停止新版并自动恢复匹配的旧二进制、Schema、配置与 systemd 文件。中断后，从可信候选发行包目录运行：
+
+```bash
+sudo bash deploy/install.sh recover
+```
+
+安装器检查持久化事务。旧版本恢复前，新版数据库与 WAL/SHM 会隔离保留供诊断。保持安装器报告的活动事务目录与文件权限；跨文件拷贝恢复中途断电时可重复执行 `recover`。
+
+如安装器报告无法判断状态，先检查它给出的备份路径及 `journalctl -u formawatch.service` 输出。保留原数据库、WAL/SHM 与事务元数据，核对 Manifest 及备份完整性后恢复。恢复动作必须停掉所有写入者，恢复经过校验的整套备份并复查 Schema，避免旧二进制接触新版数据库。手动替换主数据库前，将旧主文件和同名 WAL/SHM 一并移到安全位置。保持数据库原本的所有者及私有权限。
+
+## 成功升级后的手动回滚
+
+```bash
+sudo bash deploy/install.sh rollback --yes
+```
+
+此命令恢复最近一次有效升级前的匹配版本。它先隔离保存当前状态。备份点之后新增的规则、价格或通知可能无法合并回较旧 Schema，已发出的 Telegram 消息也无法从数据库恢复操作撤回。
+
+手动回滚尚未提交就中断时，`recover` 会恢复发起该回滚前的版本和数据库，再次回到较旧版本需要重新执行 `rollback --yes`。v0.3.0 在旧服务启动验证期间即可恢复采样和投递；如果这段时间再次发生回滚或中断，外部已投递的消息仍会保留。
+
+详细升级操作见 [生产升级](upgrade.md)。

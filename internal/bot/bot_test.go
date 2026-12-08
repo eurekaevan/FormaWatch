@@ -320,7 +320,7 @@ func TestTelegramRuleStartsSchedulerAndQueuesAlert(t *testing.T) {
 			err := engine.Check(ctx, rules)
 			workDone <- err
 			return err
-		})
+		}, nil)
 	}()
 	defer func() {
 		cancel()

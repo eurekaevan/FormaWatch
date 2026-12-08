@@ -49,15 +49,15 @@ func (s *Store) BootstrapRules(ctx context.Context, seed []domain.Rule, destinat
 				if err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at) VALUES (?,?,?,?,?,?)`,
-					r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli()); err != nil {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at,strategy_since) VALUES (?,?,?,?,?,?,?)`,
+					r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli(), now.UnixMilli()); err != nil {
 					return err
 				}
 			}
 		}
 		at := now.UnixMilli()
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='queued',updated_at=?,next_attempt=?,error='interrupted in flight'
-   WHERE state='sending' AND low_event_id IS NOT NULL AND suppress_retry=0 AND EXISTS(
+   WHERE state='sending' AND (low_event_id IS NOT NULL OR price_event_id IS NOT NULL) AND suppress_retry=0 AND EXISTS(
     SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.removed=0 AND r.completed_at IS NULL)`, at, at); err != nil {
 			return err
 		}
@@ -72,7 +72,7 @@ func (s *Store) BootstrapRules(ctx context.Context, seed []domain.Rule, destinat
 			AND n.state='queued' AND n.attempts=0 AND n.destination<>?)`, destination); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state='queued' AND low_event_id IS NULL AND
+		_, err = tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state='queued' AND low_event_id IS NULL AND price_event_id IS NULL AND
 			(destination<>? OR EXISTS(SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.active=0))`, at, destination)
 		return err
 	})
@@ -177,8 +177,8 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		if change.Limit > 0 && count >= change.Limit {
 			return ErrRuleLimit
 		}
-		inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at) VALUES(?,?,?,?,?,?)`,
-			r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli())
+		inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at,strategy_since) VALUES(?,?,?,?,?,?,?)`,
+			r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli(), now.UnixMilli())
 		return checkRuleChange(inserted, err)
 	}
 
@@ -190,7 +190,7 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		return err
 	}
 	if change.BatchState != "" && previous.Lifecycle() != change.BatchState ||
-		change.ResetLow && previous.WatchMode() != domain.NewLow ||
+		change.ResetLow && previous.WatchMode() != domain.NewLow && previous.WatchMode() != domain.NewHigh ||
 		change.Complete && !previous.CompletedAt.IsZero() ||
 		change.Reactivate && previous.CompletedAt.IsZero() {
 		return ErrRuleChanged
@@ -206,15 +206,24 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		completed = previous.CompletedAt.UnixMilli()
 	}
 	active := r.Enabled && !change.Delete && completed == nil
-	reset := change.ResetLow || r.ResetsLowComparedTo(previous)
+	reset := change.ResetLow && previous.WatchMode() == domain.NewLow || r.ResetsLowComparedTo(previous)
+	resetStrategy := (r.WatchMode().Intelligent() || previous.WatchMode().Intelligent()) &&
+		(change.ResetLow || r.WatchMode() != previous.WatchMode() || r.SeriesKey(r.Side) != previous.SeriesKey(previous.Side))
 	res, err := tx.ExecContext(ctx, `UPDATE rules SET config=?, active=?, removed=?, revision=revision+1,
-   completed_at=?,trade_price=?,low_since=CASE WHEN ? THEN ? ELSE low_since END WHERE id=? AND revision=? AND removed=0`,
-		string(raw), active, change.Delete, completed, price, reset, lowSince(r, now), r.ID, r.Revision)
+   completed_at=?,trade_price=?,low_since=CASE WHEN ? THEN ? ELSE low_since END,
+	strategy_since=CASE WHEN ? THEN ? ELSE strategy_since END WHERE id=? AND revision=? AND removed=0`,
+		string(raw), active, change.Delete, completed, price, reset, lowSince(r, now), resetStrategy, now.UnixMilli(), r.ID, r.Revision)
 	if err := checkRuleChange(res, err); err != nil {
 		return err
 	}
 	if reset {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM low_watch_state WHERE rule_id=?`, r.ID); err != nil {
+			return err
+		}
+	}
+
+	if resetStrategy {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM strategy_state WHERE rule_id=?`, r.ID); err != nil {
 			return err
 		}
 	}
@@ -226,12 +235,13 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		AND n.state='queued' AND n.attempts=0)`, r.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued' AND (low_event_id IS NULL OR ?)`,
-		now.UnixMilli(), r.ID, change.Delete || change.Complete); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued' AND
+		((low_event_id IS NULL AND price_event_id IS NULL) OR ? OR (price_event_id IS NOT NULL AND ?))`,
+		now.UnixMilli(), r.ID, change.Delete || change.Complete, resetStrategy); err != nil {
 		return err
 	}
-	if change.Complete || change.Delete {
-		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET suppress_retry=1 WHERE rule_id=? AND state='sending'`, r.ID); err != nil {
+	if change.Complete || change.Delete || resetStrategy {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET suppress_retry=1 WHERE rule_id=? AND state='sending' AND (? OR price_event_id IS NOT NULL)`, r.ID, change.Complete || change.Delete); err != nil {
 			return err
 		}
 	}

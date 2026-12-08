@@ -1,0 +1,72 @@
+package chart
+
+import (
+	"bytes"
+	"image/png"
+	"testing"
+	"time"
+
+	"formawatch/internal/domain"
+)
+
+func TestRenderObservedSeries(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	data := Series{
+		Sell: []domain.PricePoint{
+			{At: start.Add(time.Hour), Price: 105},
+			{At: start.Add(2 * time.Hour), Price: 105},
+			{At: start.Add(5 * time.Hour), Price: 105},
+		},
+		Buy:    []domain.PricePoint{{At: start.Add(2 * time.Hour), Price: 85}},
+		Events: []domain.PricePoint{{At: start.Add(4 * time.Hour), Price: 95}},
+	}
+	payload, err := Render(t.Context(), "rolling_guard", "pc / all", start, start.Add(6*time.Hour), data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pngImage, err := png.Decode(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bounds := pngImage.Bounds(); bounds.Dx() != width || bounds.Dy() != height {
+		t.Fatalf("rendered PNG bounds: %v", bounds)
+	}
+	colors := map[[4]uint32]int{}
+	for y := 78; y < height-65; y++ {
+		for x := 72; x < width-28; x++ {
+			r, g, b, a := pngImage.At(x, y).RGBA()
+			colors[[4]uint32{r, g, b, a}]++
+		}
+	}
+	r, g, b, a := ask.RGBA()
+	if got := colors[[4]uint32{r, g, b, a}]; got <= 100 || got >= 170 {
+		t.Errorf("expected one connected ask segment and a gap, got %d ask pixels", got)
+	}
+	r, g, b, a = bid.RGBA()
+	if got := colors[[4]uint32{r, g, b, a}]; got == 0 {
+		t.Error("best bid is missing")
+	}
+	r, g, b, a = event.RGBA()
+	if got := colors[[4]uint32{r, g, b, a}]; got == 0 {
+		t.Error("event marker is missing")
+	}
+}
+
+func BenchmarkRender90Days(b *testing.B) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(90 * 24 * time.Hour)
+	data := Series{}
+	for step, at := 0, start; at.Before(end); step, at = step+1, at.Add(30*time.Minute) {
+		data.Sell = append(data.Sell, domain.PricePoint{At: at, Price: 95 + step%17})
+		data.Buy = append(data.Buy, domain.PricePoint{At: at, Price: 70 + step%9})
+		if step%120 == 0 {
+			data.Events = append(data.Events, domain.PricePoint{At: at, Price: 90 + step%17})
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Render(b.Context(), "synthetic | 90d", "pc | 1 item/trade | all", start, end, data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

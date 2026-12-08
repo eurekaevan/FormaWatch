@@ -15,6 +15,7 @@ type Notification struct {
 	RuleID, Slug string
 	Revision     int64
 	NewLow       bool
+	PriceEvent   bool
 }
 
 func (s *Store) QueueMarketAlert(ctx context.Context, destination string, now, until time.Time) error {
@@ -41,16 +42,16 @@ func (s *Store) Claim(ctx context.Context, destination string, now time.Time) (N
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?,error='expired'
-			WHERE state='queued' AND low_event_id IS NULL AND expires_at<=?`, at, at); err != nil {
+			WHERE state='queued' AND low_event_id IS NULL AND price_event_id IS NULL AND expires_at<=?`, at, at); err != nil {
 			return err
 		}
 		var due, blocked int64
 		key := "telegram_until:" + destination
 		err := tx.QueryRowContext(ctx, `SELECT n.id,n.text,n.attempts,n.next_attempt,COALESCE((SELECT value FROM service_state WHERE key=?),0)
-			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL
+			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,n.item_slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL,n.price_event_id IS NOT NULL
    FROM notifications n LEFT JOIN rules r ON n.rule_id=r.id LEFT JOIN low_price_events e ON n.low_event_id=e.id
    WHERE n.destination=? AND n.state='queued' ORDER BY n.next_attempt,n.id LIMIT 1`, key, destination).
-			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow)
+			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow, &n.PriceEvent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -87,9 +88,9 @@ func (s *Store) Complete(ctx context.Context, n Notification, destination, state
 		// When the observation replaced the alert, drop the outdated retry.
 		_, err := tx.ExecContext(ctx, `UPDATE notifications SET
 			state=CASE WHEN ?='queued' AND suppress_retry=1 THEN 'cancelled'
-			WHEN ?='queued' AND low_event_id IS NOT NULL AND EXISTS(
+			WHEN ?='queued' AND (low_event_id IS NOT NULL OR price_event_id IS NOT NULL) AND EXISTS(
      SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND (r.removed=1 OR r.completed_at IS NOT NULL)) THEN 'cancelled'
-    WHEN ?='queued' AND low_event_id IS NULL AND rule_id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.active=1 AND r.revision=notifications.rule_revision) OR NOT EXISTS (
+    WHEN ?='queued' AND low_event_id IS NULL AND price_event_id IS NULL AND rule_id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.active=1 AND r.revision=notifications.rule_revision) OR NOT EXISTS (
 				SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id
 				AND s.qualifying=1 AND s.handled=1 AND s.present=1 AND s.last_seen>=?)) THEN 'cancelled' ELSE ? END,
 			message_id=NULLIF(?,0),error=?,next_attempt=?,updated_at=? WHERE id=? AND state='sending'`,
@@ -105,6 +106,6 @@ func (s *Store) CurrentNotification(ctx context.Context, n Notification) (bool, 
 	var current bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules r JOIN notifications n ON n.rule_id=r.id
 	    WHERE r.id=? AND n.id=? AND n.suppress_retry=0 AND r.removed=0 AND r.completed_at IS NULL
-	    AND (? OR (r.revision=? AND r.active=1)))`, n.RuleID, n.ID, n.NewLow, n.Revision).Scan(&current)
+	    AND (? OR (r.revision=? AND r.active=1)))`, n.RuleID, n.ID, n.NewLow || n.PriceEvent, n.Revision).Scan(&current)
 	return current, err
 }

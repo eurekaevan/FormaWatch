@@ -48,25 +48,33 @@ type Market struct {
 }
 
 type Watch struct {
-	Mode        domain.WatchMode `toml:"mode"`
-	ID          string           `toml:"id"`
-	Slug        string           `toml:"slug"`
-	Side        string           `toml:"side"`
-	Target      int              `toml:"target_platinum"`
-	Enabled     *bool            `toml:"enabled"`
-	Rank        *int             `toml:"rank"`
-	Charges     *int             `toml:"charges"`
-	AmberStars  *int             `toml:"amber_stars"`
-	CyanStars   *int             `toml:"cyan_stars"`
-	Subtype     string           `toml:"subtype"`
-	MinQuantity *int             `toml:"min_quantity"`
-	Status      string           `toml:"seller_status"`
-	Platform    string           `toml:"platform"`
-	Language    string           `toml:"language"`
-	Crossplay   *bool            `toml:"crossplay"`
-	Source      string           `toml:"order_source"`
-	Interval    *Duration        `toml:"interval"`
-	Cooldown    *Duration        `toml:"cooldown"`
+	Mode            domain.WatchMode `toml:"mode"`
+	ID              string           `toml:"id"`
+	Slug            string           `toml:"slug"`
+	Side            string           `toml:"side"`
+	Target          int              `toml:"target_platinum"`
+	Enabled         *bool            `toml:"enabled"`
+	Rank            *int             `toml:"rank"`
+	Charges         *int             `toml:"charges"`
+	AmberStars      *int             `toml:"amber_stars"`
+	CyanStars       *int             `toml:"cyan_stars"`
+	Subtype         string           `toml:"subtype"`
+	MinQuantity     *int             `toml:"min_quantity"`
+	Status          string           `toml:"seller_status"`
+	Platform        string           `toml:"platform"`
+	Language        string           `toml:"language"`
+	Crossplay       *bool            `toml:"crossplay"`
+	Source          string           `toml:"order_source"`
+	Interval        *Duration        `toml:"interval"`
+	Cooldown        *Duration        `toml:"cooldown"`
+	PerTrade        int              `toml:"per_trade"`
+	WindowDays      int              `toml:"window_days"`
+	MinSamples      int              `toml:"min_samples"`
+	CoveragePercent int              `toml:"coverage_percent"`
+	CoverageHours   int              `toml:"coverage_hours"`
+	DiscountPercent int              `toml:"discount_percent"`
+	MinChange       int              `toml:"min_change"`
+	Percentile      int              `toml:"percentile"`
 }
 
 type Config struct {
@@ -201,10 +209,27 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		Crossplay: value(w.Crossplay, c.Market.Crossplay), Enabled: value(w.Enabled, true),
 		MinQuantity: value(w.MinQuantity, 1), Interval: value(w.Interval, c.Monitoring.Interval).Duration,
 		Cooldown: value(w.Cooldown, c.Monitoring.Cooldown).Duration,
+		PerTrade: w.PerTrade,
+		Signal: domain.SignalPolicy{Days: w.WindowDays, MinSamples: w.MinSamples,
+			CoveragePercent: w.CoveragePercent, CoverageHours: w.CoverageHours,
+			Discount: w.DiscountPercent, MinChange: w.MinChange, Percentile: w.Percentile},
 	}
 	if r.WatchMode() == domain.NewLow {
 		r.Side = inherit(w.Side, "sell")
 		r.Source = inherit(w.Source, "all")
+	}
+	if r.WatchMode().Intelligent() {
+		side := "sell"
+		if r.WatchMode() == domain.NewHigh {
+			side = "buy"
+		}
+		r.Side, r.Source = inherit(w.Side, side), inherit(w.Source, "all")
+		if r.Side != side || r.Target != 0 {
+			return r, fmt.Errorf("%s requires side=%s and no target_platinum", r.WatchMode(), side)
+		}
+	}
+	if err := r.SignalSettings().Validate(r.WatchMode(), c.Database.RetentionDays); err != nil {
+		return r, err
 	}
 	for _, attribute := range []*int{r.Charges, r.AmberStars, r.CyanStars} {
 		if attribute != nil && (*attribute < 0 || *attribute > 255) {
@@ -220,8 +245,10 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		return r, errors.New("id and slug must use 1–128 lowercase letters, digits, underscores or hyphens")
 	case r.Side != "buy" && r.Side != "sell":
 		return r, errors.New("side must be buy or sell")
-	case r.WatchMode() != domain.Threshold && r.WatchMode() != domain.NewLow:
-		return r, errors.New("mode must be threshold or new_low")
+	case r.WatchMode() != domain.Threshold && r.WatchMode() != domain.NewLow && !r.WatchMode().Intelligent():
+		return r, errors.New("mode must be threshold, new_low, new_high, rolling_low or smart_low")
+	case r.PerTrade < 0 || r.PerTrade > 6 || r.PerTrade != 0 && !r.WatchMode().Intelligent():
+		return r, errors.New("per_trade must be 1–6 and applies to intelligent monitoring")
 	case r.WatchMode() == domain.NewLow && (r.Side != "sell" || r.Source != "all" || r.Target != 0):
 		return r, errors.New("new_low requires sell, order_source=all and no target_platinum")
 	case r.WatchMode() == domain.Threshold && (r.Target < 1 || r.Target > 900000):

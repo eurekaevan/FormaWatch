@@ -1,11 +1,12 @@
-# FormaWatch v0.3.0
+# FormaWatch v0.4.0
 
-FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。服务仅建立出站 HTTP 连接。
+FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。v0.4.0 增加统计低价与新高监控、挂牌趋势、深度、图表及 CSV，并支持 systemd 下带备份和回滚的版本升级。
 
 - [Telegram 命令与权限设置](docs/telegram.md)
 - [新低价监控](docs/new-low.md)
-- [升级、备份和恢复](docs/upgrade.md)
-- [v0.3.0 验证结果](docs/verification.md)
+- [市场智能、图表及数据口径](docs/market-intelligence.md)
+- [生产升级](docs/upgrade.md) · [备份与恢复](docs/recovery.md)
+- [验证及性能报告](docs/verification.md)
 
 ## 在 Fedora 上构建和预演
 
@@ -45,7 +46,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 | 规则字段 | 含义 |
 |---|---|
 | `slug` | Warframe Market 商品链接中的 slug |
-| `mode` | `threshold` 为默认固定阈值。选择 `new_low` 时，以首个有效最低卖价建立基准，无需 `target_platinum` |
+| `mode` | `threshold` 为默认固定阈值，`new_low` 为观测新低；另支持 `rolling_low`、`smart_low`、`new_high` |
 | `side` 和 `target_platinum` | `sell` 提醒挂牌价 ≤ 目标价，`buy` 提醒挂牌价 ≥ 目标价。价格以每笔交易的白金计 |
 | `rank` | 精确 Mod 等级。`0` 匹配未强化订单，省略时匹配所有等级。服务用商品元数据验证等级上限 |
 | `seller_status` | `ingame` 默认只看游戏内在线。`online` 包含网站在线和游戏内在线，另支持 `offline` 与 `any` |
@@ -70,23 +71,16 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 ## 发布 GitHub Release
 
-把提交推送到 `main` 时，Release 工作流会检查新增提交的消息。消息含有 `v0.1.0` 或 `v0.2.0-rc.1` 这样的版本文字时，对应提交通过依赖校验、测试和 lint 后，工作流会自动创建同名 Git 标签并发布。
+正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.4.0`），发行标题可填 `Market Intelligence & Production Reliability`。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
 
-以下命令适用于 Fedora Linux 45 上的 Git 和 Bash。以获准发布 `v0.3.0` 为例，在 `main` 上暂存本次要发布的变更后执行：
-
-```bash
-git commit -m '发布 v0.3.0'
-git push origin main
-```
-
-每条发布提交消息应只写一个版本。有多个不同版本时，工作流会报错并列出候选版本。提交消息里单独出现的 `v` 开头的语义版本也会被当作发布指令，包括对依赖版本的引用。一次推送包含多条发布提交时，各版本从各自的提交构建，同一版本重复出现时采用本次推送中最后一个匹配的提交。GoReleaser 会发布两种架构的静态二进制归档和 `checksums.txt`。归档包含示例配置和 systemd 部署文件。[GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
+[GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
 
 ## 在 VPS 上下载和预演
 
 以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
 
 ```bash
-fw_tag=v0.3.0
+fw_tag=v0.4.0
 case "$(uname -m)" in
     x86_64) fw_arch=amd64 ;;
     aarch64) fw_arch=arm64 ;;
@@ -109,7 +103,7 @@ fw_dir=$(mktemp -d "./formawatch-${fw_tag}.XXXXXX") && cd "$fw_dir" &&
 
 以下命令适用于 Linux AMD64 或 ARM64、systemd 252 及以上、Bash。在已解压的发行归档目录执行。
 
-**覆盖提示。** 安装脚本会更新 FormaWatch 的二进制和 systemd 服务文件，并启动或重启服务。已有配置、凭据和数据库会保留。
+下面为首次安装命令。已部署 v0.3.0 的实例请使用[生产升级流程](docs/upgrade.md)。
 
 ```bash
 sudo bash deploy/install.sh
@@ -118,7 +112,7 @@ sudo journalctl -u formawatch.service -n 40 -f
 
 首次安装使用 `deploy/formawatch.toml`，监控游戏内在线卖家挂牌的 0 级翻滚防护，阈值为 15 白金。脚本会隐藏输入并询问缺失的 Bot Token 和数字 Chat ID。私聊需要先给 Bot 发过 `/start`。凭据保存在 `/etc/formawatch/credentials/`，由 systemd 的 `LoadCredential` 提供给服务。
 
-交互模式默认关闭。要启用交互，请按 [Telegram 使用说明](docs/telegram.md) 配置自己的数字授权 ID。升级已有实例前按 [升级指南](docs/upgrade.md) 备份数据库。
+交互模式默认关闭。要启用交互，请按 [Telegram 使用说明](docs/telegram.md) 配置自己的数字授权 ID。升级已有实例时由升级安装器自动备份数据库。
 
 首次安装也可以用 `sudo bash deploy/install.sh path/to/config.toml` 指定配置。为 systemd 部署的自定义配置应启用 Telegram，并将 `[database].path` 设为 `/var/lib/formawatch/formawatch.db`。安装后可编辑 `/etc/formawatch/formawatch.toml` 并重启服务。日志中的 `listing_snapshot` 表示采集成功，`telegram_delivered` 表示提醒已提交给 Telegram。确认轮询稳定后，可开启开机启动。
 

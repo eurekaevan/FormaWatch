@@ -26,11 +26,12 @@ import (
 )
 
 type Service struct {
-	Config  config.Config
-	Rules   []domain.Rule
-	Log     *slog.Logger
-	Version string
-	DryRun  bool
+	Config            config.Config
+	Rules             []domain.Rule
+	Log               *slog.Logger
+	Version           string
+	DryRun            bool
+	MaintenanceMarker string
 }
 
 func (s Service) Run(ctx context.Context, once bool) error {
@@ -81,6 +82,13 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	if err != nil {
 		return fmt.Errorf("read monitoring rules: %w", err)
 	}
+	for _, rule := range rules {
+		if rule.WatchMode().Intelligent() {
+			if err := s.Config.ValidateRule(rule); err != nil {
+				return fmt.Errorf("existing rule %s: %w", rule.ID, err)
+			}
+		}
+	}
 	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)
 	marketClient.EnableCache(s.Config.Telegram.QueryTTL.Duration)
 	until, err := store.PausedUntil(ctx)
@@ -108,35 +116,58 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		}
 		return err
 	}
-	s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(rules), "telegram_enabled", sender != nil)
-	var wg sync.WaitGroup
-	bg, cancel := context.WithCancel(ctx)
-	defer cancel()
-	wg.Go(func() { s.retentionLoop(bg, store) })
+	schema, err := store.Schema(ctx)
+	if err != nil {
+		return fmt.Errorf("read database schema: %w", err)
+	}
+	// Verify the application's outbox and local bot offset are usable before READY.
+	if _, err := store.Health(ctx); err != nil {
+		return fmt.Errorf("initialize notification outbox: %w", err)
+	}
 	if controller != nil {
 		unlockBot, err := bot.LockConsumer(sender.BotID())
 		if err != nil {
-			s.Log.Error("telegram_consumer_lock_unavailable")
-		} else {
-			defer unlockBot()
-			pollSettings := s.Config.HTTP
-			pollSettings.RequestTimeout = config.Duration{Duration: max(s.Config.HTTP.ConnectTimeout.Duration, s.Config.Telegram.PollTimeout.Duration) + 10*time.Second}
-			pollingHTTP := httpx.NewClient(pollSettings)
-			defer pollingHTTP.CloseIdleConnections()
-			controller.Poll = sender.WithHTTP(pollingHTTP)
+			return errors.New("telegram consumer lock unavailable")
+		}
+		defer unlockBot()
+		if _, _, err := store.Offset(ctx, sender.BotID()); err != nil {
+			return fmt.Errorf("initialize Telegram offset: %w", err)
+		}
+		pollSettings := s.Config.HTTP
+		pollSettings.RequestTimeout = config.Duration{Duration: max(s.Config.HTTP.ConnectTimeout.Duration, s.Config.Telegram.PollTimeout.Duration) + 10*time.Second}
+		pollingHTTP := httpx.NewClient(pollSettings)
+		defer pollingHTTP.CloseIdleConnections()
+		controller.Poll = sender.WithHTTP(pollingHTTP)
+	}
+	var wg sync.WaitGroup
+	bg, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = scheduler.RunDynamic(bg, rules, s.Config.Monitoring.Workers, changed, store.Rules, engine.Check, func() error {
+		status := fmt.Sprintf("local=ready version=%s schema=%d", s.Version, schema)
+		if err := notifySystemd("READY=1\nSTATUS=" + status + " external=pending"); err != nil {
+			return fmt.Errorf("signal systemd readiness: %w", err)
+		}
+		s.Log.Info("local_ready", "version", s.Version, "schema", schema)
+		if err := waitForUpgrade(bg, s.MaintenanceMarker); err != nil {
+			return err
+		}
+		s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(rules), "telegram_enabled", sender != nil)
+		wg.Go(func() { s.retentionLoop(bg, store) })
+		wg.Go(func() { s.reportHealth(bg, status, store, marketClient, sender, controller != nil) })
+		if controller != nil {
 			wg.Go(func() { controller.Run(bg) })
 			wg.Go(func() { controller.CatalogLoop(bg) })
 		}
-	}
-	if sender != nil {
-		wg.Go(func() {
-			if err := s.dispatchWithBot(bg, store, sender, destination, false, controller); err != nil && bg.Err() == nil {
-				s.Log.Error("dispatcher stopped", "error", err)
-				cancel()
-			}
-		})
-	}
-	err = scheduler.RunDynamic(bg, rules, s.Config.Monitoring.Workers, changed, store.Rules, engine.Check)
+		if sender != nil {
+			wg.Go(func() {
+				if err := s.dispatchWithBot(bg, store, sender, destination, false, controller); err != nil && bg.Err() == nil {
+					s.Log.Error("dispatcher stopped", "error", err)
+					cancel()
+				}
+			})
+		}
+		return nil
+	})
 	cancel()
 	wg.Wait()
 	s.Log.Info("service_stopped")

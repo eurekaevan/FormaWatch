@@ -15,6 +15,12 @@ import (
 
 func modeLabel(r domain.Rule) string {
 	switch {
+	case r.WatchMode() == domain.RollingLow:
+		return "滚动低价"
+	case r.WatchMode() == domain.SmartLow:
+		return "智能低价"
+	case r.WatchMode() == domain.NewHigh:
+		return "历史新高"
 	case r.WatchMode() == domain.NewLow:
 		return "新低价"
 	case r.Side == "buy":
@@ -95,6 +101,7 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 	rows := [][]choice{
 		{button("全部", "watch-filter all"), button("运行中", "watch-filter active"), button("已暂停", "watch-filter paused"), button("已完成", "watch-filter completed")},
 		{button("新低价", "watch-filter new_low"), button("固定目标价", "watch-filter threshold"), button("排序", "watch-sort-menu")},
+		{button("智能监控", "watch-filter intelligent")},
 	}
 	locale := i.locale(ctx)
 	for _, w := range list {
@@ -104,11 +111,22 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 		if attr := attributes(r); attr != "" {
 			text += " · " + attr
 		}
-		text += "\n" + snapshotLabel(w, i.now) + " · 采样 " + i.time(ctx, w.Sample)
+		if r.WatchMode().Intelligent() {
+			state, err := i.bot.Store.StrategyState(ctx, r.ID)
+			if err != nil {
+				return err
+			}
+			if w.Outcome == "error" || w.Outcome == "paused" {
+				text += "\n检查失败 · " + i.time(ctx, w.Task)
+			}
+			text += "\n" + i.signalDetails(ctx, r, state)
+		} else {
+			text += "\n" + snapshotLabel(w, i.now) + " · 采样 " + i.time(ctx, w.Sample)
+		}
 		if r.WatchMode() == domain.NewLow && w.Low.Initial > 0 {
 			text += fmt.Sprintf("\n初始 %d p · 最近有效 %d p · 历史最低 %d p\n相对初始 %s · 纪录跌幅 %s · 突破 %d 次",
 				w.Low.Initial, w.Low.Current, w.Low.Lowest, domain.PriceDrop(w.Low.Initial, w.Low.Current), domain.PriceDrop(w.Low.Initial, w.Low.Lowest), w.Low.Breaks)
-		} else if r.WatchMode() != domain.NewLow {
+		} else if r.WatchMode() == domain.Threshold {
 			text += fmt.Sprintf(" · 目标 %d p", r.Target)
 		}
 		if !w.Warning.IsZero() {
@@ -180,16 +198,16 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 	text := "最近预警 · 历史采样"
 	rows := [][]choice{
 		{button("全部", "alerts all "+period+" 0"), button("新低价", "alerts new_low "+period+" 0"), button("固定阈值", "alerts threshold "+period+" 0")},
+		{button("智能监控", "alerts intelligent "+period+" 0")},
 		{button("24 小时", "alerts "+filter+" 24h 0"), button("7 天", "alerts "+filter+" 7d 0")},
 	}
 	i.session.Alerts = list
 	i.session.Return = "alerts " + arg
 	for n, a := range list {
-		switch a.Kind {
-		case "new_low":
-			text += "\n\n新低价"
-		default:
+		if a.Kind == "threshold" {
 			text += "\n\n固定阈值"
+		} else {
+			text += "\n\n" + modeLabel(domain.Rule{Mode: domain.WatchMode(a.Kind)})
 		}
 		label := a.Slug
 		item, err := i.bot.Store.CatalogItem(ctx, a.Slug)
@@ -231,6 +249,9 @@ func alertPrice(a storage.Alert) *int {
 
 func alertStatus(a storage.Alert) string {
 	label := map[string]string{"queued": "等待发送", "sending": "发送中", "sent": "已送达", "failed": "发送失败", "cancelled": "已取消", "uncertain": "送达不确定", "none": "无投递记录"}[a.State]
+	if label == "" {
+		label = map[string]string{"disabled": "通知已停用", "preview": "预览", "cooldown": "冷却期间记录", "capacity": "队列满，已记录"}[a.State]
+	}
 	return fmt.Sprintf("%s · 尝试 %d 次", label, a.Attempts)
 }
 

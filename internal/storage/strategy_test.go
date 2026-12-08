@@ -1,0 +1,312 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"formawatch/internal/domain"
+	"formawatch/internal/market"
+)
+
+func marketRule(mode domain.WatchMode) domain.Rule {
+	r := domain.Rule{Mode: mode, ID: "signal", Slug: "item", Side: "sell", Source: "all",
+		Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Crossplay: true, Enabled: true, Revision: 1}
+	if mode == domain.NewHigh {
+		r.Side = "buy"
+	}
+	return r
+}
+
+func listing(side string, price int) domain.Order {
+	return domain.Order{ID: "listing", Side: side, Platinum: price, Quantity: 8, User: domain.User{Name: "Trader", Status: "ingame"}}
+}
+
+func priceFixture(t *testing.T, r domain.Rule, at time.Time) (*Store, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "market.db")
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.BootstrapRules(t.Context(), []domain.Rule{r}, "chat", at); err != nil {
+		t.Fatal(err)
+	}
+	return s, path
+}
+
+func checkPrice(t *testing.T, s *Store, r domain.Rule, at time.Time, value int, event bool, cached ...bool) Observation {
+	t.Helper()
+	var orders []domain.Order
+	if value > 0 {
+		orders = []domain.Order{listing(r.Side, value)}
+	}
+	sample := market.Snapshot{At: at, Version: "wfm-v2", Orders: orders, Cached: len(cached) > 0 && cached[0]}
+	result, err := s.ObserveSnapshot(t.Context(), r, domain.Item{Slug: r.Slug, Name: "Test Item"}, sample, "chat", false)
+	if err != nil || result.Event != event {
+		t.Fatalf("mode=%s at=%s price=%d: result=%+v err=%v event want=%t", r.Mode, at, value, result, err, event)
+	}
+	return result
+}
+
+func TestSeriesSeparatesTradeScopeAndSharesIndependentSamples(t *testing.T) {
+	r := marketRule(domain.Threshold)
+	now := time.Date(2026, 8, 26, 8, 10, 0, 0, time.UTC)
+	s, _ := priceFixture(t, r, now)
+	valid := listing("sell", 18)
+	mixed := []domain.Order{valid, listing("buy", 15)}
+	for _, field := range []func(*domain.Order){
+		func(o *domain.Order) { o.Rank = new(0) }, func(o *domain.Order) { o.Charges = new(2) },
+		func(o *domain.Order) { o.AmberStars = new(0) }, func(o *domain.Order) { o.CyanStars = new(3) },
+		func(o *domain.Order) { o.Subtype = "variant" }, func(o *domain.Order) { o.PerTrade = 3 },
+	} {
+		o := listing("sell", 1)
+		field(&o)
+		if r.SeriesOrder(o) {
+			t.Fatalf("accepted incompatible listing %+v", o)
+		}
+		mixed = append(mixed, o)
+	}
+	record := func(rule domain.Rule, at time.Time, prices []domain.Order, cached bool) {
+		t.Helper()
+		if err := s.RecordPriceSample(t.Context(), rule, market.Snapshot{At: at, Orders: prices, Version: "1", Cached: cached}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	record(r, now, mixed, false)
+	policy := r
+	policy.ID, policy.Target, policy.Cooldown, policy.Interval, policy.Language = "other", 70, time.Hour, time.Minute, "zh-hans"
+	record(policy, now, []domain.Order{listing("sell", 2)}, false)
+	record(r, now.Add(time.Minute), []domain.Order{listing("sell", 4)}, true)
+	record(r, now.Add(2*time.Minute), nil, false)
+	top := r
+	top.Source = "top"
+	record(top, now, []domain.Order{listing("sell", 8)}, false)
+	h, err := s.ReadSeries(t.Context(), r.SeriesKey("sell"), now, now.Add(time.Hour))
+	if err != nil || len(h.Points) != 1 || h.Samples != 1 || h.Observations != 2 || h.Min != 18 || h.Max != 18 {
+		t.Fatalf("shared series: %+v %v", h, err)
+	}
+	for _, rule := range []domain.Rule{top, r} {
+		side, expected := "sell", 8
+		if rule.Source == "all" {
+			side, expected = "buy", 15
+		}
+		h, err := s.ReadSeries(t.Context(), rule.SeriesKey(side), now, now.Add(time.Hour))
+		if err != nil || h.Min != expected {
+			t.Fatalf("isolated series: %+v %v", h, err)
+		}
+	}
+	for _, apply := range []func(*domain.Rule){
+		func(r *domain.Rule) { r.Platform = "ps4" }, func(r *domain.Rule) { r.Status = "offline" },
+		func(r *domain.Rule) { r.Crossplay = false }, func(r *domain.Rule) { r.MinQuantity = 3 },
+		func(r *domain.Rule) { r.Rank = new(0) }, func(r *domain.Rule) { r.Subtype = "a/b" },
+		func(r *domain.Rule) { r.Charges = new(0) }, func(r *domain.Rule) { r.AmberStars = new(0) },
+		func(r *domain.Rule) { r.CyanStars = new(0) }, func(r *domain.Rule) { r.PerTrade = 3 },
+	} {
+		separate := r
+		apply(&separate)
+		if separate.SeriesKey("sell") == r.SeriesKey("sell") {
+			t.Fatalf("identity conflates %+v with %+v", separate, r)
+		}
+	}
+}
+
+func TestRollingLowBoundaryCoverageAndExpiration(t *testing.T) {
+	r := marketRule(domain.RollingLow)
+	r.Signal = domain.SignalPolicy{Days: 1, MinSamples: 2, CoveragePercent: 25}
+	now := time.Date(2026, 8, 26, 0, 0, 0, 0, time.UTC)
+	s, _ := priceFixture(t, r, now)
+	tick := func(hours int) time.Time { return now.Add(time.Duration(hours) * time.Hour) }
+	checkPrice(t, s, r, tick(0), 100, false)
+	checkPrice(t, s, r, tick(12), 105, false)
+	checkPrice(t, s, r, tick(24), 100, false) // left boundary includes the first observation
+	checkPrice(t, s, r, tick(25), 95, true)
+	checkPrice(t, s, r, tick(25), 90, false) // duplicate conflicting observation
+	checkPrice(t, s, r, tick(24).Add(time.Minute), 101, false)
+	checkPrice(t, s, r, tick(26), 95, false, true)
+	checkPrice(t, s, r, tick(27), 95, false)
+	checkPrice(t, s, r, tick(38), 105, false)
+	checkPrice(t, s, r, tick(48), 110, false)
+	checkPrice(t, s, r, tick(52), 98, true)
+	state, err := s.StrategyState(t.Context(), r.ID)
+	if err != nil || state.Baseline != 105 || state.Coverage != 10*time.Hour || !state.Sufficient {
+		t.Fatalf("rolling state: %+v %v", state, err)
+	}
+}
+
+func TestHighStateDurableAndNotificationConsistent(t *testing.T) {
+	r := marketRule(domain.NewHigh)
+	now := time.Now().Truncate(time.Millisecond)
+	s, path := priceFixture(t, r, now)
+	checkPrice(t, s, r, now, 10, false)
+	checkPrice(t, s, r, now.Add(time.Minute), 9, false)
+	checkPrice(t, s, r, now.Add(2*time.Minute), 0, false)
+	checkPrice(t, s, r, now.Add(3*time.Minute), 80, false, true)
+	checkPrice(t, s, r, now.Add(4*time.Minute), 11, true)
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(t.Context(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	at := now.Add(5 * time.Minute)
+	notice, _, err := s.Claim(t.Context(), "chat", at)
+	if err != nil || !notice.PriceEvent || notice.NewLow {
+		t.Fatalf("claim: %+v %v", notice, err)
+	}
+	next := at.Add(time.Second)
+	if err := s.Complete(t.Context(), notice, "chat", "queued", 0, "server error", next, time.Time{}, at); err != nil {
+		t.Fatal(err)
+	}
+	notice, _, err = s.Claim(t.Context(), "chat", next)
+	if err != nil || notice.Attempts != 2 {
+		t.Fatalf("retry: %+v %v", notice, err)
+	}
+	if err := s.Prune(t.Context(), next, next); err != nil {
+		t.Fatal(err)
+	}
+	var retained int
+	if err := s.db.QueryRowContext(t.Context(), "SELECT count(*) FROM price_samples WHERE series=? AND collected_at=?", r.SeriesKey("buy"), now.Add(4*time.Minute).UnixMilli()).Scan(&retained); err != nil || retained != 1 {
+		t.Fatalf("pending delivery reference: %d %v", retained, err)
+	}
+	if err := s.Complete(t.Context(), notice, "chat", "sent", 12, "", time.Time{}, time.Time{}, next); err != nil {
+		t.Fatal(err)
+	}
+	events, _, err := s.Alerts(t.Context(), "intelligent", now, 0, 4)
+	if err != nil || len(events) != 1 || events[0].State != "sent" {
+		t.Fatalf("events: %+v %v", events, err)
+	}
+	checkPrice(t, s, r, now.Add(6*time.Minute), 11, false)
+	paused := r
+	paused.Enabled = false
+	if err := s.ChangeRule(t.Context(), RuleChange{Rule: paused}, now.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Observe(t.Context(), r, domain.Item{}, "test", nil, at, "chat", false); !errors.Is(err, ErrRuleChanged) {
+		t.Fatalf("expected stale revision rejection: %v", err)
+	}
+	r.Revision++
+	if err := s.ChangeRule(t.Context(), RuleChange{Rule: r}, now.Add(8*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	r.Revision++
+	checkPrice(t, s, r, now.Add(9*time.Minute), 12, true)
+	if err := s.ChangeRule(t.Context(), RuleChange{Rule: r, ResetLow: true}, now.Add(10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	r.Revision++
+	checkPrice(t, s, r, now.Add(11*time.Minute), 6, false)
+	state, err := s.StrategyState(t.Context(), r.ID)
+	if err != nil || state.Baseline != 6 {
+		t.Fatalf("high state: %+v %v", state, err)
+	}
+	events, _, err = s.Alerts(t.Context(), "intelligent", now, 0, 4)
+	if err != nil || len(events) != 2 || events[0].State != "cancelled" {
+		t.Fatalf("reset lost old event or queued notification: %+v %v", events, err)
+	}
+}
+
+func TestSmartLowArmingAndTransactionalEvents(t *testing.T) {
+	r := marketRule(domain.SmartLow)
+	r.Signal = domain.SignalPolicy{Days: 1, MinSamples: 4, CoverageHours: 1, MinChange: 2}
+	r.Cooldown = 4 * time.Hour
+	now := time.Date(2026, 8, 26, 0, 0, 0, 0, time.UTC)
+	s, _ := priceFixture(t, r, now)
+	for j := 0; j < 5; j++ {
+		checkPrice(t, s, r, now.Add(time.Duration(j)*30*time.Minute), 100, false)
+	}
+	first := now.Add(150 * time.Minute)
+	if _, err := s.db.ExecContext(t.Context(), "CREATE TRIGGER fail_queue BEFORE INSERT ON notifications BEGIN SELECT RAISE(ABORT, 'test transaction'); END"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Observe(t.Context(), r, domain.Item{}, "test", []domain.Order{listing("sell", 75)}, first, "chat", false)
+	if err == nil {
+		t.Fatal("notification failure committed partial event")
+	}
+	state, err := s.StrategyState(t.Context(), r.ID)
+	if err != nil || state.Anomaly != 0 || !state.Collected.Before(first) {
+		t.Fatalf("partial state: %+v %v", state, err)
+	}
+	if _, err := s.db.ExecContext(t.Context(), "DROP TRIGGER fail_queue"); err != nil {
+		t.Fatal(err)
+	}
+	checkPrice(t, s, r, first, 75, true)
+	checkPrice(t, s, r, first.Add(time.Minute), 74, false)
+	if result := checkPrice(t, s, r, first.Add(2*time.Minute), 70, true); result.Queued != 0 {
+		t.Fatal("cooldown queued a further drop")
+	}
+	checkPrice(t, s, r, first.Add(3*time.Minute), 0, false)
+	checkPrice(t, s, r, first.Add(4*time.Minute), 91, false)
+	checkPrice(t, s, r, first.Add(5*time.Minute), 75, true)
+	events, _, err := s.Alerts(t.Context(), "intelligent", now, 0, 5)
+	if err != nil || len(events) != 3 || events[0].State != "cooldown" || !strings.Contains(events[0].Text, "历史中位数") || !strings.Contains(events[0].Text, "P10") {
+		t.Fatalf("events: %+v %v", events, err)
+	}
+}
+
+func BenchmarkReadSeries90Days(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "market.db")
+	ctx := context.Background()
+	s, err := Open(ctx, path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	now := time.Now().UTC()
+	from := now.Add(-90 * 24 * time.Hour)
+	series := marketRule(domain.Threshold).SeriesKey("sell")
+	_, err = s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n+1<129600)
+	INSERT INTO price_samples SELECT ?,?+n*60000,80+(n%41),4,'v2' FROM minutes`, series, from.UnixMilli())
+	if err != nil {
+		b.Fatal(err)
+	}
+	var pages, size int64
+	if err := s.db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
+		b.Fatal(err)
+	}
+	if err := s.db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&size); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for b.Loop() {
+		history, err := s.ReadSeries(ctx, series, from, now)
+		if err != nil || history.Samples != 129600 || len(history.Points) < 4320 {
+			b.Fatalf("history=%d/%d %v", len(history.Points), history.Samples, err)
+		}
+		_ = domain.SummarizePrices(history.Points)
+	}
+	b.ReportMetric(float64(pages*size), "db-B")
+	if info, err := os.Stat(path + "-wal"); err == nil {
+		b.ReportMetric(float64(info.Size()), "wal-B")
+	}
+}
+
+func TestRawSamplePagesKeepBothDirectionsAndEmptyResponse(t *testing.T) {
+	r := marketRule(domain.Threshold)
+	now := time.Now().Truncate(time.Millisecond)
+	s, _ := priceFixture(t, r, now)
+	ctx := t.Context()
+	for _, side := range []string{"buy", "sell"} {
+		_, err := s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n<1502)
+		INSERT INTO price_samples SELECT ?,?+n*60000,CASE WHEN n=0 THEN NULL ELSE 50 END,CASE WHEN n=0 THEN 0 ELSE 4 END,'v2' FROM minutes`,
+			r.SeriesKey(side), now.UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	page, next, err := s.SamplePage(ctx, r, now, now.Add(1503*time.Minute))
+	if err != nil || len(page) != 3000 || next.IsZero() || !next.Equal(page[len(page)-1].At) {
+		t.Fatalf("first page: %d next=%s %v", len(page), next, err)
+	}
+	older, last, err := s.SamplePage(ctx, r, now, next)
+	if err != nil || len(older) != 6 || !last.IsZero() || older[0].Price == nil || older[5].Price != nil || older[5].Listings != 0 {
+		t.Fatalf("second page: %+v next=%s %v", older, last, err)
+	}
+}

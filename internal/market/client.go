@@ -189,7 +189,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	if !httpx.Null(envelope.Error) {
 		return "", &httpx.Error{Kind: httpx.Business}
 	}
-	if envelope.Version == "" || httpx.Null(envelope.Data) {
+	if len(envelope.Version) == 0 || len(envelope.Version) > 64 || httpx.Null(envelope.Data) {
 		return "", &httpx.Error{Kind: httpx.Protocol}
 	}
 	return envelope.Version, httpx.JSON(envelope.Data, data)
