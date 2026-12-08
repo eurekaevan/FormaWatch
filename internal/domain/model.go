@@ -39,6 +39,9 @@ type Order struct {
 type Rule struct {
 	Mode                                               WatchMode `json:"Mode,omitempty"`
 	Revision                                           int64     `json:"-"`
+	CompletedAt, CreatedAt                             time.Time `json:"-"`
+	TradePrice                                         *int      `json:"-"`
+	Removed                                            bool      `json:"-"`
 	ID, Slug, Side, Source, Platform, Language, Status string
 	Crossplay, Enabled                                 bool
 	Rank                                               *int
@@ -48,6 +51,32 @@ type Rule struct {
 	Subtype                                            string `json:"Subtype,omitempty"`
 	Target, MinQuantity                                int
 	Interval, Cooldown                                 time.Duration
+}
+
+func (r Rule) Lifecycle() string {
+	switch {
+	case r.Removed:
+		return "deleted"
+	case !r.CompletedAt.IsZero():
+		return "completed"
+	case r.Enabled:
+		return "active"
+	default:
+		return "paused"
+	}
+}
+
+func (r Rule) ComparableTo(other Rule) bool {
+	return r.Slug == other.Slug && r.Side == other.Side && r.Source == other.Source &&
+		r.Platform == other.Platform && r.Crossplay == other.Crossplay && r.Status == other.Status &&
+		r.MinQuantity == other.MinQuantity && r.Subtype == other.Subtype &&
+		sameAttribute(r.Rank, other.Rank) && sameAttribute(r.Charges, other.Charges) &&
+		sameAttribute(r.AmberStars, other.AmberStars) && sameAttribute(r.CyanStars, other.CyanStars)
+}
+
+func (r Rule) EquivalentTo(other Rule) bool {
+	return r.ComparableTo(other) && r.WatchMode() == other.WatchMode() &&
+		(r.WatchMode() == NewLow || r.Target == other.Target)
 }
 
 type Query struct {
@@ -140,6 +169,23 @@ func priceStats(prices []int) Stats {
 	mean := sum / float64(n)
 	median := (float64(prices[(n-1)/2]) + float64(prices[n/2])) / 2
 	return Stats{n, &minimum, &maximum, &mean, &median}
+}
+
+// TradeCommand formats a single game whisper for a validated listing.
+func TradeCommand(name string, o Order) string {
+	if o.User.Name == "" || strings.ContainsAny(o.User.Name, " \t\r\n") || strings.HasPrefix(o.User.Name, "/") {
+		return ""
+	}
+	verb := "buy"
+	if o.Side == "buy" {
+		verb = "sell"
+	}
+	rank := ""
+	if o.Rank != nil {
+		rank = fmt.Sprintf(" (rank %d)", *o.Rank)
+	}
+	return fmt.Sprintf("/w %s Hi! I'd like to %s %dx %s%s for %d platinum. (warframe.market)",
+		o.User.Name, verb, max(o.PerTrade, 1), singleLine(name, 120), rank, o.Platinum)
 }
 
 func Notification(item Item, r Rule, o Order, collected time.Time) string {

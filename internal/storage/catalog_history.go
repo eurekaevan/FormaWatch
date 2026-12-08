@@ -66,6 +66,15 @@ func (s *Store) Catalog(ctx context.Context) ([]market.CatalogItem, error) {
 	}
 	return items, rows.Err()
 }
+func (s *Store) RememberCatalogItem(ctx context.Context, item market.CatalogItem) error {
+	body, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO catalog_items(slug,item) VALUES(?,?)`, item.Slug, string(body))
+	return err
+}
+
 func (s *Store) CatalogItem(ctx context.Context, slug string) (market.CatalogItem, error) {
 	var item market.CatalogItem
 	var raw []byte
@@ -162,7 +171,7 @@ type Health struct {
 func (s *Store) Health(ctx context.Context) (Health, error) {
 	var h Health
 	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM rules WHERE removed=0 AND active=1),
- (SELECT count(*) FROM rules WHERE removed=0 AND active=0), (SELECT count(*) FROM notifications WHERE state='sent'),
+ (SELECT count(*) FROM rules WHERE removed=0 AND active=0 AND completed_at IS NULL), (SELECT count(*) FROM notifications WHERE state='sent'),
  (SELECT count(*) FROM notifications WHERE state IN ('failed','uncertain'))`).Scan(&h.Active, &h.Paused, &h.Sent, &h.Failed)
 	return h, err
 }

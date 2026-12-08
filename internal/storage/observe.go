@@ -39,8 +39,8 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 				EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, r.ID, r.ID, hash); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO rules(id,config,policy,active) VALUES (?,?,?,?)
-				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active`, r.ID, string(raw), hash, r.Enabled); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO rules(id,config,policy,active,created_at) VALUES (?,?,?,?,?)
+				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active AND rules.completed_at IS NULL AND rules.removed=0`, r.ID, string(raw), hash, r.Enabled, at); err != nil {
 				return err
 			}
 		}
@@ -205,9 +205,9 @@ func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.It
 			result.Preview = []string{domain.Notification(item, r, o, collected)}
 			handled = true
 		} else if available > 0 {
-			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at,rule_revision)
-				VALUES (?,?,?,?,'queued',?,?,?,?,?) ON CONFLICT DO NOTHING`,
-				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires, max(r.Revision, 1))
+			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at,rule_revision,price,item_slug)
+				VALUES (?,?,?,?,'queued',?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires, max(r.Revision, 1), o.Platinum, r.Slug)
 			if err != nil {
 				return result, err
 			}

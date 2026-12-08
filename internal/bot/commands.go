@@ -2,6 +2,7 @@ package bot
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
@@ -24,7 +26,30 @@ var registry = []telegram.Command{
 	{Name: "settings", Description: "偏好设置 / Settings"}, {Name: "cancel", Description: "取消当前操作 / Cancel"},
 }
 
+const sessionVersion = 1
+
+func navigatorSession() session { return session{Version: sessionVersion} }
+
 type session struct {
+	HistoryReturn             string
+	DetailReturn              string
+	Alerts                    []storage.Alert
+	Collection                []storage.CollectionEntry
+	ItemFilters               []string
+	RuleReturn                string
+	Returning                 bool
+	Version                   int
+	Item                      domain.Rule
+	ItemReturn                string
+	Quote                     *itemQuote
+	LastText                  string
+	LastKeys                  telegram.Keyboard
+	Filter, Sort              string
+	ListPage                  int
+	BatchMode                 string
+	Selection                 map[string]int64
+	FilterDraft               string
+	Return                    string
 	Step, Token, Mode, Search string
 	Actions                   []string
 	Page                      int
@@ -33,30 +58,47 @@ type session struct {
 	ThresholdSource           string
 }
 type interaction struct {
-	bot     *Bot
-	key     storage.BotKey
-	now     time.Time
-	session session
-	result  reply
-	save    bool
-	pref    []byte
-	change  *storage.RuleChange
+	orderRequested             bool
+	orderSource                string
+	orderPage                  int
+	orderSample                market.Snapshot
+	orderFailed                bool
+	quoteRequested, quoteFresh bool
+	bot                        *Bot
+	key                        storage.BotKey
+	now                        time.Time
+	session                    session
+	result                     reply
+	save                       bool
+	pref                       []byte
+	change                     *storage.RuleChange
+	nav                        storage.Navigation
+	callbackMessage            int64
+	collections                []storage.CollectionChange
+	batch                      []storage.RuleChange
+	resolveRule                func(domain.Rule)
+	resolveBatch               func(int, int)
 }
 
 func (i *interaction) say(text string) error {
 	i.result.Text = text
+	if i.session.LastText != "" {
+		i.result.Text += "\n\n" + i.session.LastText
+		i.result.Keys = i.session.LastKeys
+	}
 	return nil
 }
-func (i *interaction) clear() { i.session = session{}; i.save = true }
+func (i *interaction) clear() { i.session = navigatorSession(); i.save = true }
 func (i *interaction) view(text, step string, rows ...[]choice) error {
 	i.result.Text, i.result.Keys = text, nil
+	i.session.Version = sessionVersion
 	i.session.Step, i.session.Token, i.session.Actions = step, token(), nil
 	i.save = true
 	for _, row := range rows {
 		var buttons []telegram.Button
 		for _, c := range row {
-			b := telegram.Button{Text: trim(c.label, 64), URL: c.url}
-			if c.url == "" {
+			b := telegram.Button{Text: trim(c.label, 64), URL: c.url, Copy: c.copy}
+			if c.url == "" && c.copy == nil {
 				b.Data = "s:" + i.session.Token + ":" + strconv.Itoa(len(i.session.Actions))
 				i.session.Actions = append(i.session.Actions, c.action)
 			}
@@ -66,10 +108,23 @@ func (i *interaction) view(text, step string, rows ...[]choice) error {
 			i.result.Keys = append(i.result.Keys, buttons)
 		}
 	}
+	i.session.LastText, i.session.LastKeys = i.result.Text, i.result.Keys
 	return nil
 }
 
-type choice struct{ label, action, url string }
+func (i *interaction) marshal() ([]byte, []byte, error) {
+	body, err := json.Marshal(i.session)
+	if err != nil {
+		return nil, nil, err
+	}
+	response, err := json.Marshal(i.result)
+	return body, response, err
+}
+
+type choice struct {
+	label, action, url string
+	copy               *telegram.CopyText
+}
 
 func button(label, action string) choice { return choice{label: label, action: action} }
 func link(label, url string) choice      { return choice{label: label, url: url} }
@@ -95,6 +150,28 @@ func (i *interaction) input(ctx context.Context, text string) error {
 	switch i.session.Step {
 	case "search-input":
 		return i.search(ctx, text, 0)
+	case "item-attr-input":
+		return i.setAttribute(ctx, i.session.FilterDraft, text)
+	case "item-filters":
+		return i.applyQuoteFilter(ctx, strings.Fields(text))
+	case "item-filter-input":
+		return i.applyQuoteFilter(ctx, []string{i.session.FilterDraft + "=" + text})
+	case "quick-price":
+		n, ok := parseInt(text)
+		if !ok || n < 1 || n > 900000 {
+			return i.say("请输入 1–900000 之间的整数价格。")
+		}
+		return i.quickWatch(ctx, i.session.Draft.Side, n)
+	case "pref-input":
+		return i.preferenceValue(ctx, i.session.FilterDraft, text)
+	case "trade-price":
+		n, ok := parseInt(text)
+		if !ok || n < 1 || n > 900000 {
+			return i.say("请输入 1–900000 之间的整数价格。")
+		}
+		r := i.session.Draft
+		r.Revision = i.session.Revision
+		return i.complete(ctx, r, &n)
 	case "rank":
 		return i.selectRank(ctx, text)
 	case "variant":
@@ -121,26 +198,38 @@ func (i *interaction) input(ctx context.Context, text string) error {
 		}
 		return i.edit(ctx, r, strings.Fields(text))
 	}
-	return nil
+	i.clear()
+	i.session.Mode = "search"
+	return i.search(ctx, text, 0)
 }
 
 func (i *interaction) command(ctx context.Context, cmd string, args []string) error {
 	if cmd == "cancel" {
-		i.clear()
-		return i.say("已取消当前操作。使用 /start 返回主菜单。")
+		if i.session.Step == "item-attr-input" || i.session.Step == "item-attr" {
+			return i.itemAction(ctx, "item-back", "")
+		}
+		if i.session.Step == "pref-input" || i.session.Step == "pref-confirm" {
+			return i.preferenceView(ctx, "已取消当前操作。")
+		}
+		if i.session.Draft.ID != "" && i.session.Revision > 0 && i.session.Step != "quick-price" {
+			r, err := i.rule(ctx, i.session.Draft.ID)
+			if err != nil {
+				return err
+			}
+			if r.ID != "" {
+				return i.detail(ctx, r)
+			}
+		}
+		if i.session.Item.Slug != "" {
+			i.session.Draft = domain.Rule{}
+			return i.itemPage(ctx, "已取消当前操作。")
+		}
+		return i.command(ctx, "start", nil)
 	}
 	switch cmd {
 	case "start":
 		i.clear()
-		overview := "FormaWatch v" + i.bot.Version
-		if h, err := i.bot.Store.Health(ctx); err == nil {
-			overview += fmt.Sprintf("\n监控：%d 启用 · %d 暂停", h.Active, h.Paused)
-		}
-		return i.view(overview, "menu",
-			[]choice{button("搜索商品", "cmd search"), button("即时价格", "cmd price")},
-			[]choice{button("添加监控", "cmd watch"), button("监控列表", "cmd list")},
-			[]choice{button("历史行情", "cmd history"), button("服务状态", "cmd status")},
-			[]choice{button("偏好设置", "cmd settings"), button("帮助", "cmd help")})
+		return i.menu(ctx)
 	case "help":
 		return i.view(help, "menu", []choice{button("主菜单", "cmd start")})
 	case "search", "price", "watch":
@@ -163,11 +252,27 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			if len(args) > 2 {
 				return i.say("用法 /price slug [rank]")
 			}
-			i.session.Draft = i.priceRule(item.Slug)
-			if len(args) == 2 {
-				return i.selectRank(ctx, args[1])
+			if len(args) == 1 {
+				return i.openItem(ctx, item, "cmd search")
 			}
-			return i.chooseItem(ctx, item)
+			n, valid := parseInt(args[1])
+			if item.MaxRank == nil {
+				return i.say("该商品没有 Rank，请省略 Rank 参数。")
+			}
+			if !valid || n < 0 || n > *item.MaxRank {
+				return i.say(fmt.Sprintf("请输入 0–%d 的 Rank。", *item.MaxRank))
+			}
+			p, err := i.preferences(ctx)
+			if err != nil {
+				return err
+			}
+			r, err := i.defaults(p, true)
+			if err != nil {
+				return err
+			}
+			r.Slug, r.Rank = item.Slug, &n
+			i.session.Item, i.session.ItemReturn = r, "cmd search"
+			return i.nextAttribute(ctx, item)
 		}
 		if len(args) < 3 {
 			return i.say("用法 /watch slug buy|sell 目标价 [rank] 或 /watch slug new_low [rank]")
@@ -185,9 +290,16 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			w.Rank = &n
 			args = append(args[:3], args[4:]...)
 		}
-		r, err := i.bot.Config.Rule(w)
+		p, err := i.preferences(ctx)
+		if err != nil {
+			return err
+		}
+		r, err := i.defaults(p, false)
+		r.ID, r.Slug, r.Side, r.Target, r.Rank = w.ID, w.Slug, w.Side, w.Target, w.Rank
 		if err == nil && len(args) > 3 {
 			r, err = i.patch(ctx, r, args[3:])
+		} else if err == nil {
+			err = i.bot.Config.ValidateRule(r)
 		}
 		if err == nil {
 			err = validateItem(item, r)
@@ -204,7 +316,7 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			return i.ruleCommand(ctx, "detail", args)
 		}
 		i.clear()
-		return i.rules(ctx, 0, "list")
+		return i.dashboard(ctx, 0)
 	case "edit", "pause", "resume", "unwatch":
 		if len(args) == 0 {
 			i.clear()
@@ -261,7 +373,7 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 	}
 	switch parts[0] {
 	case "n":
-		if !slices.Contains([]string{"price", "detail", "target", "pause", "reset-low"}, parts[2]) {
+		if !slices.Contains([]string{"price", "detail", "target", "pause", "reset-low", "complete"}, parts[2]) {
 			i.result.Toast = "按钮无效"
 			return nil
 		}
@@ -274,13 +386,16 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 			if err != nil {
 				return err
 			}
-			if r.ID != "" && r.Revision == rev {
-				// Keep the original alert text and controls in the chat.
-				i.result.Message = 0
+			if r.ID != "" && (r.Revision == rev || parts[2] == "detail" || parts[2] == "price") {
+				// A notification may navigate, but mutations require the exact revision.
+				i.session.DetailReturn = ""
 				return i.ruleAction(ctx, r, parts[2], nil)
 			}
 		}
 	case "s":
+		if i.nav.Message > 0 && i.nav.Message != i.callbackMessage {
+			break
+		}
 		n, ok := parseInt(parts[2])
 		if ok && i.session.Token != "" && i.session.Token == parts[1] && n >= 0 && n < len(i.session.Actions) {
 			return i.action(ctx, i.session.Actions[n])
@@ -299,13 +414,19 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		return i.searchInput()
 	case "search":
 		page, _ := parseInt(arg)
-		return i.search(ctx, i.session.Search, page)
+		i.session.Returning = true
+		err := i.search(ctx, i.session.Search, page)
+		i.session.Returning = false
+		return err
 	case "choose":
 		item, err := i.item(ctx, arg)
 		if err != nil {
 			return i.say(err.Error())
 		}
-		return i.chooseItem(ctx, item)
+		if i.session.Mode == "watch" {
+			return i.chooseItem(ctx, item)
+		}
+		return i.openItem(ctx, item, i.searchBack())
 	case "rank":
 		return i.selectRank(ctx, arg)
 	case "rank-view":
@@ -344,30 +465,15 @@ func (i *interaction) action(ctx context.Context, action string) error {
 			}
 			return i.commit(r, false, "已添加监控 "+r.ID)
 		}
-	case "quote":
-		return i.price(ctx, i.session.Draft)
-	case "from-price":
-		i.session.Mode = "watch"
-		r := i.session.Draft
-		r.ID = "w-" + strings.ToLower(token())
-		if r.Status == "any" {
-			r.Status = "ingame"
-		}
-		r.Source = "all"
-		r.Enabled = true
-		r.Interval = i.bot.Config.Monitoring.Interval.Duration
-		r.Cooldown = i.bot.Config.Monitoring.Cooldown.Duration
-		i.session.Draft = r
-		return i.watchMode()
 	case "item-history":
-		return i.itemHistory(ctx)
+		return i.rules(ctx, 0, "item-history")
 	case "rules":
 		mode, n, _ := strings.Cut(arg, " ")
 		page, _ := parseInt(n)
 		return i.rules(ctx, page, mode)
 	case "pick-rule":
 		id, rev, operation := ruleButton(arg)
-		r, err := i.findRule(ctx, id, operation == "history" || strings.HasPrefix(operation, "history-"))
+		r, err := i.findRule(ctx, id, operation == "history" || strings.HasPrefix(operation, "history-") || operation == "price")
 		if err != nil {
 			return err
 		}
@@ -375,13 +481,33 @@ func (i *interaction) action(ctx context.Context, action string) error {
 			i.result.Toast = "规则已更新，请重新选择"
 			return nil
 		}
+		if operation == "batch-select" {
+			if i.session.Selection[r.ID] > 0 {
+				delete(i.session.Selection, r.ID)
+			} else {
+				i.session.Selection[r.ID] = r.Revision
+			}
+			return i.batchSelection(ctx, i.session.BatchMode, i.session.ListPage)
+		}
+		if i.session.Step == "item" || i.session.Step == "quick-done" {
+			i.session.DetailReturn = "item"
+		}
+		if i.session.Step == "item-watches" {
+			i.session.DetailReturn = "item-watches"
+		}
+		if i.session.Step == "alert-detail" {
+			i.session.DetailReturn = i.session.Return
+		}
 		return i.ruleAction(ctx, r, operation, nil)
 	case "confirm-low-edit", "confirm-low-reset":
 		r := i.session.Draft
 		r.Revision = i.session.Revision
 		if i.session.Step == kind && r.Revision > 0 {
 			reset := kind == "confirm-low-reset"
-			text := "已更新监控。下一次有效采样将建立新基准。"
+			text := "已更新监控。"
+			if r.WatchMode() == domain.NewLow {
+				text += "下一次有效采样将建立新基准。"
+			}
 			if reset {
 				text = "已重置最低纪录。下一次有效采样将建立新基准。"
 			}
@@ -405,6 +531,42 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		if current.Revision == r.Revision && current.ID != "" {
 			return i.history(ctx, current, arg)
 		}
+	case "item", "item-refresh", "item-open", "item-back", "item-attrs", "item-attr", "item-attr-value", "item-attr-input", "item-orders", "item-filters", "item-filter", "item-filter-input", "advanced-watch", "quick-low", "quick-target", "quick-side", "quick-undo", "favorite", "collection", "collection-open", "collection-remove", "clear-search", "clear-search-confirm", "item-watches":
+		return i.itemAction(ctx, kind, arg)
+	case "watch-page":
+		page, _ := parseInt(arg)
+		return i.dashboard(ctx, page)
+	case "watch-filter":
+		i.session.Filter = arg
+		return i.dashboard(ctx, 0)
+	case "watch-sort-menu":
+		return i.view("排序监控", "watch-sort", []choice{button("最近预警", "watch-sort warning"), button("最近创建", "watch-sort created"),
+			button("当前价格", "watch-sort price")}, []choice{button("纪录跌幅", "watch-sort drop"), button("运行状态", "watch-sort state"),
+			button("返回", "watch-page "+strconv.Itoa(i.session.ListPage))})
+	case "watch-sort":
+		i.session.Sort = arg
+		return i.dashboard(ctx, 0)
+	case "alerts":
+		return i.alertPage(ctx, arg)
+	case "alert-detail":
+		n, _ := parseInt(arg)
+		return i.alertDetail(ctx, n)
+	case "batch-menu", "batch-open", "batch-page", "batch-all", "batch-confirm", "batch-apply":
+		return i.batchAction(ctx, kind, arg)
+	case "pref-set":
+		field, value, _ := strings.Cut(arg, " ")
+		return i.preferenceValue(ctx, field, value)
+	case "pref-input":
+		i.session.FilterDraft = arg
+		name := map[string]string{"zone": "时区（例如 Asia/Taipei）", "watch/interval": "监控周期（例如 60s）", "watch/cooldown": "通知冷却（例如 5m）",
+			"watch/platform": "默认平台", "quote/platform": "报价平台", "watch/min_quantity": "监控最低库存", "quote/min_quantity": "报价最低库存"}[arg]
+		return i.view("请输入"+name+"。", "pref-input", backCancel("cmd settings"))
+	case "pref-group":
+		return i.preferenceGroup(ctx, arg)
+	case "pref-confirm":
+		return i.view("恢复系统默认偏好？现有监控的设置将保留。", "pref-confirm", []choice{button("确认恢复", "pref-restore"), button("返回", "cmd settings")})
+	case "pref-restore":
+		return i.preferenceValue(ctx, "restore", "")
 	case "locale":
 		return i.settings(ctx, []string{"locale", arg})
 	case "refresh":
@@ -418,22 +580,7 @@ func (i *interaction) rule(ctx context.Context, id string) (domain.Rule, error) 
 	return i.findRule(ctx, id, false)
 }
 func (i *interaction) findRule(ctx context.Context, id string, historical bool) (domain.Rule, error) {
-	var rules []domain.Rule
-	var err error
-	if historical {
-		rules, err = i.bot.Store.HistoryRules(ctx)
-	} else {
-		rules, err = i.bot.Store.Rules(ctx)
-	}
-	if err != nil {
-		return domain.Rule{}, err
-	}
-	for _, r := range rules {
-		if r.ID == id {
-			return r, nil
-		}
-	}
-	return domain.Rule{}, nil
+	return i.bot.Store.Rule(ctx, id, historical)
 }
 
 func (i *interaction) ruleCommand(ctx context.Context, op string, args []string) error {
@@ -461,7 +608,7 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		if len(args) > 0 {
 			return i.edit(ctx, r, args)
 		}
-		i.session = session{Mode: op, Draft: r, Revision: r.Revision}
+		i.session.Mode, i.session.Draft, i.session.Revision = op, r, r.Revision
 		text := editHelp
 		if op == "target" {
 			if r.WatchMode() == domain.NewLow {
@@ -475,24 +622,38 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			return i.say("此操作适用于新低价监控。")
 		}
 		return i.lowConfirmation(r, "confirm-low-reset", "确定重置最低纪录？下一次有效采样将作为新基准，已有挂牌快照保留。")
-	case "pause", "resume":
-		if r.Enabled == (op == "resume") {
-			return i.say("该规则已处于所选状态。")
-		}
-		r.Enabled = op == "resume"
-		verb := "已暂停"
-		if r.Enabled {
-			verb = "已恢复"
-		}
-		return i.commit(r, false, verb+" "+r.ID)
+	case "pause", "resume", "reactivate":
+		return i.changeLifecycle(ctx, r, op)
+	case "complete":
+		return i.complete(ctx, r, nil)
+	case "trade":
+		i.session.Draft, i.session.Revision = r, r.Revision
+		return i.view("请输入你实际成交的价格（1–900000 p）。", "trade-price",
+			[]choice{ruleChoice(r, "跳过价格并完成", "complete"), ruleChoice(r, "返回监控", "detail")})
+	case "technical":
+		return i.view(fmt.Sprintf("高级详情\n规则 %s · 修订 %d\n%s",
+			r.ID, r.Revision, ruleSummary(r)), "technical", []choice{ruleChoice(r, "返回", "detail")})
 	case "unwatch":
-		i.session = session{Draft: r, Revision: r.Revision}
+		i.session.Draft, i.session.Revision = r, r.Revision
 		return i.view("确定删除监控 "+r.ID+"？已有挂牌快照会继续按保留周期存储。", "confirm-delete",
 			[]choice{button("确认删除", "delete"), button("取消", "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail")})
 	case "price":
-		i.session = session{Draft: r}
-		return i.price(ctx, r)
+		if i.session.Step == "alert-detail" {
+			i.session.ItemReturn = i.session.Return
+		} else if i.session.Step != "item" {
+			i.session.ItemReturn = ruleChoice(r, "", "detail").action
+		}
+		i.session.Item = r
+		i.session.Quote = nil
+		i.session.ItemFilters = nil
+		i.session.RuleReturn = r.ID
+		return i.quoteItem(ctx, true)
 	case "history":
+		if i.session.Step == "item-history" {
+			i.session.HistoryReturn = "item-history"
+		} else {
+			i.session.HistoryReturn = ""
+		}
 		if len(args) > 1 {
 			return i.say("用法 /history ID [24h|7d|30d|90d]")
 		}
@@ -529,8 +690,12 @@ func (i *interaction) edit(ctx context.Context, r domain.Rule, args []string) er
 	if err != nil {
 		return i.say(err.Error())
 	}
-	if candidate.ResetsLowComparedTo(r) {
-		return i.lowConfirmation(candidate, "confirm-low-edit", "更改会影响价格的可比性。确认后，下一次有效采样将重新建立价格基准。")
+	if !candidate.ComparableTo(r) {
+		notice := "更改会影响价格的可比性。确认应用新交易条件？"
+		if candidate.ResetsLowComparedTo(r) {
+			notice = "更改会影响价格的可比性。确认后，下一次有效采样将重新建立价格基准。"
+		}
+		return i.lowConfirmation(candidate, "confirm-low-edit", notice)
 	}
 	return i.commit(candidate, false, "已更新 "+r.ID)
 }
@@ -621,7 +786,7 @@ func applyFields(r *domain.Rule, args []string) error {
 }
 
 func (i *interaction) lowConfirmation(r domain.Rule, step, text string) error {
-	i.session = session{Draft: r, Revision: r.Revision}
+	i.session.Draft, i.session.Revision = r, r.Revision
 	return i.view(text, step, []choice{button("确认", step), ruleChoice(r, "取消", "detail")})
 }
 
@@ -635,14 +800,19 @@ func (i *interaction) directLow(ctx context.Context, slug string, args []string)
 		w.Rank = &rank
 		args = args[1:]
 	}
-	r, err := i.bot.Config.Rule(w)
+	p, err := i.preferences(ctx)
+	if err != nil {
+		return err
+	}
+	r, err := i.defaults(p, false)
+	r.ID, r.Slug, r.Mode, r.Rank, r.Side, r.Source, r.Target = w.ID, w.Slug, w.Mode, w.Rank, "sell", "all", 0
 	if err == nil && len(args) > 0 {
 		r, err = i.patch(ctx, r, args)
 	} else if err == nil {
 		item, itemErr := i.item(ctx, slug)
 		if itemErr != nil {
 			err = itemErr
-		} else {
+		} else if err = i.bot.Config.ValidateRule(r); err == nil {
 			err = validateItem(item, r)
 		}
 	}

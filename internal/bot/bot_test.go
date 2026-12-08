@@ -135,7 +135,7 @@ func TestConversationAuthorizationPaginationAndRateLimit(t *testing.T) {
 	b, _ := fixture(t)
 	d := dialogue{t: t, b: b}
 	menu := d.send("/start@forma")
-	old := d.button(menu, "添加监控")
+	old := d.button(menu, "搜索商品")
 	if r := d.click(old, 99); r.Text != "" || r.Toast != "" {
 		t.Fatal("unauthorized callback returned business information")
 	}

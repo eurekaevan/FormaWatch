@@ -1,11 +1,11 @@
-# FormaWatch v0.2.0
+# FormaWatch v0.3.0
 
-FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊可搜索商品、查看即时及历史挂牌价，并立即修改监控规则。服务仅建立出站 HTTP 连接。
+FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。服务仅建立出站 HTTP 连接。
 
 - [Telegram 命令与权限设置](docs/telegram.md)
 - [新低价监控](docs/new-low.md)
-- [从 v0.1.0 升级、备份和恢复](docs/upgrade.md)
-- [v0.2.0 验证结果](docs/verification.md)
+- [升级、备份和恢复](docs/upgrade.md)
+- [v0.3.0 验证结果](docs/verification.md)
 
 ## 在 Fedora 上构建和预演
 
@@ -72,10 +72,10 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 把提交推送到 `main` 时，Release 工作流会检查新增提交的消息。消息含有 `v0.1.0` 或 `v0.2.0-rc.1` 这样的版本文字时，对应提交通过依赖校验、测试和 lint 后，工作流会自动创建同名 Git 标签并发布。
 
-以下命令适用于 Fedora Linux 45 上的 Git 和 Bash。以获准发布 `v0.2.0` 为例，在 `main` 上暂存本次要发布的变更后执行：
+以下命令适用于 Fedora Linux 45 上的 Git 和 Bash。以获准发布 `v0.3.0` 为例，在 `main` 上暂存本次要发布的变更后执行：
 
 ```bash
-git commit -m '发布 v0.2.0'
+git commit -m '发布 v0.3.0'
 git push origin main
 ```
 
@@ -86,7 +86,7 @@ git push origin main
 以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
 
 ```bash
-fw_tag=v0.2.0
+fw_tag=v0.3.0
 case "$(uname -m)" in
     x86_64) fw_arch=amd64 ;;
     aarch64) fw_arch=arm64 ;;
@@ -135,7 +135,7 @@ sudo systemctl enable formawatch.service
 - SQLite 的 `listing_snapshots` 保存挂牌报价、规则配置和观察计数。新增订单以当前规则首次采集到该订单 ID 为准。订单从结果消失时只标记为当前不可见。采集数据无法确认成交及成交价。默认保留 90 天，从启动时开始每天清理到期记录。订单去重状态至少保留其冷却所需的时间。
 - 同一规则下，同一订单首次进入阈值或在阈值内变价可触发消息。相同价格持续符合条件时，冷却期过后也不会重复提醒。冷却内的价格变化要在后续轮询中仍符合条件才会提醒。规则修改后，新一轮会重新评估挂牌是否符合条件。旧版本待发送提醒取消，同一订单的发送历史和冷却状态保留。
 - 短暂掉线或 `5xx` 使用有界指数退避加 Jitter。`429` 优先服从服务端等待时间，Telegram 还读取 JSON 的 `parameters.retry_after`。Market `403` 在日志告警，启用 Telegram 时另发异常通知，并持久化市场暂停窗口，默认至少 30 分钟后由下一次到期任务试探恢复。服务会直接拒绝重定向。
-- 通知先落库，再经单一发送器向 Telegram 提交。请求超时或 `5xx` 的响应可能丢失，重试可能产生少量重复。进程退出时尚未确认的发送会记录为 `uncertain`，重启不会自动重发该次发送。待发价格通知会在订单离开观察范围或通知过期时取消。每规则每轮最多入队 20 条，队列最多积压 1000 条价格通知。
+- 通知先落库，再经单一发送器向 Telegram 提交。请求超时或 `5xx` 的响应可能丢失，重试可能产生少量重复。固定阈值提醒会在订单离开观察范围或通知过期时取消。每规则每轮最多入队 20 条固定阈值提醒，队列最多积压 1000 条此类提醒。新低价事件的提醒持久化重试，直到送达或用户完成、删除该规则。
 - 使用本机磁盘保存 SQLite 和 WAL，服务运行时使用 SQLite 的在线备份机制，或先停止服务再归档数据库。备份应按生产数据库同样的访问权限保存。
 
 ## 验证与来源

@@ -86,13 +86,14 @@ func (s *Store) Complete(ctx context.Context, n Notification, destination, state
 		// A fresher state may have arrived while sendMessage was on the wire.
 		// When the observation replaced the alert, drop the outdated retry.
 		_, err := tx.ExecContext(ctx, `UPDATE notifications SET
-			state=CASE WHEN ?='queued' AND low_event_id IS NOT NULL AND EXISTS(
-     SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.removed=1) THEN 'cancelled'
+			state=CASE WHEN ?='queued' AND suppress_retry=1 THEN 'cancelled'
+			WHEN ?='queued' AND low_event_id IS NOT NULL AND EXISTS(
+     SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND (r.removed=1 OR r.completed_at IS NOT NULL)) THEN 'cancelled'
     WHEN ?='queued' AND low_event_id IS NULL AND rule_id IS NOT NULL AND (NOT EXISTS (SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.active=1 AND r.revision=notifications.rule_revision) OR NOT EXISTS (
 				SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id
 				AND s.qualifying=1 AND s.handled=1 AND s.present=1 AND s.last_seen>=?)) THEN 'cancelled' ELSE ? END,
 			message_id=NULLIF(?,0),error=?,next_attempt=?,updated_at=? WHERE id=? AND state='sending'`,
-			state, state, now.Add(-30*time.Minute).UnixMilli(), state, messageID, detail, next.UnixMilli(), now.UnixMilli(), n.ID)
+			state, state, state, now.Add(-30*time.Minute).UnixMilli(), state, messageID, detail, next.UnixMilli(), now.UnixMilli(), n.ID)
 		return err
 	})
 }
@@ -102,6 +103,8 @@ func (s *Store) CurrentNotification(ctx context.Context, n Notification) (bool, 
 		return true, nil
 	}
 	var current bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules WHERE id=? AND removed=0 AND (? OR (revision=? AND active=1)))`, n.RuleID, n.NewLow, n.Revision).Scan(&current)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules r JOIN notifications n ON n.rule_id=r.id
+	    WHERE r.id=? AND n.id=? AND n.suppress_retry=0 AND r.removed=0 AND r.completed_at IS NULL
+	    AND (? OR (r.revision=? AND r.active=1)))`, n.RuleID, n.ID, n.NewLow, n.Revision).Scan(&current)
 	return current, err
 }

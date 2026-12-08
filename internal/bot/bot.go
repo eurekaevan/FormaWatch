@@ -16,6 +16,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"formawatch/internal/config"
+	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
 	"formawatch/internal/storage"
@@ -38,15 +39,17 @@ type Bot struct {
 	mu              sync.Mutex
 	polling, recent string
 	requested       time.Time
+	quotes          chan quoteTask
 }
 
 type reply struct {
-	Chat     int64
-	Message  int64
-	Callback string
-	Text     string
-	Toast    string
-	Keys     telegram.Keyboard
+	Chat       int64
+	Message    int64
+	Callback   string
+	Text       string
+	Toast      string
+	Keys       telegram.Keyboard
+	Generation string
 }
 
 func (b *Bot) state(polling, recent string) {
@@ -97,6 +100,8 @@ func (b *Bot) CatalogLoop(ctx context.Context) {
 
 func (b *Bot) Run(ctx context.Context) {
 	id := b.Out.BotID()
+	quotes, stopQuotes := b.startQuoteWorkers(ctx)
+	defer stopQuotes()
 	b.limits = make(map[int64]*rate.Limiter)
 	checked := time.Time{}
 	registered := false
@@ -142,7 +147,7 @@ func (b *Bot) Run(ctx context.Context) {
 				offset = 0
 			}
 			b.state("long polling", "")
-			updates, err := b.Poll.GetUpdates(ctx, offset, b.Config.Telegram.PollTimeout.Duration)
+			updates, err := b.pollUpdates(ctx, offset, quotes)
 			if err != nil {
 				return err
 			}
@@ -164,6 +169,9 @@ func (b *Bot) Run(ctx context.Context) {
 					return err
 				}
 				offset = u.ID + 1
+				if err := b.deliver(ctx); err != nil {
+					return err
+				}
 			}
 			return nil
 		}()
@@ -217,15 +225,30 @@ func (b *Bot) deliver(ctx context.Context) error {
 			// reply is sent, particularly after a process restart.
 			_ = b.Out.Answer(ctx, result.Callback, result.Toast)
 		}
+		key := storage.BotKey{Bot: b.Out.BotID(), User: result.Chat, Chat: result.Chat}
+		var sent int64
 		if result.Text != "" {
-			if result.Message > 0 {
-				err = b.Out.EditText(ctx, result.Chat, result.Message, result.Text, result.Keys)
-				var failure *httpx.Error
-				if errors.As(err, &failure) && failure.Status == http.StatusBadRequest {
-					_, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
+			message := result.Message
+			if result.Generation != "" {
+				nav, err := b.Store.Navigation(ctx, key)
+				if err != nil {
+					return err
+				}
+				if result.Generation != nav.Generation {
+					if err := b.Store.CompleteReply(ctx, key.Bot, id); err != nil {
+						return err
+					}
+					continue
+				}
+				message = nav.Message
+			}
+			if message > 0 {
+				err = b.Out.EditText(ctx, result.Chat, message, result.Text, result.Keys)
+				if errors.Is(err, telegram.ErrEditUnavailable) {
+					sent, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
 				}
 			} else {
-				_, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
+				sent, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
 			}
 			if err != nil {
 				if ctx.Err() != nil {
@@ -238,7 +261,7 @@ func (b *Bot) deliver(ctx context.Context) error {
 				b.Log.Warn("telegram_reply_failed", "error", failure)
 			}
 		}
-		if err := b.Store.CompleteReply(ctx, b.Out.BotID(), id); err != nil {
+		if err := b.Store.CompleteNavigationReply(ctx, key, id, sent); err != nil {
 			return err
 		}
 	}
@@ -268,6 +291,7 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 	}
 	id := b.Out.BotID()
 	action := storage.BotAction{}
+	var quote *quoteTask
 	if msg != nil && b.allowed(user, msg.Chat) {
 		key := storage.BotKey{Bot: id, User: user.ID, Chat: msg.Chat.ID}
 		action.Key, action.Expires = key, now.Add(b.Config.Telegram.ConversationTTL.Duration)
@@ -280,9 +304,31 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 			b.limits[user.ID] = l
 		}
 		response := reply{Chat: key.Chat, Callback: callback}
+		var oldKeys telegram.Keyboard
 		if !l.Allow() {
 			if callback != "" {
 				response.Toast = "操作太快，请稍候"
+			} else if strings.TrimSpace(msg.Text) != "" {
+				nav, err := b.Store.Navigation(ctx, key)
+				if err != nil {
+					return err
+				}
+				raw, err := b.Store.Session(ctx, key, now)
+				if err != nil {
+					return err
+				}
+				var last session
+				if len(raw) > 0 {
+					if err = json.Unmarshal(raw, &last); err != nil {
+						return err
+					}
+				}
+				response.Generation = nav.Generation
+				response.Text = "操作太快，请稍候再试。"
+				if last.LastText != "" {
+					response.Text += "\n\n" + last.LastText
+					response.Keys = last.LastKeys
+				}
 			}
 		} else {
 			raw, err := b.Store.Session(ctx, key, now)
@@ -295,9 +341,17 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 					return err
 				}
 			}
-			i := interaction{bot: b, key: key, now: now, session: session, result: response}
+			nav, err := b.Store.Navigation(ctx, key)
+			if err != nil {
+				return err
+			}
+			oldKeys = session.LastKeys
+			i := interaction{bot: b, key: key, now: now, session: session, result: response, nav: nav}
+			if raw != nil && session.Version != sessionVersion {
+				i.session = navigatorSession()
+			}
 			if callback != "" {
-				i.result.Message = msg.ID
+				i.callbackMessage = msg.ID
 				err = i.callback(ctx, data)
 			} else {
 				err = i.input(ctx, msg.Text)
@@ -306,21 +360,48 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 				return err
 			}
 			action.SaveSession, action.Preference, action.Rule = i.save, i.pref, i.change
+			action.Collections, action.Batch = i.collections, i.batch
+			if i.result.Text != "" {
+				i.result.Generation = token()
+				action.Generation = i.result.Generation
+			}
+			if i.resolveRule != nil {
+				action.ResolveRule = func(r domain.Rule) ([]byte, []byte, error) {
+					i.resolveRule(r)
+					return i.marshal()
+				}
+			}
+			if i.resolveBatch != nil {
+				action.ResolveBatch = func(ok, conflict int) ([]byte, []byte, error) {
+					i.resolveBatch(ok, conflict)
+					return i.marshal()
+				}
+			}
 			if i.save && i.session.Step != "" {
 				action.Session, err = json.Marshal(i.session)
 				if err != nil {
 					return err
 				}
 			}
+			if i.quoteRequested || i.orderRequested {
+				quote = &quoteTask{page: i, update: u.ID}
+			}
 			response = i.result
 		}
 		if response.Text != "" || response.Callback != "" {
 			action.Reply, _ = json.Marshal(response)
-			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Text: "规则已更新或删除。请使用 /list 获取最新规则。"})
-			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Text: "达到监控数量上限。"})
+			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, Text: "规则已更新或删除。请使用 /list 获取最新规则。", Keys: oldKeys})
+			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, Text: "达到监控数量上限。", Keys: oldKeys})
 		}
 	}
 	changed, err := b.Store.CommitUpdate(ctx, id, u.ID, action, time.Now())
+	if err == nil && quote != nil {
+		select {
+		case b.quotes <- *quote:
+		default:
+			err = b.finishQuote(ctx, *quote, "行情请求较多，请稍后刷新。")
+		}
+	}
 	if changed {
 		select {
 		case b.Changed <- struct{}{}:
@@ -344,6 +425,29 @@ func splitCommand(input, username string) (string, []string, bool) {
 
 func token() string { return rand.Text()[:20] }
 
+func (b *Bot) NotificationText(ctx context.Context, chat int64, text string) string {
+	if chat <= 0 {
+		return text
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: chat, Chat: chat}
+	return (&interaction{bot: b, key: key}).localizedNotice(ctx, text)
+}
+
+func (i *interaction) localizedNotice(ctx context.Context, text string) string {
+	const prefix = "采集时间："
+	lines := strings.Split(text, "\n")
+	for n, line := range lines {
+		value, ok := strings.CutPrefix(line, prefix)
+		if !ok {
+			continue
+		}
+		if at, err := time.Parse(time.RFC3339, strings.TrimSpace(value)); err == nil {
+			lines[n] = prefix + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST")
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev int64, slug, text string, newLow bool) telegram.Keyboard {
 	if id == "" || chat <= 0 || !b.allowed(telegram.User{ID: chat}, telegram.Chat{ID: chat, Type: "private"}) {
 		return nil
@@ -357,11 +461,15 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev i
 	prefix := "n:" + key + ":"
 	edit := telegram.Button{Text: "修改目标价", Data: prefix + "target"}
 	if newLow {
-		edit = telegram.Button{Text: "重置最低纪录", Data: prefix + "reset-low"}
+		edit = telegram.Button{Text: "查看最低纪录", Data: prefix + "detail"}
+	}
+	label := "已购入"
+	if r, err := b.Store.Rule(ctx, id, false); err == nil && r.Side == "buy" {
+		label = "已售出"
 	}
 	keys := telegram.Keyboard{
-		{{Text: "当前价格", Data: prefix + "price"}, {Text: "查看规则", Data: prefix + "detail"}},
-		{edit, {Text: "暂停规则", Data: prefix + "pause"}},
+		{{Text: "刷新价格", Data: prefix + "price"}, {Text: "查看监控", Data: prefix + "detail"}},
+		{edit, {Text: "暂停监控", Data: prefix + "pause"}, {Text: label, Data: prefix + "complete"}},
 		{{Text: "Warframe Market", URL: itemURL(slug)}},
 	}
 	for _, line := range strings.Split(text, "\n") {

@@ -13,6 +13,8 @@ import (
 	"formawatch/internal/httpx"
 )
 
+var ErrEditUnavailable = errors.New("message cannot be edited")
+
 type Client struct {
 	base, token, recipient string
 	http                   *http.Client
@@ -98,9 +100,14 @@ func (c *Client) call(ctx context.Context, method string, payload, result any) e
 		}
 	}
 	if (method == "editMessageText" || method == "editMessageReplyMarkup") &&
-		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) &&
-		strings.HasPrefix(strings.ToLower(envelope.Description), "bad request: message is not modified") {
-		return nil
+		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
+		description := strings.ToLower(strings.TrimPrefix(envelope.Description, "Bad Request: "))
+		switch {
+		case strings.HasPrefix(description, "message is not modified"):
+			return nil
+		case description == "message to edit not found", description == "message can't be edited", description == "message identifier is not specified":
+			return ErrEditUnavailable
+		}
 	}
 	if status < 200 || status >= 300 {
 		return httpx.StatusError(status, delay)

@@ -45,8 +45,10 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		}
 		started := time.Now()
 		var keys telegram.Keyboard
+		text := n.Text
 		if controller != nil {
-			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n.RuleID, n.Revision, n.Slug, n.Text, n.NewLow)
+			text = controller.NotificationText(ctx, sender.RecipientID(), text)
+			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n.RuleID, n.Revision, n.Slug, text, n.NewLow)
 		}
 		valid, err := store.CurrentNotification(ctx, n)
 		if err != nil {
@@ -60,9 +62,9 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		}
 		var messageID int64
 		if len(keys) > 0 {
-			messageID, err = sender.SendKeyboard(ctx, sender.RecipientID(), n.Text, keys)
+			messageID, err = sender.SendKeyboard(ctx, sender.RecipientID(), text, keys)
 		} else {
-			messageID, err = sender.Send(ctx, n.Text)
+			messageID, err = sender.Send(ctx, text)
 		}
 		final, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
 		if saveErr != nil {

@@ -12,13 +12,23 @@ import (
 )
 
 var ErrRuleChanged = errors.New("rule no longer exists or has changed")
+
+type EquivalentRule struct{ Rule domain.Rule }
+
+func (e *EquivalentRule) Error() string { return "an equivalent rule already exists" }
+
 var ErrRuleLimit = errors.New("watch rule limit reached")
 
 type RuleChange struct {
-	Rule     domain.Rule
-	Delete   bool
-	Limit    int
-	ResetLow bool
+	Rule       domain.Rule
+	Delete     bool
+	Limit      int
+	ResetLow   bool
+	Unique     bool
+	Complete   bool
+	Reactivate bool
+	BatchState string
+	TradePrice *int
 }
 
 // BootstrapRules imports missing IDs once. Existing v0.1 rules and their
@@ -39,16 +49,16 @@ func (s *Store) BootstrapRules(ctx context.Context, seed []domain.Rule, destinat
 				if err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since) VALUES (?,?,?,?,?)`,
-					r.ID, string(raw), "", r.Enabled, lowSince(r, now)); err != nil {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at) VALUES (?,?,?,?,?,?)`,
+					r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli()); err != nil {
 					return err
 				}
 			}
 		}
 		at := now.UnixMilli()
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='queued',updated_at=?,next_attempt=?,error='interrupted in flight'
-   WHERE state='sending' AND low_event_id IS NOT NULL AND EXISTS(
-    SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.removed=0)`, at, at); err != nil {
+   WHERE state='sending' AND low_event_id IS NOT NULL AND suppress_retry=0 AND EXISTS(
+    SELECT 1 FROM rules r WHERE r.id=notifications.rule_id AND r.removed=0 AND r.completed_at IS NULL)`, at, at); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='uncertain', updated_at=?, error='interrupted in flight' WHERE state='sending'`, at); err != nil {
@@ -68,35 +78,67 @@ func (s *Store) BootstrapRules(ctx context.Context, seed []domain.Rule, destinat
 	})
 }
 
+const ruleColumns = "config,revision,active,completed_at,created_at,trade_price,removed"
+
+func scanRule(row interface{ Scan(...any) error }) (domain.Rule, error) {
+	var r domain.Rule
+	var raw []byte
+	var revision int64
+	var enabled, removed bool
+	var completed, created sql.NullInt64
+	var price *int
+	if err := row.Scan(&raw, &revision, &enabled, &completed, &created, &price, &removed); err != nil {
+		return r, err
+	}
+	err := json.Unmarshal(raw, &r)
+	r.Revision, r.Enabled, r.Removed, r.TradePrice = revision, enabled, removed, price
+	r.CompletedAt, r.CreatedAt = nullableTime(completed), nullableTime(created)
+	return r, err
+}
+
+func nullableTime(value sql.NullInt64) time.Time {
+	if !value.Valid {
+		return time.Time{}
+	}
+	return time.UnixMilli(value.Int64)
+}
+
+func (s *Store) Rule(ctx context.Context, id string, historical bool) (domain.Rule, error) {
+	r, err := scanRule(s.db.QueryRowContext(ctx, "SELECT "+ruleColumns+" FROM rules WHERE id=? AND (removed=0 OR ?)", id, historical))
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return r, err
+}
+
 func (s *Store) Rules(ctx context.Context) ([]domain.Rule, error) {
-	return s.readRules(ctx, `SELECT config, revision, active FROM rules WHERE removed=0 ORDER BY id`)
+	return readRules(ctx, s.db, " WHERE removed=0 ORDER BY id")
 }
 
 func (s *Store) HistoryRules(ctx context.Context) ([]domain.Rule, error) {
-	return s.readRules(ctx, `SELECT config,revision,active FROM rules WHERE removed=0 OR
+	return readRules(ctx, s.db, ` WHERE removed=0 OR
    EXISTS (SELECT 1 FROM listing_snapshots ls WHERE ls.rule_id=rules.id) ORDER BY id`)
 }
 
-func (s *Store) readRules(ctx context.Context, query string) ([]domain.Rule, error) {
-	rows, err := s.db.QueryContext(ctx, query)
+func (s *Store) ItemRules(ctx context.Context, slug string) ([]domain.Rule, error) {
+	return readRules(ctx, s.db, ` WHERE removed=0 AND json_extract(config,'$.Slug')=? ORDER BY active DESC,id`, slug)
+}
+
+func readRules(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, suffix string, args ...any) ([]domain.Rule, error) {
+	rows, err := db.QueryContext(ctx, "SELECT "+ruleColumns+" FROM rules"+suffix, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	var rules []domain.Rule
 	for rows.Next() {
-		var rule domain.Rule
-		var raw string
-		var revision int64
-		var enabled bool
-		if err := rows.Scan(&raw, &revision, &enabled); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal([]byte(raw), &rule); err != nil {
+		r, err := scanRule(rows)
+		if err != nil {
 			return nil, fmt.Errorf("decode stored rule: %w", err)
 		}
-		rule.Revision, rule.Enabled = revision, enabled
-		rules = append(rules, rule)
+		rules = append(rules, r)
 	}
 	return rules, rows.Err()
 }
@@ -114,8 +156,19 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		return err
 	}
 	if r.Revision == 0 {
-		if change.Delete || change.ResetLow {
+		if change.Delete || change.ResetLow || change.Complete || change.Reactivate {
 			return ErrRuleChanged
+		}
+		if change.Unique {
+			matches, err := readRules(ctx, tx, ` WHERE removed=0 AND json_extract(config,'$.Slug')=? ORDER BY active DESC,completed_at IS NOT NULL,id`, r.Slug)
+			if err != nil {
+				return err
+			}
+			for _, existing := range matches {
+				if existing.EquivalentTo(r) {
+					return &EquivalentRule{Rule: existing}
+				}
+			}
 		}
 		var count int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM rules WHERE removed=0`).Scan(&count); err != nil {
@@ -124,30 +177,39 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		if change.Limit > 0 && count >= change.Limit {
 			return ErrRuleLimit
 		}
-		inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since) VALUES(?,?,?,?,?)`,
-			r.ID, string(raw), "", r.Enabled, lowSince(r, now))
+		inserted, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO rules(id,config,policy,active,low_since,created_at) VALUES(?,?,?,?,?,?)`,
+			r.ID, string(raw), "", r.Enabled, lowSince(r, now), now.UnixMilli())
 		return checkRuleChange(inserted, err)
 	}
 
-	var previous domain.Rule
-	var previousJSON []byte
-	err = tx.QueryRowContext(ctx, `SELECT config FROM rules WHERE id=? AND revision=? AND removed=0`, r.ID, r.Revision).Scan(&previousJSON)
+	previous, err := scanRule(tx.QueryRowContext(ctx, "SELECT "+ruleColumns+" FROM rules WHERE id=? AND revision=? AND removed=0", r.ID, r.Revision))
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrRuleChanged
 	}
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(previousJSON, &previous); err != nil {
-		return err
-	}
-	if change.ResetLow && previous.WatchMode() != domain.NewLow {
+	if change.BatchState != "" && previous.Lifecycle() != change.BatchState ||
+		change.ResetLow && previous.WatchMode() != domain.NewLow ||
+		change.Complete && !previous.CompletedAt.IsZero() ||
+		change.Reactivate && previous.CompletedAt.IsZero() {
 		return ErrRuleChanged
 	}
+	var completed any
+	price := previous.TradePrice
+	switch {
+	case change.Complete:
+		completed, price = now.UnixMilli(), change.TradePrice
+	case change.Reactivate:
+		price = nil
+	case !previous.CompletedAt.IsZero():
+		completed = previous.CompletedAt.UnixMilli()
+	}
+	active := r.Enabled && !change.Delete && completed == nil
 	reset := change.ResetLow || r.ResetsLowComparedTo(previous)
 	res, err := tx.ExecContext(ctx, `UPDATE rules SET config=?, active=?, removed=?, revision=revision+1,
-   low_since=CASE WHEN ? THEN ? ELSE low_since END WHERE id=? AND revision=? AND removed=0`,
-		string(raw), r.Enabled && !change.Delete, change.Delete, reset, lowSince(r, now), r.ID, r.Revision)
+   completed_at=?,trade_price=?,low_since=CASE WHEN ? THEN ? ELSE low_since END WHERE id=? AND revision=? AND removed=0`,
+		string(raw), active, change.Delete, completed, price, reset, lowSince(r, now), r.ID, r.Revision)
 	if err := checkRuleChange(res, err); err != nil {
 		return err
 	}
@@ -165,9 +227,15 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued' AND (low_event_id IS NULL OR ?)`,
-		now.UnixMilli(), r.ID, change.Delete); err != nil {
+		now.UnixMilli(), r.ID, change.Delete || change.Complete); err != nil {
 		return err
 	}
+	if change.Complete || change.Delete {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET suppress_retry=1 WHERE rule_id=? AND state='sending'`, r.ID); err != nil {
+			return err
+		}
+	}
+
 	_, err = tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE rule_id=? AND outcome='running'`,
 		now.UnixMilli(), r.ID)
 	return err

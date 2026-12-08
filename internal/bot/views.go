@@ -28,12 +28,6 @@ func (b *Bot) marketError(ctx context.Context, err error) {
 	}
 }
 
-func stamp(t time.Time) string {
-	if t.IsZero() {
-		return "暂无"
-	}
-	return t.UTC().Format(time.RFC3339)
-}
 func sideLabel(side string) string {
 	if side == "buy" {
 		return "买单"
@@ -45,12 +39,6 @@ func priceValue(n *int) string {
 		return "—"
 	}
 	return fmt.Sprintf("%d p", *n)
-}
-func medianValue(n *float64) string {
-	if n == nil {
-		return "—"
-	}
-	return fmt.Sprintf("%.1f p", *n)
 }
 func statusLabel(status string) string {
 	switch status {
@@ -87,77 +75,6 @@ func profile(r domain.Rule) string {
 		conditions = append(conditions, "Subtype="+trim(r.Subtype, 40))
 	}
 	return strings.Join(conditions, " · ")
-}
-
-func (i *interaction) price(ctx context.Context, r domain.Rule) error {
-	item, err := i.item(ctx, r.Slug)
-	if err != nil {
-		return i.say(err.Error())
-	}
-	if err := validateItem(item, r); err != nil {
-		return i.say(err.Error())
-	}
-	i.session.Draft = r
-	queryCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
-	defer cancel()
-	sample, err := i.bot.Market.Snapshot(queryCtx, r.Query())
-	if err != nil {
-		i.bot.marketError(ctx, err)
-		i.result.Toast = "刷新失败"
-		return i.view("市场暂时不可用，请稍后重试。", "price", []choice{button("刷新价格", "quote"), button("返回", i.searchBack())})
-	}
-	q := domain.Summarize(r, sample.Orders)
-	var best []domain.Order
-	for _, order := range sample.Orders {
-		if r.Eligible(order) {
-			best = append(best, order)
-		}
-	}
-	slices.SortFunc(best, func(a, b domain.Order) int {
-		if a.Side != b.Side {
-			return strings.Compare(b.Side, a.Side)
-		}
-		if a.Side == "sell" {
-			return a.Platinum - b.Platinum
-		}
-		return b.Platinum - a.Platinum
-	})
-	mode := "完整可见订单接口"
-	if r.Source == "top" {
-		mode = "/top 有限订单样本"
-	}
-	locale := i.locale(ctx)
-	text := fmt.Sprintf("%s\n%s · %s · 状态 %s · 库存 ≥%d\n最低卖价 %s · 最高买价 %s\n卖单中位数 %s · 有效返回 卖 %d / 买 %d\n采集 %s",
-		displayName(item, locale), profile(r), mode, filterStatus(r.Status), r.MinQuantity, priceValue(q.Sell.Min),
-		priceValue(q.Buy.Max), medianValue(q.Sell.Median), q.Sell.Count, q.Buy.Count, stamp(sample.At))
-	if locale == "en" {
-		mode = "visible orders endpoint"
-		if r.Source == "top" {
-			mode = "/top limited sample"
-		}
-		text = fmt.Sprintf("%s\n%s · %s · %s · Stock ≥%d\nLowest ask %s · Highest bid %s\nAsk median %s · Returned sells %d / buys %d\nCollected %s",
-			displayName(item, locale), profile(r), mode, r.Status, r.MinQuantity, priceValue(q.Sell.Min), priceValue(q.Buy.Max),
-			medianValue(q.Sell.Median), q.Sell.Count, q.Buy.Count, stamp(sample.At))
-	}
-	if sample.Cached {
-		if locale == "en" {
-			text += " · cache"
-		} else {
-			text += " · 缓存"
-		}
-	}
-	counts := map[string]int{}
-	for _, o := range best {
-		if counts[o.Side] >= 3 {
-			continue
-		}
-		counts[o.Side]++
-		text += fmt.Sprintf("\n%s %d p · %s · %s · 库存 %d", sideLabel(o.Side), o.Platinum, trim(o.User.Name, 80), statusLabel(o.User.Status), o.Quantity)
-	}
-	i.session.Draft = r
-	return i.view(text, "price", []choice{button("刷新价格", "quote"), button("添加监控", "from-price")},
-		[]choice{button("历史行情", "item-history"), link("Warframe Market", itemURL(r.Slug))},
-		[]choice{button("返回搜索结果", i.searchBack()), button("主菜单", "cmd start")})
 }
 
 func (i *interaction) watchMode() error {
@@ -214,26 +131,41 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 	if mode == "slug-history" {
 		rules = slices.DeleteFunc(rules, func(r domain.Rule) bool { return r.Slug != i.session.Draft.Slug })
 	}
-	if mode == "item-history" {
-		r := i.session.Draft
-		rules = slices.DeleteFunc(rules, func(other domain.Rule) bool { return !sameVariant(r, other) })
+	if mode == "item-history" || mode == "item-watches" {
+		r := i.session.Item
+		if r.Slug == "" {
+			r = i.session.Draft
+		}
+		rules = slices.DeleteFunc(rules, func(other domain.Rule) bool { return variantKey(r) != variantKey(other) })
 	}
 	if len(rules) == 0 {
-		return i.view("没有符合条件的监控。", "menu", []choice{button("添加监控", "cmd watch"), button("主菜单", "cmd start")})
+		back := button("搜索商品", "cmd search")
+		if i.session.Item.Slug != "" {
+			back = button("返回商品", "item")
+		}
+		return i.view("没有可查看的监控历史。", "menu", []choice{back, button("主菜单", "cmd start")})
 	}
 	start, end, last := pageBounds(len(rules), page, i.bot.Config.Telegram.WatchPageSize)
 	rows := make([][]choice, 0, 12)
 	var lines []string
 	for _, r := range rules[start:end] {
 		label := r.Slug + " · " + sideLabel(r.Side)
-		if r.WatchMode() == domain.NewLow {
-			label = r.Slug + " · 新低价"
+		item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
+		if err != nil {
+			return err
 		}
+		if item.ID != "" {
+			label = displayName(item, i.locale(ctx)) + " · " + modeLabel(r)
+		}
+
 		if !r.Enabled {
 			label += " · 暂停"
 		}
-		lines = append(lines, label+" · "+r.ID)
+		lines = append(lines, label+" · "+lifecycleLabel(r))
 		op := mode
+		if mode == "item-watches" {
+			op = "detail"
+		}
 		if mode == "item-history" || mode == "slug-history" {
 			op = "history"
 		}
@@ -242,8 +174,12 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 		}
 		rows = append(rows, []choice{ruleChoice(r, label, op)})
 	}
-	rows = append(rows, pager(page, last, "rules "+mode+" "), []choice{button("主菜单", "cmd start")})
-	return i.view(fmt.Sprintf("监控列表 · %d 条 · 第 %d/%d 页\n%s", len(rules), page+1, last+1, strings.Join(lines, "\n")), "rules", rows...)
+	rows = append(rows, pager(page, last, "rules "+mode+" "))
+	if i.session.Item.Slug != "" {
+		rows = append(rows, []choice{button("返回商品", "item")})
+	}
+	rows = append(rows, []choice{button("主菜单", "cmd start")})
+	return i.view(fmt.Sprintf("监控列表 · %d 条 · 第 %d/%d 页\n%s", len(rules), page+1, last+1, strings.Join(lines, "\n")), mode, rows...)
 }
 func ruleChoice(r domain.Rule, label, op string) choice {
 	return button(label, "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" "+op)
@@ -253,11 +189,29 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 	if err != nil {
 		return err
 	}
-	operation, label := "resume", "恢复"
-	if r.Enabled {
-		operation, label = "pause", "暂停"
+	item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
+	if err != nil {
+		return err
 	}
-	text := fmt.Sprintf("规则 %s · 修订 %d\n%s\n最近执行 %s · %s", r.ID, r.Revision, ruleSummary(r), outcome, stamp(at))
+	name := r.Slug
+	if item.ID != "" {
+		name = displayName(item, i.locale(ctx))
+	}
+	text := name + " · " + modeLabel(r) + " · " + lifecycleLabel(r)
+	if attr := attributes(r); attr != "" {
+		text += "\n" + attr
+	}
+	text += "\n" + filterDescription(r) + " · 周期 " + r.Interval.String()
+	status := map[string]string{"ok": "成功", "error": "失败", "paused": "等待市场恢复", "running": "采样中", "interrupted": "已中断"}[outcome]
+	if status != "" {
+		text += "\n最近检查 " + status + " · " + i.time(ctx, at)
+	}
+	if !r.CompletedAt.IsZero() {
+		text += "\n完成时间 " + i.time(ctx, r.CompletedAt)
+		if r.TradePrice != nil {
+			text += " · 实际成交价 " + priceValue(r.TradePrice)
+		}
+	}
 	edit := ruleChoice(r, "修改目标价", "target")
 	if r.WatchMode() == domain.NewLow {
 		edit = ruleChoice(r, "重置最低纪录", "reset-low")
@@ -268,27 +222,46 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		if state.Initial == 0 {
 			text += "\n等待首次有效价格采样。"
 		} else {
-			text += fmt.Sprintf("\n初始价格 %d p · 当前最低 %d p\n历史观测最低 %d p · 累计跌幅 %s\n累计突破 %d 次 · 最近突破 %s\n首次采样 %s · 最近有效采样 %s",
-				state.Initial, state.Current, state.Lowest, domain.PriceDrop(state.Initial, state.Lowest), state.Breaks,
-				stamp(state.Broken), stamp(state.Initialized), stamp(state.Checked))
-			if state.Previous > 0 {
-				text += fmt.Sprintf("\n上次被突破的最低价 %d p", state.Previous)
-			}
+			text += fmt.Sprintf("\n初始价格 %d p · 最近有效最低 %d p\n历史观测最低 %d p · 累计跌幅 %s\n当前较初始 %s · 累计突破 %d 次 · 最近突破 %s\n首次采样 %s · 最近有效采样 %s",
+				state.Initial, state.Current, state.Lowest, domain.PriceDrop(state.Initial, state.Lowest), domain.PriceDrop(state.Initial, state.Current),
+				state.Breaks, i.time(ctx, state.Broken), i.time(ctx, state.Initialized), i.time(ctx, state.Checked))
+		}
+	} else {
+		summaries, _, err := i.bot.Store.WatchDashboard(ctx, "", "", r.ID, 0, 1)
+		if err != nil {
+			return err
+		}
+		text += fmt.Sprintf("\n目标 %s %s %d p", sideLabel(r.Side), map[string]string{"sell": "≤", "buy": "≥"}[r.Side], r.Target)
+		if len(summaries) > 0 {
+			text += " · " + snapshotLabel(summaries[0], i.now)
 		}
 	}
-	return i.view(text, "detail",
-		[]choice{ruleChoice(r, "当前价格", "price"), ruleChoice(r, "历史行情", "history")},
-		[]choice{edit, ruleChoice(r, "修改规则", "edit")},
-		[]choice{ruleChoice(r, label, operation), ruleChoice(r, "删除", "unwatch")},
-		[]choice{button("返回列表", "cmd list")})
+	rows := [][]choice{
+		{ruleChoice(r, "当前价格", "price"), ruleChoice(r, "历史行情", "history")},
+		{edit, ruleChoice(r, "修改规则", "edit")},
+	}
+	if r.Lifecycle() == "completed" {
+		rows = append(rows, []choice{ruleChoice(r, "重新激活", "reactivate"), ruleChoice(r, "删除", "unwatch")})
+	} else {
+		operation, label := "resume", "恢复"
+		if r.Enabled {
+			operation, label = "pause", "暂停"
+		}
+		complete := "已购入"
+		if r.Side == "buy" {
+			complete = "已售出"
+		}
+		rows = append(rows, []choice{ruleChoice(r, complete, "complete"), ruleChoice(r, "记录成交价并完成", "trade")})
+		rows = append(rows, []choice{ruleChoice(r, label, operation), ruleChoice(r, "删除", "unwatch")})
+	}
+	back := i.session.DetailReturn
+	if back == "" {
+		back = "watch-page " + strconv.Itoa(i.session.ListPage)
+	}
+	rows = append(rows, []choice{ruleChoice(r, "高级详情", "technical")}, []choice{button("返回", back), button("主菜单", "cmd start")})
+	return i.view(text, "detail", rows...)
 }
 
-func sameVariant(a, b domain.Rule) bool {
-	eq := func(a, b *int) bool { return a == nil && b == nil || a != nil && b != nil && *a == *b }
-	return a.Slug == b.Slug && a.Platform == b.Platform && a.Crossplay == b.Crossplay && a.Subtype == b.Subtype &&
-		eq(a.Rank, b.Rank) && eq(a.Charges, b.Charges) && eq(a.AmberStars, b.AmberStars) && eq(a.CyanStars, b.CyanStars)
-}
-func (i *interaction) itemHistory(ctx context.Context) error { return i.rules(ctx, 0, "item-history") }
 func (i *interaction) history(ctx context.Context, r domain.Rule, period string) error {
 	durations := map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour, "90d": 90 * 24 * time.Hour}
 	span := durations[period]
@@ -304,7 +277,7 @@ func (i *interaction) history(ctx context.Context, r domain.Rule, period string)
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("%s · %s · %s\n%s\n挂牌价格快照 · %s", r.Slug, sideLabel(r.Side), r.Source, profile(r), period)
+	text := fmt.Sprintf("%s · %s · %s\n%s\n挂牌价格快照 · %s", r.Slug, sideLabel(r.Side), sourceLabel(r.Source), profile(r), period)
 	switch h.Count {
 	case 0:
 		text += "\n当前查询条件下没有有效采样。"
@@ -314,11 +287,15 @@ func (i *interaction) history(ctx context.Context, r domain.Rule, period string)
 			change = "采样不足"
 		}
 		text += fmt.Sprintf("\n最低 %d p · 最高 %d p\n每次采样最优价：均值 %.2f p · 中位数 %.2f p\n首末变化 %s\n有效采样 %d\n覆盖 %s 至 %s",
-			h.Min, h.Max, h.Mean, h.Median, change, h.Count, stamp(h.From), stamp(h.To))
+			h.Min, h.Max, h.Mean, h.Median, change, h.Count, i.time(ctx, h.From), i.time(ctx, h.To))
 	}
-	i.session = session{Draft: r, Revision: r.Revision}
+	i.session.Draft, i.session.Revision = r, r.Revision
+	back := ruleChoice(r, "返回规则", "detail")
+	if i.session.HistoryReturn != "" {
+		back = button("返回商品历史", i.session.HistoryReturn)
+	}
 	return i.view(text, "history", []choice{button("24 小时", "period 24h"), button("7 天", "period 7d"), button("30 天", "period 30d"), button("90 天", "period 90d")},
-		[]choice{ruleChoice(r, "返回规则", "detail"), button("监控列表", "cmd list")})
+		[]choice{back, button("监控列表", "cmd list")})
 }
 
 func (i *interaction) status(ctx context.Context) error {
@@ -341,16 +318,14 @@ func (i *interaction) status(ctx context.Context) error {
 		last = "暂无请求"
 	}
 	return i.view(fmt.Sprintf("FormaWatch v%s · 进程运行\n启动 %s · 已运行 %s\n规则 %d 启用 / %d 暂停\n市场 %s · 最近请求 %s\n最近有效响应 %s · 市场失败 %d\nTelegram %s %s\n通知 %d 成功 / %d 失败或送达不确定（保留周期内）\n目录 %s\n数据库 %s",
-		i.bot.Version, stamp(i.bot.Started), time.Since(i.bot.Started).Truncate(time.Second), h.Active, h.Paused, last,
-		stamp(market.LastRequest), stamp(market.LastData), market.Failures, polling, recent, h.Sent, h.Failed, stamp(at), db), "menu",
+		i.bot.Version, i.time(ctx, i.bot.Started), time.Since(i.bot.Started).Truncate(time.Second), h.Active, h.Paused, last,
+		i.time(ctx, market.LastRequest), i.time(ctx, market.LastData), market.Failures, polling, recent, h.Sent, h.Failed, i.time(ctx, at), db), "menu",
 		[]choice{button("刷新", "cmd status"), button("主菜单", "cmd start")})
 }
 
 func (i *interaction) settings(ctx context.Context, args []string) error {
-	locale := i.locale(ctx)
-	if len(args) == 2 && args[0] == "locale" && (args[1] == "zh-hans" || args[1] == "en") {
-		locale = args[1]
-		i.pref = []byte(locale)
+	if len(args) == 2 && args[0] == "locale" {
+		return i.preferenceValue(ctx, "locale", args[1])
 	} else if len(args) == 1 && args[0] == "refresh" {
 		i.bot.mu.Lock()
 		canRefresh := i.now.Sub(i.bot.requested) >= time.Minute
@@ -369,10 +344,5 @@ func (i *interaction) settings(ctx context.Context, args []string) error {
 	} else if len(args) > 0 {
 		return i.say("用法 /settings [locale zh-hans|en | refresh]")
 	}
-	text := "偏好设置 · 名称与查询结果语言 " + locale
-	if locale == "en" {
-		text = "Settings · Catalog and quote language: English"
-	}
-	return i.view(text, "settings", []choice{button("简体中文", "locale zh-hans"), button("English", "locale en")},
-		[]choice{button("刷新目录", "refresh"), button("主菜单", "cmd start")})
+	return i.preferenceView(ctx, "")
 }

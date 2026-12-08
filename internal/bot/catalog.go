@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode"
 
-	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
+	"formawatch/internal/storage"
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
@@ -29,9 +29,9 @@ func (b *Bot) query(slug string, rank *int, source string) domain.Query {
 }
 
 func (i *interaction) locale(ctx context.Context) string {
-	p, err := i.bot.Store.Preference(ctx, i.key)
-	if err == nil && p != "" {
-		return p
+	p, err := i.preferences(ctx)
+	if err == nil && p.Locale != "" {
+		return p.Locale
 	}
 	return i.bot.Config.Telegram.DefaultLocale
 }
@@ -63,6 +63,9 @@ func (i *interaction) item(ctx context.Context, slug string) (market.CatalogItem
 	if err != nil {
 		i.bot.marketError(ctx, err)
 		return item, fmt.Errorf("商品不存在或市场暂时不可用。可使用 /search 查询本地目录。")
+	}
+	if err = i.bot.Store.RememberCatalogItem(ctx, item); err != nil {
+		return item, fmt.Errorf("本地商品目录写入失败。")
 	}
 	return item, nil
 }
@@ -156,7 +159,7 @@ func (i *interaction) searchInput() error {
 	if i.session.Mode == "watch" {
 		label = "添加监控：请输入商品名称或 slug。"
 	}
-	return i.view(label, "search-input", []choice{button("主菜单", "cmd start"), button("取消", "cmd cancel")})
+	return i.view(label, "search-input", []choice{button("最近搜索", "collection search 0"), button("主菜单", "cmd start"), button("取消", "cmd cancel")})
 }
 func (i *interaction) search(ctx context.Context, query string, page int) error {
 	i.session.Search, i.session.Page = query, page
@@ -173,7 +176,23 @@ func (i *interaction) search(ctx context.Context, query string, page int) error 
 	}
 	found := matchItems(items, query)
 	if len(found) == 0 {
-		return i.view("没有匹配商品，请重新输入关键词。", "search-input", []choice{button("主菜单", "cmd start")})
+		return i.view("没有匹配商品，请重新输入关键词。", "search-input",
+			[]choice{button("刷新目录", "refresh"), button("最近搜索", "collection search 0"), button("主菜单", "cmd start")})
+	}
+	if page == 0 && !i.session.Returning {
+		i.collections = append(i.collections, storage.CollectionChange{Kind: "search", Entry: normalized(query), Body: query})
+	}
+	if i.session.Mode != "watch" && page == 0 && !i.session.Returning {
+		needle := normalized(query)
+		var exact []market.CatalogItem
+		for _, item := range found {
+			if normalized(item.Slug) == needle || normalized(item.Name("en")) == needle || normalized(item.Name("zh-hans")) == needle {
+				exact = append(exact, item)
+			}
+		}
+		if len(exact) == 1 {
+			return i.openItem(ctx, exact[0], "search-input")
+		}
 	}
 	start, end, last := pageBounds(len(found), page, i.bot.Config.Telegram.SearchPageSize)
 	rows := make([][]choice, 0, 12)
@@ -206,25 +225,20 @@ func pager(page, last int, command string) []choice {
 	return row
 }
 
-func (i *interaction) priceRule(slug string) domain.Rule {
-	c := i.bot.Config.Market
-	return domain.Rule{Slug: slug, Source: c.Source, Platform: c.Platform, Crossplay: c.Crossplay, Language: c.Language,
-		Status: "any", MinQuantity: 1}
-}
-
 func (i *interaction) chooseItem(ctx context.Context, item market.CatalogItem) error {
-	r := i.priceRule(item.Slug)
-	if i.session.Mode == "watch" {
-		var err error
-		r, err = i.bot.Config.Rule(config.Watch{ID: "w-" + strings.ToLower(token()), Slug: item.Slug, Side: "sell", Target: 1})
-		if err != nil {
-			return err
-		}
+	p, err := i.preferences(ctx)
+	if err != nil {
+		return err
 	}
-	i.session.Draft = r
-	i.session.ThresholdSource = r.Source
+	r, err := i.defaults(p, false)
+	if err != nil {
+		return err
+	}
+	r.ID, r.Slug = "w-"+strings.ToLower(token()), item.Slug
+	i.session.Draft, i.session.ThresholdSource = r, r.Source
 	return i.rankView(ctx)
 }
+
 func (i *interaction) rankView(ctx context.Context) error {
 	item, err := i.item(ctx, i.session.Draft.Slug)
 	if err != nil {
@@ -310,10 +324,7 @@ func (i *interaction) nextVariant(ctx context.Context, item market.CatalogItem) 
 	if err := validateItem(item, *r); err != nil {
 		return i.say(err.Error())
 	}
-	if i.session.Mode == "watch" {
-		return i.watchMode()
-	}
-	return i.price(ctx, *r)
+	return i.watchMode()
 }
 func (i *interaction) variant(ctx context.Context, input string) error {
 	r := i.session.Draft

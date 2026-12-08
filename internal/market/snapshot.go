@@ -34,13 +34,17 @@ func (c *Client) EnableCache(ttl time.Duration) {
 }
 
 func (c *Client) Snapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
+	return c.QuoteSnapshot(ctx, q, false)
+}
+
+func (c *Client) QuoteSnapshot(ctx context.Context, q domain.Query, fresh bool) (Snapshot, error) {
 	state := &c.snapshots
 	if state.flights == nil {
 		return c.loadSnapshot(ctx, q)
 	}
 	for {
 		state.Lock()
-		if v, ok := state.cache[q]; ok && time.Since(v.At) < state.ttl {
+		if v, ok := state.cache[q]; ok && !fresh && time.Since(v.At) < state.ttl {
 			state.Unlock()
 			v.Cached = true
 			return v, nil
@@ -80,6 +84,16 @@ func (c *Client) Snapshot(ctx context.Context, q domain.Query) (Snapshot, error)
 		state.Unlock()
 		return flight.snapshot, flight.err
 	}
+}
+
+// LastSnapshot provides a previously successful sample for stale UI display.
+func (c *Client) LastSnapshot(q domain.Query) (Snapshot, bool) {
+	state := &c.snapshots
+	state.Lock()
+	defer state.Unlock()
+	sample, ok := state.cache[q]
+	sample.Cached = ok
+	return sample, ok
 }
 
 func (c *Client) loadSnapshot(ctx context.Context, q domain.Query) (Snapshot, error) {

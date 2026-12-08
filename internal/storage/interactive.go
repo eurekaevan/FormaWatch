@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"formawatch/internal/domain"
 )
 
 type BotKey struct {
@@ -17,6 +19,11 @@ type BotAction struct {
 	SaveSession                                      bool
 	Rule                                             *RuleChange
 	Expires                                          time.Time
+	Generation                                       string
+	Collections                                      []CollectionChange
+	Batch                                            []RuleChange
+	ResolveRule                                      func(domain.Rule) ([]byte, []byte, error)
+	ResolveBatch                                     func(int, int) ([]byte, []byte, error)
 }
 
 func (s *Store) Offset(ctx context.Context, bot string) (int64, time.Time, error) {
@@ -66,15 +73,53 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 			return err
 		}
 		if action.Rule != nil {
+			var duplicate *EquivalentRule
 			switch err := changeRule(ctx, tx, *action.Rule, now); {
+			case errors.As(err, &duplicate) && action.ResolveRule != nil:
+				action.Session, action.Reply, err = action.ResolveRule(duplicate.Rule)
+				if err != nil {
+					return err
+				}
 			case errors.Is(err, ErrRuleChanged):
-				action.Reply = action.Conflict
+				action.Reply, action.SaveSession = action.Conflict, false
 			case errors.Is(err, ErrRuleLimit):
-				action.Reply = action.LimitReply
+				action.Reply, action.SaveSession = action.LimitReply, false
 			case err != nil:
 				return err
 			default:
 				changed = true
+			}
+		}
+		if len(action.Batch) > 0 {
+			successes, conflicts := 0, 0
+			for _, item := range action.Batch {
+				err := changeRule(ctx, tx, item, now)
+				switch {
+				case errors.Is(err, ErrRuleChanged):
+					conflicts++
+				case err != nil:
+					return err
+				default:
+					successes++
+				}
+			}
+			changed = successes > 0
+			action.Session, action.Reply, err = action.ResolveBatch(successes, conflicts)
+			if err != nil {
+				return err
+			}
+		}
+		for _, change := range action.Collections {
+			if err := updateCollection(ctx, tx, action.Key, change, now); err != nil {
+				return err
+			}
+		}
+		if action.Generation != "" {
+			_, err = tx.ExecContext(ctx, `INSERT INTO bot_navigation(bot,user_id,chat_id,generation) VALUES(?,?,?,?)
+				ON CONFLICT(bot,user_id,chat_id) DO UPDATE SET generation=excluded.generation`,
+				action.Key.Bot, action.Key.User, action.Key.Chat, action.Generation)
+			if err != nil {
+				return err
 			}
 		}
 		if action.SaveSession {
@@ -106,7 +151,7 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 func (s *Store) PendingReply(ctx context.Context, bot string, now time.Time) (int64, []byte, error) {
 	var id int64
 	var body []byte
-	err := s.db.QueryRowContext(ctx, `SELECT update_id,body FROM bot_replies WHERE bot=? AND expires_at>? ORDER BY update_id LIMIT 1`,
+	err := s.db.QueryRowContext(ctx, `SELECT update_id,body FROM bot_replies WHERE bot=? AND expires_at>? ORDER BY abs(update_id),update_id DESC LIMIT 1`,
 		bot, now.UnixMilli()).Scan(&id, &body)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil, nil

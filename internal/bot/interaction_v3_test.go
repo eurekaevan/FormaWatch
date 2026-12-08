@@ -1,0 +1,417 @@
+package bot
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"formawatch/internal/domain"
+	"formawatch/internal/market"
+	"formawatch/internal/storage"
+	"formawatch/internal/telegram"
+	"formawatch/internal/testhttp"
+)
+
+func interactionFixture(t *testing.T) (*Bot, *dialogue) {
+	t.Helper()
+	b, _ := fixture(t)
+	var items []market.CatalogItem
+	err := json.Unmarshal([]byte(`[
+	{"id":"set","slug":"burston_prime_set","i18n":{"en":{"name":"Burston Prime Set"},"zh-hans":{"name":"伯斯顿 Prime 整套"}}},
+	{"id":"mod","slug":"rolling_guard","maxRank":10,"i18n":{"en":{"name":"Rolling Guard"},"zh-hans":{"name":"翻滚防护"}}},
+	{"id":"variant","slug":"relic","maxCharges":3,"subtypes":["a","b"],"i18n":{"en":{"name":"Test Relic"}}}]`), &items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = b.Store.ReplaceCatalog(t.Context(), items, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	b.Config.Telegram.CommandRate = 5
+	return b, &dialogue{t: t, b: b}
+}
+
+func (d *dialogue) text(text string) reply {
+	d.t.Helper()
+	d.b.limits = nil
+	return d.send(text)
+}
+func (d *dialogue) press(r reply, label string) reply {
+	d.t.Helper()
+	d.b.limits = nil
+	return d.click(d.button(r, label), owner)
+}
+
+func TestItemFirstQuickWatchAndPreferences(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	item := d.text("伯斯顿 Prime 整套")
+	if !strings.Contains(item.Text, "市场暂不可用") {
+		t.Fatal(item.Text)
+	}
+	old := d.button(item, "盯新低价")
+	created := d.press(item, "盯新低价")
+	if !strings.Contains(created.Text, "等待首次有效价格采样") {
+		t.Fatal(created.Text)
+	}
+	b.limits = nil
+	if replay := d.click(old, owner); replay.Toast == "" {
+		t.Fatal("previous navigation button accepted")
+	}
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 1 || !rules[0].Enabled || rules[0].WatchMode() != domain.NewLow || rules[0].Interval != time.Minute {
+		t.Fatal(rules, err)
+	}
+	original := rules[0]
+	state, err := b.Store.LowState(ctx, original.ID)
+	if err != nil || state.Initial != 0 {
+		t.Fatal(state, err)
+	}
+
+	settings := d.text("/settings")
+	if response := d.press(settings, "2m"); !strings.Contains(response.Text, "2m") {
+		t.Fatal(response.Text)
+	}
+	input := d.text("/settings")
+	input = d.press(input, "时区")
+	if response := d.text("invalid-zone"); !strings.Contains(response.Text, "IANA") {
+		t.Fatal(response.Text)
+	}
+	if response := d.text("Asia/Taipei"); !strings.Contains(response.Text, "Asia/Taipei") {
+		t.Fatal(response.Text)
+	}
+	item = d.text("rolling_guard")
+	item = d.press(item, "10")
+	target := d.press(item, "设置目标价")
+	target = d.press(target, "我要卖出")
+	if response := d.text("torid"); !strings.Contains(response.Text, "整数") {
+		t.Fatal(response.Text)
+	}
+	if response := d.text("75"); !strings.Contains(response.Text, "75 p") {
+		t.Fatal(response.Text)
+	}
+	rules, err = b.Store.Rules(ctx)
+	if err != nil || len(rules) != 2 {
+		t.Fatal(rules, err)
+	}
+	for _, r := range rules {
+		if r.ID == original.ID {
+			if r.Interval != time.Minute {
+				t.Fatal(r)
+			}
+		} else if r.Rank == nil || *r.Rank != 10 || r.Target != 75 || r.Side != "buy" || r.Interval != 2*time.Minute {
+			t.Fatal(r)
+		}
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	p, err := (&interaction{bot: b, key: key}).preferences(ctx)
+	if err != nil || p.Zone != "Asia/Taipei" {
+		t.Fatal(p, err)
+	}
+	other, err := (&interaction{bot: b, key: storage.BotKey{Bot: key.Bot, User: 99, Chat: 99}}).preferences(ctx)
+	if err != nil || other.Zone != "" || len(other.Watch) > 0 {
+		t.Fatal(other, err)
+	}
+	restore := d.press(d.text("/settings"), "恢复默认值")
+	d.press(restore, "确认恢复")
+	p, err = (&interaction{bot: b, key: key}).preferences(ctx)
+	if err != nil || p.Zone != "" || len(p.Watch) > 0 {
+		t.Fatal(p, err)
+	}
+}
+
+func TestQuickWatchDuplicatesUndoAndLifecycle(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	item := d.text("burston_prime_set")
+	creation := d.press(item, "盯新低价")
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 1 {
+		t.Fatal(rules, err)
+	}
+	r := rules[0]
+	if err := b.Store.ChangeRule(ctx, storage.RuleChange{Rule: r}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	undo := d.press(creation, "撤销创建")
+	if !strings.Contains(undo.Text, "已变更") {
+		t.Fatal(undo.Text)
+	}
+	r, err = b.Store.Rule(ctx, r.ID, false)
+	if err != nil || r.Revision != 2 {
+		t.Fatal(r, err)
+	}
+	r.Enabled = false
+	if err = b.Store.ChangeRule(ctx, storage.RuleChange{Rule: r}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	item = d.text("burston_prime_set")
+	detail := d.press(item, "查看监控")
+	if !strings.Contains(detail.Text, "已暂停") {
+		t.Fatal(detail.Text)
+	}
+	detail = d.press(detail, "恢复")
+	if !strings.Contains(detail.Text, "运行中") {
+		t.Fatal(detail.Text)
+	}
+
+	r, err = b.Store.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := domain.Order{ID: "original", Side: "sell", Quantity: 1, Platinum: 38, User: domain.User{Name: "Seller", Status: "ingame"}}
+	at := time.Now().Add(time.Minute)
+	if _, err = b.Store.Observe(ctx, r, domain.Item{Slug: r.Slug, Name: "Burston Prime Set"}, "test", []domain.Order{o}, at, "dest", false); err != nil {
+		t.Fatal(err)
+	}
+	o.Platinum = 32
+	if _, err = b.Store.Observe(ctx, r, domain.Item{Slug: r.Slug, Name: "Burston Prime Set"}, "test", []domain.Order{o}, at.Add(time.Second), "dest", false); err != nil {
+		t.Fatal(err)
+	}
+	keys := b.NotificationKeys(ctx, owner, r.ID, r.Revision, r.Slug, "historical\n/w Seller Hi!", true)
+	if keys[2][1].Copy == nil {
+		t.Fatal(keys)
+	}
+	b.limits = nil
+	done := d.click(keys[1][2].Data, owner)
+	if !strings.Contains(done.Text, "已完成") || !strings.Contains(done.Text, "历史观测最低 32 p") {
+		t.Fatal(done.Text)
+	}
+	alerts, _, err := b.Store.Alerts(ctx, "new_low", time.Now().Add(-time.Hour), 0, 10)
+	if err != nil || len(alerts) != 1 || alerts[0].State != "cancelled" || *alerts[0].Price != 32 {
+		t.Fatal(alerts, err)
+	}
+	if result := d.press(done, "重新激活"); !strings.Contains(result.Text, "运行中") || !strings.Contains(result.Text, "历史观测最低 32 p") {
+		t.Fatal(result.Text)
+	}
+	if dash := d.text("/list"); !strings.Contains(dash.Text, "Burston Prime Set") || !strings.Contains(dash.Text, "历史最低 32 p") {
+		t.Fatal(dash.Text)
+	}
+}
+
+func TestVariantsFavoritesRecentSearchAndBatch(t *testing.T) {
+	b, d := interactionFixture(t)
+	r := d.text("Test Relic")
+	r = d.press(r, "3")
+	r = d.press(r, "a")
+	r = d.press(r, "收藏商品")
+	if !strings.Contains(r.Text, "已收藏") {
+		t.Fatal(r.Text)
+	}
+	d.press(r, "盯新低价")
+	r = d.text("relic")
+	r = d.press(r, "0")
+	r = d.press(r, "b")
+	d.press(r, "收藏商品")
+	list := d.press(d.text("/start"), "收藏商品")
+	if !strings.Contains(list.Keys[0][0].Text, "Test Relic") {
+		t.Fatal(list)
+	}
+	list = d.press(list, "下一页")
+	if !strings.Contains(list.Keys[0][0].Text, "1 条监控") {
+		t.Fatal(list.Keys)
+	}
+	d.press(list, "取消收藏")
+	r = d.text("relic")
+	r = d.press(r, "0")
+	r = d.press(r, "b")
+	d.press(r, "盯新低价")
+	rules, err := b.Store.Rules(t.Context())
+	if err != nil || len(rules) != 2 {
+		t.Fatal(rules, err)
+	}
+	r = d.press(d.text("/list"), "批量管理")
+	r = d.press(r, "暂停全部运行中规则")
+	if !strings.Contains(r.Text, "2 条监控") {
+		t.Fatal(r.Text)
+	}
+	mutated := rules[0]
+	mutated.Interval = 2 * time.Minute
+	if err = b.Store.ChangeRule(t.Context(), storage.RuleChange{Rule: mutated}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r = d.press(r, "确认暂停")
+	if !strings.Contains(r.Text, "成功 1 条") || !strings.Contains(r.Text, "变更 1 条") {
+		t.Fatal(r.Text)
+	}
+	r = d.press(d.text("/search"), "最近搜索")
+	r = d.press(r, "清除历史")
+	d.press(r, "确认清除")
+	entries, _, err := b.Store.Collection(t.Context(), storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}, "search", 0, 20)
+	if err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+}
+
+func TestNavigationEditsPersistsAndRecovers(t *testing.T) {
+	b, _ := interactionFixture(t)
+	ctx := t.Context()
+	var sends, edits atomic.Int32
+	b.Out = telegram.New(testhttp.URL, "123:fake", "4294967297", testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			n := sends.Add(1)
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, 39+n)
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			var request struct {
+				ID int64 `json:"message_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ID != 40 {
+				t.Errorf("edit=%v err=%v", request, err)
+			}
+			w.WriteHeader(http.StatusBadRequest)
+			detail := "message is not modified"
+			switch edits.Add(1) {
+			case 2:
+				detail = "can't parse inline keyboard button"
+			case 3:
+				detail = "message to edit not found"
+			}
+			_, _ = fmt.Fprintf(w, `{"ok":false,"error_code":400,"description":"Bad Request: %s"}`, detail)
+		case strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		default:
+			t.Errorf("unexpected Telegram API: %s", r.URL.Path)
+		}
+	}))
+	put := func(id int64, text string) {
+		t.Helper()
+		b.limits = nil
+		u := telegram.Update{ID: id, Message: &telegram.Message{From: &telegram.User{ID: owner}, Chat: telegram.Chat{ID: owner, Type: "private"}, Text: text}}
+		if err := b.handle(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.deliver(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(1, "/start")
+	db, err := storage.Open(ctx, b.Config.Database.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	b.Store = db
+	put(2, "/search")
+	put(3, "/settings")
+	if sends.Load() != 1 || edits.Load() != 2 {
+		t.Fatal(sends.Load(), edits.Load())
+	}
+	put(4, "/list")
+	key := storage.BotKey{Bot: b.Out.BotID(), Chat: owner, User: owner}
+	nav, err := b.Store.Navigation(ctx, key)
+	if err != nil || nav.Message != 41 || nav.Generation == "" {
+		t.Fatal(nav, err)
+	}
+}
+
+func TestLateQuoteCannotReplaceNewPage(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, testhttp.Client(
+		func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":{"buy":[],"sell":[]},"error":null}`)
+		}))
+	results, stop := b.startQuoteWorkers(ctx)
+	defer stop()
+	if pending := d.text("burston_prime_set"); !strings.Contains(pending.Text, "正在获取挂牌价") {
+		t.Fatal(pending.Text)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("market request not started")
+	}
+	if newer := d.text("/settings"); !strings.Contains(newer.Text, "偏好设置") {
+		t.Fatal(newer.Text)
+	}
+	close(release)
+	select {
+	case task := <-results:
+		if err := b.finishQuote(ctx, task, ""); err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("worker did not finish")
+	}
+	_, raw, err := b.Store.PendingReply(ctx, b.Out.BotID(), time.Now())
+	if err != nil || raw != nil {
+		t.Fatal(string(raw), err)
+	}
+}
+
+func TestQuickCreateLimitDoesNotReportSuccess(t *testing.T) {
+	b, d := interactionFixture(t)
+	b.Config.Telegram.MaxRules = 1
+	d.press(d.text("burston_prime_set"), "盯新低价")
+	mod := d.press(d.text("rolling_guard"), "0")
+	response := d.press(mod, "盯新低价")
+	if !strings.Contains(response.Text, "数量上限") || strings.Contains(response.Text, "已创建") {
+		t.Fatal(response.Text)
+	}
+	rules, err := b.Store.Rules(t.Context())
+	if err != nil || len(rules) != 1 {
+		t.Fatal(rules, err)
+	}
+}
+
+func TestQuoteRefreshUsesRuleFiltersAndOrderCopy(t *testing.T) {
+	b, d := interactionFixture(t)
+	var requests atomic.Int32
+	client := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/v2/orders/item/rolling_guard") {
+			t.Errorf("unexpected query %s", r.URL.Path)
+		}
+		requests.Add(1)
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[
+		 {"id":"right","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":10,"platinum":21,"quantity":2,"user":{"ingameName":"Seller","status":"ingame"}},
+		 {"id":"wrong","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":0,"platinum":4,"quantity":2,"user":{"ingameName":"DifferentRank","status":"ingame"}},
+		 {"id":"wrong-status","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":10,"platinum":2,"quantity":2,"user":{"ingameName":"Offline","status":"offline"}}
+	 ],"error":null}`)
+	})
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, client)
+	b.Market.EnableCache(time.Minute)
+	result := d.text("/watch rolling_guard new_low 10")
+	if !strings.Contains(result.Text, "已添加") {
+		t.Fatal(result.Text)
+	}
+	rules, err := b.Store.Rules(t.Context())
+	if err != nil || len(rules) != 1 {
+		t.Fatal(rules, err)
+	}
+	r := rules[0]
+	keys := b.NotificationKeys(t.Context(), owner, r.ID, r.Revision, r.Slug, "historical", true)
+	b.limits = nil
+	result = d.click(keys[0][0].Data, owner)
+	if !strings.Contains(result.Text, "最低卖价 21 p") || strings.Contains(result.Text, "DifferentRank") || strings.Contains(result.Text, "Offline") {
+		t.Fatal(result.Text)
+	}
+	result = d.press(result, "刷新价格")
+	if requests.Load() != 2 {
+		t.Fatal(requests.Load())
+	}
+	result = d.press(result, "查看订单")
+	var copy string
+	for _, row := range result.Keys {
+		for _, key := range row {
+			if key.Copy != nil {
+				copy = key.Copy.Text
+			}
+		}
+	}
+	if !strings.Contains(copy, "/w Seller") || !strings.Contains(copy, "(rank 10)") || requests.Load() != 2 {
+		t.Fatal(copy, result.Text, requests.Load())
+	}
+}
