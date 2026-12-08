@@ -57,10 +57,13 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
+      - name: Install GoReleaser
+        uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
           version: v2.20.0
-          args: check
+          install-only: true
+      - name: Check GoReleaser configuration
+        run: goreleaser check
       - name: Build both Linux release archives
         run: goreleaser release --skip=publish,announce,validate
         env:
