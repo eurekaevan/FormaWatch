@@ -99,6 +99,7 @@ remove_durable() { rm -f -- "$1"; sync -f -- "${1%/*}"; }
 # The old binary has no maintenance flag. Across a reboot or SIGKILL, this
 # condition prevents systemd from auto-starting a partially replaced pair.
 hold_systemd_start() {
+    safe_dir "${guard_dir%/*}"
     if ! exists "$guard_dir"; then install -d -m 0755 -- "$guard_dir"; fi
     safe_dir "$guard_dir"
     if exists "$guard"; then
@@ -136,9 +137,9 @@ phase() {
 
 id_pattern='^fw-[0-9]{14}-[A-Za-z0-9]{8}$'
 transaction_at() {
-    local id
+    local id=
     safe_file "$1" 0 0077
-    read -r id < "$1"
+    read -r id < "$1" || [[ -n $id ]] || fail "Empty backup pointer: $1"
     [[ $id =~ $id_pattern ]] || fail "Invalid backup pointer: $1"
     safe_dir "$backups/$id"
     safe_file "$backups/$id/manifest" 0 0077
@@ -158,9 +159,9 @@ check_database_path() {
     check_optional "$db.lock" "$service_uid" 0077
     check_optional "$db-wal" "$service_uid" 0077
     check_optional "$db-shm" "$service_uid" 0077
-    run_service test -r "$conf"
-    run_service test -w "$db"
-    run_service test -w "${db%/*}"
+    run_service test -r "$conf" || fail "Service user cannot read config: $conf"
+    run_service test -w "$db" || fail "Service user cannot write database: $db"
+    run_service test -w "${db%/*}" || fail "Service user cannot write database directory: ${db%/*}"
 }
 
 check_database_dir() {
@@ -173,18 +174,26 @@ check_database_dir() {
     check_optional "$db.lock" "$service_uid" 0077
     check_optional "$db-wal" "$service_uid" 0077
     check_optional "$db-shm" "$service_uid" 0077
-    run_service test -r "$conf"
-    run_service test -w "${db%/*}"
+    run_service test -r "$conf" || fail "Service user cannot read config: $conf"
+    run_service test -w "${db%/*}" || fail "Service user cannot write database directory: ${db%/*}"
 }
 
+# Match FLOCK holders by inode in /proc/locks, then confirm the exact open file
+# via -ef and fdinfo so Btrfs subvolumes and overlayfs (where st_dev != s_dev) work.
 lock_owner() {
-    local dev devno major minor inode
+    local inode p fd
     [[ -f $db.lock ]] || return 0
-    read -r devno inode < <(stat -c '%d %i' -- "$db.lock")
-    major=$(( ((devno & 0x00000000000fff00) >> 8) | ((devno & 0xfffff00000000000) >> 32) ))
-    minor=$(( (devno & 0x00000000000000ff) | ((devno & 0x00000ffffff00000) >> 12) ))
-    printf -v dev '%02x:%02x:%s' "$major" "$minor" "$inode"
-    awk -v file="$dev" '$2=="FLOCK" && $6==file {print $5}' /proc/locks
+    inode=$(stat -c '%i' -- "$db.lock")
+    while IFS= read -r p; do
+        [[ $p =~ ^[1-9][0-9]*$ && -d /proc/$p/fd ]] || continue
+        for fd in /proc/"$p"/fd/*; do
+            [[ $fd -ef $db.lock ]] || continue
+            if grep -qE '^lock:[[:space:]]+[0-9]+:[[:space:]]+FLOCK[[:space:]]+' "/proc/$p/fdinfo/${fd##*/}" 2>/dev/null; then
+                printf '%s\n' "$p"
+                break
+            fi
+        done
+    done < <(awk -v ino=":$inode" '$2=="FLOCK" && substr($6, length($6)-length(ino)+1)==ino {print $5}' /proc/locks | sort -u)
 }
 
 lock_writer() {
@@ -257,17 +266,21 @@ credential_check() {
 
 # The transient unit only executes a local diagnostic. Systemd supplies its own
 # isolated credentials, and WAL access runs as the existing service user.
-diagnose() {
+diagnose_preflight() {
     local candidate=$1 output
     output=$(systemd-run --quiet --pipe --wait --collect --property=User=formawatch --property=Group=formawatch \
-        --property=UMask=0077 --property=PrivateNetwork=yes --property=TimeoutStartSec=90s \
+        --property=UMask=0077 --property=PrivateNetwork=yes --property=TimeoutStartSec=90s --property=RuntimeMaxSec=90s \
         --property="LoadCredential=telegram_token:$credentials/telegram_token" \
         --property="LoadCredential=telegram_chat_id:$credentials/telegram_chat_id" \
-        "$candidate" preflight --config "$conf")
+        "$candidate" preflight --config "$conf") || return 1
     db=$(awk '/^database_path=/{print substr($0,15)}' <<< "$output")
     schema=$(awk -F= '$1=="schema"{print $2}' <<< "$output")
     target_schema=$(awk -F= '$1=="target_schema"{print $2}' <<< "$output")
-    [[ $schema =~ ^[0-9]+$ && $target_schema =~ ^[0-9]+$ ]] || fail 'Candidate returned an invalid schema diagnostic.'
+    [[ -n $db && $schema =~ ^[0-9]+$ && $target_schema =~ ^[0-9]+$ ]]
+}
+
+diagnose() {
+    diagnose_preflight "$1" || fail 'Candidate returned an invalid schema diagnostic.'
     check_database_path
 }
 
@@ -313,11 +326,15 @@ check_installation() {
 }
 
 check_space() {
-    local root=$backups size overhead available
+    local fallback_db=${1:-} root=$backups size=0 fallback_size=0 overhead available
     [[ -d $root ]] || root=/var/backups
     [[ -d $root ]] || root=/var
-    size=$(stat -c '%s' -- "$db")
+    if exists "$db"; then size=$(stat -c '%s' -- "$db"); fi
     if exists "$db-wal"; then size=$((size + $(stat -c '%s' -- "$db-wal"))); fi
+    if [[ -n $fallback_db ]] && exists "$fallback_db"; then
+        fallback_size=$(stat -c '%s' -- "$fallback_db")
+        if (( fallback_size > size )); then size=$fallback_size; fi
+    fi
     overhead=$((32 * 1024 * 1024 + $(stat -c '%s' -- "$bin") * 3))
     # Allow space for a consistent copy, an isolated failure, and a restored copy.
     available=$(df -PB1 -- "$root" | awk 'NR==2{print $4}')
@@ -330,6 +347,7 @@ check_space() {
 
 create_transaction() {
     local operation=$1 tool=$2 now id old_sha target_sha
+    safe_dir /var
     if ! exists /var/backups; then install -d -m 0755 -- /var/backups; fi
     safe_dir /var/backups
     if ! exists "$backups"; then install -d -m 0700 -- "$backups"; fi
@@ -464,17 +482,31 @@ isolate_database() {
     local failed="$1/failed-database" temp part dst
     if exists "$failed"; then safe_dir "$failed"; return 0; fi
     temp=$(mktemp -d -- "$1/.failed-db.XXXXXXXX")
-    for part in "$db" "$db-wal" "$db-shm"; do
-        if exists "$part"; then
-            safe_file "$part" "$service_uid" 0077
-            dst="$temp/database${part#"$db"}"
-            run_service cat -- "$part" > "$dst"
-            chmod 0600 -- "$dst"
-        fi
-    done
-    sync -f -- "$temp"
-    mv -T -- "$temp" "$failed"
+    if ! {
+        for part in "$db" "$db-wal" "$db-shm"; do
+            if exists "$part"; then
+                safe_file "$part" "$service_uid" 0077
+                dst="$temp/database${part#"$db"}"
+                run_service cat -- "$part" > "$dst"
+                chmod 0600 -- "$dst"
+            fi
+        done
+        sync -f -- "$temp"
+        mv -T -- "$temp" "$failed"
+    }; then
+        rm -rf -- "$temp" || true
+        return 1
+    fi
     sync -f -- "$1"
+}
+
+restore_files() {
+    local source=$1
+    atomic_copy "$source/binary" "$bin"
+    atomic_copy "$source/config" "$conf"
+    atomic_copy "$source/unit" "$unit_file"
+    if [[ -f $source/sysusers ]]; then atomic_copy "$source/sysusers" "$sysusers"; else remove_durable "$sysusers"; fi
+    systemctl daemon-reload
 }
 
 restore_backup() {
@@ -489,11 +521,33 @@ restore_backup() {
         return 1
     fi
     run_service sync -f -- "${db%/*}"
-    atomic_copy "$source/binary" "$bin"
-    atomic_copy "$source/config" "$conf"
-    atomic_copy "$source/unit" "$unit_file"
-    if [[ -f $source/sysusers ]]; then atomic_copy "$source/sysusers" "$sysusers"; else remove_durable "$sysusers"; fi
-    systemctl daemon-reload
+    restore_files "$source"
+}
+
+restore_isolated_backup() {
+    local source=$1 failed="$1/failed-database" suffix src dst restore_part
+    safe_dir "$failed"
+    [[ $(sha "$source/binary") == "$(field "$source/manifest" binary_sha256)" ]] ||
+        fail "Backup binary failed checksum validation: $source/binary"
+    run_service rm -f -- "$db-wal" "$db-shm"
+    for suffix in '' '-wal' '-shm'; do
+        src="$failed/database$suffix"
+        dst="$db$suffix"
+        if exists "$src"; then
+            safe_file "$src" 0 0077
+            restore_part=$(run_service mktemp -- "$db.restore.XXXXXXXX")
+            if ! { run_service bash -c 'umask 077; cat > "$1"' bash "$restore_part" < "$src" &&
+                   run_service sync -- "$restore_part" &&
+                   run_service mv -fT -- "$restore_part" "$dst"; }; then
+                run_service rm -f -- "$restore_part" || true
+                return 1
+            fi
+        elif [[ -z $suffix ]]; then
+            run_service rm -f -- "$db"
+        fi
+    done
+    run_service sync -f -- "${db%/*}"
+    restore_files "$source"
 }
 
 finish_transaction() {
@@ -540,8 +594,14 @@ recover_transaction() {
         lock_writer 1
         phase "$recovering" rolling-back
         journalctl -u "$unit" -n 100 --no-pager > "$recovering/failure-journal.txt" 2>&1 || true
-        isolate_database "$recovering"
-        restore_backup "$recovering" "$recovering/tool"
+        if exists "$recovering/database"; then
+            isolate_database "$recovering"
+            restore_backup "$recovering" "$recovering/tool"
+        elif exists "$recovering/failed-database"; then
+            restore_isolated_backup "$recovering"
+        else
+            fail "No restorable database backup in $recovering"
+        fi
         unlock_writer
         phase "$recovering" restored
         status=rolled-back
@@ -599,20 +659,54 @@ prune_backups() {
     done < <(printf '%s\n' "$backups"/fw-* | sort -r)
 }
 
+check_absolute_db_path() {
+    awk '
+        {
+            line = $0
+            sub(/[[:space:]]*#.*/, "", line)
+        }
+        line ~ /^[[:space:]]*\[[[:space:]]*database[[:space:]]*\][[:space:]]*$/ { in_db = 1; next }
+        line ~ /^[[:space:]]*\[/ { in_db = 0; next }
+        line ~ /^[[:space:]]*database[[:space:]]*\.[[:space:]]*("path"|'\''path'\''|path)[[:space:]]*=/ {
+            found = 1
+            if (line ~ /=[[:space:]]*("""|'\'''\'''\''|"|'\'')\//) abs = 1
+            next
+        }
+        in_db && line ~ /^[[:space:]]*("path"|'\''path'\''|path)[[:space:]]*=/ {
+            found = 1
+            if (line ~ /=[[:space:]]*("""|'\'''\'''\''|"|'\'')\//) abs = 1
+        }
+        END { exit (found && abs) ? 0 : 1 }
+    ' "$1"
+}
+
 install_first() {
-    local initial_config=${1:-$deploy_dir/formawatch.toml}
+    local supplied=${1:-}
+    local initial_config=${supplied:-$deploy_dir/formawatch.toml}
     local binary_source="$deploy_dir/../formawatch"
     [[ -x $binary_source && -f $deploy_dir/$unit && -f $deploy_dir/formawatch.sysusers.conf ]] ||
         fail 'Extract the verified matching release archive before installing.'
+    safe_dir "${unit_file%/*}"
+    [[ ! -e $unit_file && ! -L $unit_file ]] || fail "Existing systemd unit conflicts: $unit_file."
     if exists "$conf_dir"; then safe_dir "$conf_dir"; fi
     if exists "$credentials"; then safe_dir "$credentials"; fi
-    if exists "$conf"; then safe_file "$conf" 0 0022; initial_config=$conf; fi
+    if exists "$conf"; then
+        safe_file "$conf" 0 0022
+        if [[ -n $supplied && $supplied != "$conf" ]]; then
+            fail "Existing config at $conf; edit it directly or remove it before passing $supplied."
+        fi
+        initial_config=$conf
+    fi
     "$binary_source" validate --config "$initial_config"
+    if ! check_absolute_db_path "$initial_config"; then
+        fail 'database.path must be an absolute writable path (for example /var/lib/formawatch/formawatch.db) under ProtectSystem=strict.'
+    fi
     if ! exists "${bin%/*}"; then
         safe_dir /usr/local
         install -d -m 0755 -- "${bin%/*}"
     fi
-    install -d -m 0755 -- "${sysusers%/*}"
+    safe_dir "${sysusers%/*/*}"
+    if ! exists "${sysusers%/*}"; then install -d -m 0755 -- "${sysusers%/*}"; fi
     safe_dir "${sysusers%/*}"
     check_optional "$sysusers" 0 0022
     install -m 0644 -- "$deploy_dir/formawatch.sysusers.conf" "$sysusers"
@@ -620,14 +714,9 @@ install_first() {
     install -d -m 0750 -o root -g formawatch -- "$conf_dir"
     install -d -m 0700 -o root -g root -- "$credentials"
     if [[ $initial_config != "$conf" ]]; then install -m 0640 -o root -g formawatch -- "$initial_config" "$conf"; fi
-    if awk '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && /^[[:space:]]*path[[:space:]]*=/{found=1; if ($0 ~ /=[[:space:]]*["\x27]\//) abs=1} END{exit (found && !abs) ? 0 : 1}' "$conf" ||
-       ! awk '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && /^[[:space:]]*path[[:space:]]*=/{found=1} END{exit found ? 0 : 1}' "$conf"; then
-        fail 'database.path must be an absolute writable path (for example /var/lib/formawatch/formawatch.db) under ProtectSystem=strict.'
-    fi
+    run_service test -r "$conf" || fail "Service user formawatch cannot read $conf; ensure group formawatch has read permission."
     ensure_credential telegram_token 'Telegram Bot Token'
     ensure_credential telegram_chat_id 'Telegram numeric Chat ID'
-    safe_dir "${unit_file%/*}"
-    [[ ! -e $unit_file && ! -L $unit_file ]] || fail "Existing systemd unit conflicts: $unit_file."
     stage=$(mktemp -d -- "${bin%/*}/.formawatch-install.XXXXXXXX")
     install -m 0755 -- "$binary_source" "$stage/binary"
     install -m 0644 -- "$deploy_dir/$unit" "$stage/unit"
@@ -728,7 +817,7 @@ if [[ $action == recover ]]; then
 fi
 
 if [[ $action == rollback ]]; then
-    [[ $confirm == yes ]] || fail 'Rollback returns the database to backup time. Repeat rollback --yes to confirm. Current state will be backed up separately.'
+    [[ $confirm == yes ]] || fail 'Rollback returns the database to backup time. Current state will be backed up separately. Export the trading CSV first when available, then repeat rollback --yes to confirm.'
     exists "$latest" || fail 'No successful upgrade is available for rollback.'
     source=$(transaction_at "$latest")
     old_manifest="$source/manifest"
@@ -736,7 +825,9 @@ if [[ $action == rollback ]]; then
         fail 'The rollback pointer does not reference a committed upgrade.'
     credential_check
     db_healthy=1
-    if ! diagnose "$bin"; then
+    if diagnose_preflight "$bin"; then
+        check_database_path
+    else
         [[ $(property ActiveState) == failed ]] || fail 'Database preflight failed on a non-failed service; inspect before rolling back.'
         db_healthy=0
         db=$(field "$old_manifest" database_path)
@@ -744,12 +835,15 @@ if [[ $action == rollback ]]; then
         check_database_dir
     fi
     check_installation
-    if (( db_healthy )); then check_space; fi
+    check_space "$source/database"
     [[ $old_version == "$(field "$old_manifest" target_version)" && $db == "$(field "$old_manifest" database_path)" &&
        $schema == "$(field "$old_manifest" target_schema)" ]] || fail 'Installation differs from the saved upgrade. Review backup paths and versions manually.'
     check_backup "$source" "$bin"
     target_version=$(field "$old_manifest" current_version)
     target_schema=$(field "$old_manifest" database_schema)
+    if (( schema >= 7 )); then
+        printf '%s\n' 'Trade records added since the upgrade will be kept in the pre-rollback database backup. Recover those records separately from the restored installation.' >&2
+    fi
     restore_state=$state
     if [[ $state == failed ]]; then restore_state=$(field "$old_manifest" service_state); fi
     create_transaction manual-rollback "$bin"

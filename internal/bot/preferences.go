@@ -32,7 +32,8 @@ func (i *interaction) preferences(ctx context.Context) (preferences, error) {
 		p.Locale = raw
 	} else if raw != "" {
 		if err := json.Unmarshal([]byte(raw), &p); err != nil {
-			return p, err
+			i.bot.Log.Warn("telegram_corrupt_preferences_reset", "user", i.key.User, "error", err)
+			p = preferences{Version: 1}
 		}
 	}
 	if len(i.pref) != 0 {
@@ -58,7 +59,7 @@ func (i *interaction) time(ctx context.Context, t time.Time) string {
 	return t.In(i.location(ctx)).Format("01-02 15:04:05 MST")
 }
 
-func (i *interaction) defaults(p preferences, quote bool) (domain.Rule, error) {
+func (i *interaction) defaultsStrict(p preferences, quote bool) (domain.Rule, error) {
 	r, err := i.bot.Config.Rule(config.Watch{ID: "defaults", Slug: "defaults", Side: "sell", Target: 1})
 	if err != nil {
 		return r, err
@@ -75,6 +76,22 @@ func (i *interaction) defaults(p preferences, quote bool) (domain.Rule, error) {
 		}
 	}
 	return r, err
+}
+
+func (i *interaction) defaults(p preferences, quote bool) (domain.Rule, error) {
+	r, err := i.defaultsStrict(p, quote)
+	if err == nil {
+		return r, nil
+	}
+	base, baseErr := i.bot.Config.Rule(config.Watch{ID: "defaults", Slug: "defaults", Side: "sell", Target: 1})
+	if baseErr != nil {
+		return base, baseErr
+	}
+	if quote {
+		base.Status = "any"
+	}
+	i.bot.Log.Warn("telegram_incompatible_preferences_ignored", "user", i.key.User, "quote", quote, "error", err)
+	return base, nil
 }
 
 func (i *interaction) preferenceValue(ctx context.Context, kind, value string) error {
@@ -128,7 +145,7 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 			updated = append(updated, "source=all")
 		}
 		*list = updated
-		if _, err := i.defaults(p, group == "quote"); err != nil {
+		if _, err := i.defaultsStrict(p, group == "quote"); err != nil {
 			return i.say("偏好未保存。" + err.Error())
 		}
 	}

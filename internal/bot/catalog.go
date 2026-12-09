@@ -195,6 +195,8 @@ func (i *interaction) search(ctx context.Context, query string, page int) error 
 		}
 	}
 	start, end, last := pageBounds(len(found), page, i.bot.Config.Telegram.SearchPageSize)
+	page = min(max(page, 0), last)
+	i.session.Page = page
 	rows := make([][]choice, 0, 12)
 	locale := i.locale(ctx)
 	for _, item := range found[start:end] {
@@ -318,7 +320,11 @@ func (i *interaction) nextVariant(ctx context.Context, item market.CatalogItem) 
 		instructions = append(instructions, "subtype="+strings.Join(item.Subtypes, " / "))
 	}
 	if len(instructions) > 0 {
-		return i.view("请输入以空格分隔的商品属性。\n"+strings.Join(instructions, "\n"), "variant", backCancel("rank-view"))
+		back := "rank-view"
+		if item.MaxRank == nil {
+			back = i.searchBack()
+		}
+		return i.view("请输入以空格分隔的商品属性。\n"+strings.Join(instructions, "\n"), "variant", backCancel(back))
 	}
 	if r.HasExtraVariant() {
 		r.Source = "all"
@@ -361,6 +367,11 @@ func (i *interaction) searchBack() string {
 
 func (i *interaction) attributeBack(ctx context.Context) error {
 	r := &i.session.Draft
+	if i.session.Item.Slug != "" && i.session.Item.Slug == r.Slug {
+		i.session.Mode = ""
+		i.session.Draft = domain.Rule{}
+		return i.itemPage(ctx, "")
+	}
 	if r.HasExtraVariant() {
 		r.Charges, r.AmberStars, r.CyanStars, r.Subtype = nil, nil, nil, ""
 		item, err := i.item(ctx, r.Slug)

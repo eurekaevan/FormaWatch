@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -21,6 +22,17 @@ func (s *Store) Navigation(ctx context.Context, key BotKey) (Navigation, error) 
 		err = nil
 	}
 	return nav, err
+}
+
+// CurrentAnalysis checks both navigation generation and conversation lifetime
+// before an analytical job reads private data or sends an attachment.
+func (s *Store) CurrentAnalysis(ctx context.Context, key BotKey, generation string, now time.Time) (bool, error) {
+	var current bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM bot_navigation n JOIN bot_sessions s
+        ON s.bot=n.bot AND s.user_id=n.user_id AND s.chat_id=n.chat_id
+        WHERE n.bot=? AND n.user_id=? AND n.chat_id=? AND n.generation=? AND s.expires_at>?)`,
+		key.Bot, key.User, key.Chat, generation, now.UnixMilli()).Scan(&current)
+	return current, err
 }
 
 func (s *Store) CompleteNavigationReply(ctx context.Context, key BotKey, update, message int64) error {
@@ -59,7 +71,7 @@ func updateCollection(ctx context.Context, tx *sql.Tx, key BotKey, change Collec
 	_, err := tx.ExecContext(ctx, `INSERT INTO bot_collections VALUES(?,?,?,?,?,?)
 	ON CONFLICT(bot,user_id,kind,entry) DO UPDATE SET body=excluded.body,updated_at=excluded.updated_at`,
 		key.Bot, key.User, change.Kind, change.Entry, change.Body, now.UnixMilli())
-	if err != nil || change.Kind == "favorite" {
+	if err != nil || change.Kind == "favorite" || change.Kind == "pools" || strings.HasPrefix(change.Kind, "custom/") {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM bot_collections WHERE bot=? AND user_id=? AND kind=? AND entry IN (
@@ -137,12 +149,12 @@ func (s *Store) FinishQuote(ctx context.Context, key BotKey, generation string, 
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE bot_sessions SET body=? WHERE bot=? AND user_id=? AND chat_id=?`, session, key.Bot, key.User, key.Chat); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE bot_sessions SET body=? WHERE bot=? AND user_id=? AND chat_id=?`, string(session), key.Bot, key.User, key.Chat); err != nil {
 			return err
 		}
 		// The quote follows the initial page for the same Telegram update.
 		_, err = tx.ExecContext(ctx, `INSERT INTO bot_replies VALUES(?,?,?,?) ON CONFLICT(bot,update_id) DO UPDATE SET body=excluded.body`,
-			key.Bot, -update, reply, expires)
+			key.Bot, -update, string(reply), expires)
 		return err
 	})
 }

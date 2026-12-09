@@ -51,7 +51,8 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		}
 		var saved domain.Rule
 		if err := json.Unmarshal([]byte(entry.Body), &saved); err != nil {
-			return err
+			i.bot.Log.Warn("telegram_corrupt_collection_entry", "group", group, "entry", entry.Entry, "error", err)
+			return i.say("记录已损坏，无法打开。")
 		}
 		item, err := i.item(ctx, saved.Slug)
 		if err != nil {
@@ -67,6 +68,8 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		}
 		r.Slug, r.Rank, r.Charges, r.AmberStars, r.CyanStars, r.Subtype = saved.Slug, saved.Rank, saved.Charges, saved.AmberStars, saved.CyanStars, saved.Subtype
 		i.session.Item, i.session.ItemReturn, i.session.Quote = r, "collection "+group+" "+strconv.Itoa(i.session.Page), nil
+		i.session.Draft, i.session.Revision = domain.Rule{}, 0
+		i.session.AnalysisSource, i.session.AnalysisUnit, i.session.AnalysisReturn = "", 0, ""
 		i.session.ItemFilters, i.session.RuleReturn = nil, ""
 		return i.nextAttribute(ctx, item)
 	case "clear-search":
@@ -109,15 +112,16 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 	if len(entries) == 0 && page > 0 {
 		return i.collectionPage(ctx, group, page-1)
 	}
-	i.session.Page, i.session.Collection = page, entries
 	title := map[string]string{"favorite": "收藏商品", "search": "最近搜索", "visit": "最近访问"}[group]
 	var rows [][]choice
-	for n, entry := range entries {
+	validEntries := make([]storage.CollectionEntry, 0, len(entries))
+	for _, entry := range entries {
 		label := entry.Body
 		if group != "search" {
 			var r domain.Rule
 			if err := json.Unmarshal([]byte(entry.Body), &r); err != nil {
-				return err
+				i.bot.Log.Warn("telegram_corrupt_collection_entry", "group", group, "entry", entry.Entry, "error", err)
+				continue
 			}
 			item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
 			if err != nil {
@@ -131,24 +135,27 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 				label += " · " + a
 			}
 		}
-		row := []choice{button(label, "collection-open "+group+" "+strconv.Itoa(n))}
+		idx := len(validEntries)
+		validEntries = append(validEntries, entry)
+		row := []choice{button(label, "collection-open "+group+" "+strconv.Itoa(idx))}
 		if group == "favorite" {
-			row = append(row, button("取消收藏", "collection-remove favorite "+strconv.Itoa(n)))
+			row = append(row, button("取消收藏", "collection-remove favorite "+strconv.Itoa(idx)))
 		}
 		rows = append(rows, row)
 	}
-	if group == "favorite" && len(entries) > 0 {
-		rules, err := i.bot.Store.CollectionWatchCounts(ctx, entries)
+	i.session.Page, i.session.Collection = page, validEntries
+	if group == "favorite" && len(validEntries) > 0 {
+		rules, err := i.bot.Store.CollectionWatchCounts(ctx, validEntries)
 		if err != nil {
 			return err
 		}
-		for n, entry := range entries {
+		for n, entry := range validEntries {
 			if count := rules[entry.Entry]; count > 0 {
 				rows[n][0].label = fmt.Sprintf("%d 条监控 · %s", count, rows[n][0].label)
 			}
 		}
 	}
-	if len(entries) == 0 {
+	if len(validEntries) == 0 {
 		title += "\n暂无记录。"
 	}
 	last := page

@@ -70,3 +70,38 @@ func BenchmarkRender90Days(b *testing.B) {
 		}
 	}
 }
+
+func TestRenderFiltersOutOfWindowAndDrawsIsolatedBaseline(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(6 * time.Hour)
+	data := Series{
+		Sell: []domain.PricePoint{
+			{At: start.Add(-time.Hour), Price: 900000}, // outside [from, to]
+			{At: start.Add(2 * time.Hour), Price: 0},   // non-positive
+			{At: start.Add(time.Hour), Price: 100},
+		},
+		Baseline: []domain.PricePoint{{At: start.Add(3 * time.Hour), Price: 95}}, // isolated single point
+	}
+	payload, err := Render(t.Context(), "中文标题 very-long-title-"+string(bytes.Repeat([]byte("a"), 200)), "attr", start, end, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := png.Decode(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr, mg, mb, ma := median.RGBA()
+	found := false
+	for y := 78; y < height-65 && !found; y++ {
+		for x := 72; x < width-28; x++ {
+			r, g, b, a := img.At(x, y).RGBA()
+			if r == mr && g == mg && b == mb && a == ma {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatal("isolated baseline point was not drawn")
+	}
+}

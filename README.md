@@ -1,11 +1,14 @@
-# FormaWatch v0.5.5
+# FormaWatch v0.6.0
 
-FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。v0.4.0 增加统计低价与新高监控、挂牌趋势、深度、图表及 CSV，并支持 systemd 下带备份和回滚的版本升级。v0.5.0 可用公开 WebSocket 提前发现新单，再用 REST 确认阈值、新低或新高，默认采用周期监控。v0.5.5 全面修复了 Telegram 交互体验、智能监控防饿死、异常挂单容错、实时队列稳定性和部署脚本安全恢复能力。
+**Advanced Market Analytics & Trading Intelligence**
+
+FormaWatch 是运行在 Linux VPS 上的 Warframe Market 监控与个人交易终端。通过 Telegram 搜索商品、监控挂牌价、查看历史和可见市场深度。v0.6.0 增加买入与出售机会评分、五种监控策略的离线信号回放、自定义商品池筛选和可选市场简报。用户可确认实际交易，通过 FIFO 账本核对库存成本、销售收入和已实现收益。服务使用 Go、SQLite WAL 和原生 systemd，适合个人自托管。默认使用原有周期监控和本地筛选，定期简报默认关闭。
 
 - [Telegram 命令与权限设置](docs/telegram.md)
 - [实时监控与公开协议](docs/realtime.md)
 - [新低价监控](docs/new-low.md)
 - [市场智能、图表及数据口径](docs/market-intelligence.md)
+- [机会评分、回测与筛选方法](docs/analytics.md) · [交易账本、估值与成本基础](docs/trading.md)
 - [生产升级](docs/upgrade.md) · [备份与恢复](docs/recovery.md)
 - [验证及性能报告](docs/verification.md)
 
@@ -73,7 +76,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 ## 发布 GitHub Release
 
-正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.5.5`），发行标题可留空使用默认标题或手动填写。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
+正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.6.0`），发行标题可留空使用默认标题或手动填写。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
 
 [GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
 
@@ -82,7 +85,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
 
 ```bash
-fw_tag=v0.5.5
+fw_tag=v0.6.0
 case "$(uname -m)" in
     x86_64) fw_arch=amd64 ;;
     aarch64) fw_arch=arm64 ;;

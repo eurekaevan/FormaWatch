@@ -38,7 +38,8 @@ func (i *interaction) analysisMenu(ctx context.Context) error {
 	rows := [][]choice{
 		{button("价格趋势", "analysis trend 7d"), button("历史行情", "analysis history 7d")},
 		{button("市场深度", "analysis depth"), button("价格图表", "analysis chart 7d")},
-		{button("导出采样", "analysis export 7d")},
+		{button("导出采样", "analysis export 7d"), button("策略回测", "replay-menu")},
+		{button("买入机会", "analysis opportunity sell"), button("出售机会", "analysis opportunity buy")},
 	}
 	if !r.HasExtraVariant() && r.Status != "offline" && r.WatchMode() != domain.NewLow {
 		rows = append(rows, []choice{button("完整可见订单系列", "analysis-source all"), button("Top 样本系列", "analysis-source top")})
@@ -64,6 +65,10 @@ func (i *interaction) analysisPage(ctx context.Context, kind, period, notice str
 			return i.say("请选择 24h、7d、30d 或 90d。")
 		}
 	case "depth":
+	case "opportunity":
+		if period != "buy" && period != "sell" {
+			return i.say("请选择买入或出售机会。")
+		}
 	default:
 		return i.say("请选择市场分析项目。")
 	}
@@ -79,12 +84,40 @@ func (i *interaction) analysisPage(ctx context.Context, kind, period, notice str
 }
 
 func (i *interaction) loadAnalysis(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	timeout := 12 * time.Second
+	if i.analysisKind == "screen-refresh" {
+		timeout = 35 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if i.analysisKind == "digest" {
+		i.loadDigest(ctx)
+		return
+	}
+	if strings.HasPrefix(i.analysisKind, "screen-") {
+		i.loadScreener(ctx)
+		return
+	}
+	if i.analysisKind == "ledger-view" {
+		i.loadLedgerPage(ctx)
+		return
+	}
+	if i.analysisKind == "ledger-export" {
+		i.loadLedgerExport(ctx)
+		return
+	}
 	r := i.analysisRule()
+	if strings.HasPrefix(i.analysisKind, "replay") {
+		i.loadReplay(ctx)
+		return
+	}
+	if i.analysisKind == "opportunity" {
+		i.loadOpportunity(ctx, r)
+		return
+	}
 	if i.analysisKind == "depth" {
 		r.Mode, r.Source = domain.Threshold, "all"
-		sample, err := i.bot.Market.Snapshot(ctx, r.Query())
+		sample, err := i.bot.Market.QuoteSnapshot(ctx, r.Query(), false)
 		if err != nil {
 			i.bot.marketError(ctx, err)
 			i.analysisText = "市场暂不可用，未取得订单深度。"
@@ -228,7 +261,7 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 	}
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
-	if err := w.Write([]string{"collected_at_utc", "price_platinum_per_trade", "eligible_listings", "series_identity", "api_version"}); err != nil {
+	if err := w.Write([]string{"collected_at_utc", "price_platinum_per_trade", "eligible_listings", "series_identity", "api_version", "observation_source"}); err != nil {
 		return err
 	}
 	for _, sample := range page {
@@ -236,11 +269,8 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 		if sample.Price != nil {
 			price = strconv.Itoa(*sample.Price)
 		}
-		version := sample.APIVersion
-		if version != "" && strings.ContainsRune("=+-@\t\r\n", rune(version[0])) {
-			version = "'" + version
-		}
-		if err := w.Write([]string{sample.At.UTC().Format(time.RFC3339Nano), price, strconv.Itoa(sample.Listings), sample.Series, version}); err != nil {
+		version := csvSafe(sample.APIVersion)
+		if err := w.Write([]string{sample.At.UTC().Format(time.RFC3339Nano), price, strconv.Itoa(sample.Listings), sample.Series, version, sample.ObservationSource}); err != nil {
 			return err
 		}
 	}
@@ -254,9 +284,9 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 	return nil
 }
 
-func (i *interaction) sendAnalysisMedia(ctx context.Context) {
+func (i *interaction) sendAnalysisMedia(ctx context.Context) bool {
 	if len(i.analysisMedia) == 0 {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -264,25 +294,48 @@ func (i *interaction) sendAnalysisMedia(ctx context.Context) {
 	caption := fmt.Sprintf("%s · %s · %s · %d 件/笔", r.Slug,
 		i.analysisPeriod, r.Query().Source, r.TradeUnit())
 	var err error
-	if i.analysisKind == "chart" {
+	switch i.analysisKind {
+	case "ledger-export":
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "FormaWatch · "+i.analysisPeriod+" · UTC", i.analysisMedia)
+	case "replay-chart":
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "挂牌信号回放 · UTC", i.analysisMedia)
+	case "replay-export":
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "挂牌信号回放 · UTC", i.analysisMedia)
+	case "chart":
 		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, caption+" · UTC 半小时末次有效挂牌价", i.analysisMedia)
-	} else {
+	default:
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, caption+" · UTC 原始采样", i.analysisMedia)
 	}
 	if err != nil {
 		i.bot.Log.Warn("analysis_attachment_failed", "kind", i.analysisKind, "error", err)
 		i.analysisText += "附件发送失败，可重新选择时间范围重试。"
-	} else {
-		i.analysisText += "已发送独立附件。"
+		return false
 	}
+	i.analysisText += "已发送独立附件。"
+	return true
 }
 
 func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
+	if i.analysisKind == "digest" {
+		return i.renderDigest(notice)
+	}
+	if strings.HasPrefix(i.analysisKind, "screen-") {
+		return i.renderScreener(notice)
+	}
+	if strings.HasPrefix(i.analysisKind, "replay") {
+		return i.renderReplay(notice)
+	}
+	if i.analysisKind == "ledger-view" {
+		return i.renderLedgerPage(notice)
+	}
+	if i.analysisKind == "ledger-export" {
+		return i.renderLedgerExport(notice)
+	}
 	r := i.analysisRule()
 	if i.analysisKind == "depth" {
 		r.Mode, r.Source = domain.Threshold, "all"
 	}
-	text := map[string]string{"history": "历史行情", "trend": "价格趋势", "depth": "市场深度", "chart": "价格图表", "export": "导出采样"}[i.analysisKind]
+	text := map[string]string{"history": "历史行情", "trend": "价格趋势", "depth": "市场深度", "chart": "价格图表", "export": "导出采样", "opportunity": "交易机会评分"}[i.analysisKind]
 	text += " · " + r.Slug + "\n" + filterDescription(r)
 	if notice != "" {
 		text += "\n" + notice
@@ -290,7 +343,12 @@ func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
 		text += "\n" + i.analysisText
 	}
 	var rows [][]choice
-	if i.analysisKind != "depth" {
+	if i.analysisKind == "opportunity" {
+		if row := i.opportunityButtons(); len(row) > 0 {
+			rows = append(rows, row)
+		}
+		rows = append(rows, []choice{button("买入机会", "analysis opportunity sell"), button("出售机会", "analysis opportunity buy")})
+	} else if i.analysisKind != "depth" {
 		var periods []choice
 		for _, p := range []string{"24h", "7d", "30d", "90d"} {
 			periods = append(periods, button(p, "analysis "+i.analysisKind+" "+p))

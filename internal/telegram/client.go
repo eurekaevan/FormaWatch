@@ -26,7 +26,12 @@ type Client struct {
 }
 
 func New(base, token, recipient string, client *http.Client) *Client {
-	return &Client{base: base, token: token, recipient: recipient, http: client, outgoingUntil: &atomic.Int64{}, availability: &atomic.Int32{}}
+	return &Client{base: strings.TrimRight(base, "/"), token: token, recipient: recipient, http: client, outgoingUntil: &atomic.Int64{}, availability: &atomic.Int32{}}
+}
+
+func (c *Client) protocolError() error {
+	c.availability.Store(-1)
+	return &httpx.Error{Kind: httpx.Protocol}
 }
 
 func (c *Client) Availability() string {
@@ -48,7 +53,7 @@ func (c *Client) GetMe(ctx context.Context) error {
 		return err
 	}
 	if !me.Bot {
-		return &httpx.Error{Kind: httpx.Protocol}
+		return c.protocolError()
 	}
 	return nil
 }
@@ -61,7 +66,7 @@ func (c *Client) GetChat(ctx context.Context) error {
 		return err
 	}
 	if chat.ID == 0 {
-		return &httpx.Error{Kind: httpx.Protocol}
+		return c.protocolError()
 	}
 	return nil
 }
@@ -120,25 +125,32 @@ func (c *Client) request(ctx context.Context, method string, req *http.Request, 
 	}
 	decodeErr := httpx.JSON(body, &envelope)
 	delay = max(delay, httpx.Seconds(envelope.Parameters.RetryAfter))
-	if outgoing && (status == http.StatusTooManyRequests || envelope.Code == http.StatusTooManyRequests) {
-		until := time.Now().Add(max(delay, time.Second)).UnixMilli()
-		for prior := c.outgoingUntil.Load(); until > prior; prior = c.outgoingUntil.Load() {
-			if c.outgoingUntil.CompareAndSwap(prior, until) {
-				break
+	if status == http.StatusTooManyRequests || envelope.Code == http.StatusTooManyRequests {
+		delay = max(delay, time.Second)
+		if outgoing {
+			until := time.Now().Add(delay).UnixMilli()
+			for prior := c.outgoingUntil.Load(); until > prior; prior = c.outgoingUntil.Load() {
+				if c.outgoingUntil.CompareAndSwap(prior, until) {
+					break
+				}
 			}
 		}
 	}
 	if method == "answerCallbackQuery" && (status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
-		return ErrCallbackExpired
+		description := strings.TrimPrefix(strings.ToLower(envelope.Description), "bad request: ")
+		if strings.Contains(description, "query is too old") || strings.Contains(description, "query id is invalid") {
+			return ErrCallbackExpired
+		}
 	}
 	if (method == "editMessageText" || method == "editMessageReplyMarkup") &&
 		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
-		description := strings.ToLower(strings.TrimPrefix(envelope.Description, "Bad Request: "))
+		description := strings.TrimPrefix(strings.ToLower(envelope.Description), "bad request: ")
 		switch {
 		case strings.HasPrefix(description, "message is not modified"):
 			return nil
 		case description == "message to edit not found", description == "message can't be edited",
-			description == "message identifier is not specified", description == "there is no text in the message to edit":
+			description == "message identifier is not specified", description == "there is no text in the message to edit",
+			description == "message_id_invalid", description == "message is too old":
 			return ErrEditUnavailable
 		}
 	}

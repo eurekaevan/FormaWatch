@@ -23,7 +23,7 @@ var registry = []telegram.Command{
 	{Name: "list", Description: "监控列表 / Watchlist"}, {Name: "edit", Description: "修改监控 / Edit watch"},
 	{Name: "pause", Description: "暂停监控 / Pause"}, {Name: "resume", Description: "恢复监控 / Resume"},
 	{Name: "history", Description: "历史挂牌价 / History"}, {Name: "status", Description: "运行状态 / Status"},
-	{Name: "settings", Description: "偏好设置 / Settings"}, {Name: "cancel", Description: "取消当前操作 / Cancel"},
+	{Name: "settings", Description: "偏好设置 / Settings"}, {Name: "cancel", Description: "取消当前操作 / Cancel"}, {Name: "trade", Description: "我的交易 / Trade journal"},
 }
 
 const sessionVersion = 1
@@ -31,41 +31,58 @@ const sessionVersion = 1
 func navigatorSession() session { return session{Version: sessionVersion} }
 
 type session struct {
-	HistoryReturn             string
-	AnalysisReturn            string
-	AnalysisSource            string
-	AnalysisUnit              int
-	DetailReturn              string
-	Alerts                    []storage.Alert
-	Collection                []storage.CollectionEntry
-	ItemFilters               []string
-	RuleReturn                string
-	Returning                 bool
-	Version                   int
-	Item                      domain.Rule
-	ItemReturn                string
-	Quote                     *itemQuote
-	LastText                  string
-	LastKeys                  telegram.Keyboard
-	Filter, Sort              string
-	ListPage                  int
-	BatchMode                 string
-	Selection                 map[string]int64
-	FilterDraft               string
-	Return                    string
-	Step, Token, Mode, Search string
-	Actions                   []string
-	Page                      int
-	Draft                     domain.Rule
-	Revision                  int64
-	ThresholdSource           string
+	ScreenPool, ScreenSide, ScreenSummary string
+	ScreenFilter                          screenFilter
+	ScreenResults                         []domain.Rule
+	ScreenLines                           []string
+	ScreenPage                            int
+	Replay                                domain.Rule
+	ReplayRevision                        int64
+	ReplayPeriod                          string
+	ReplayManual                          bool
+	ReplayCoverage                        float64
+	ReplayChoices                         []domain.Rule
+	Trade                                 domain.Trade
+	TradeComplete                         bool
+	HistoryReturn                         string
+	AnalysisReturn                        string
+	AnalysisSource                        string
+	AnalysisUnit                          int
+	DetailReturn                          string
+	Alerts                                []storage.Alert
+	Collection                            []storage.CollectionEntry
+	ItemFilters                           []string
+	RuleReturn                            string
+	Returning                             bool
+	Version                               int
+	Item                                  domain.Rule
+	ItemReturn                            string
+	Quote                                 *itemQuote
+	LastText                              string
+	LastKeys                              telegram.Keyboard
+	Filter, Sort                          string
+	ListPage                              int
+	BatchMode                             string
+	Selection                             map[string]int64
+	FilterDraft                           string
+	Return                                string
+	Step, Token, Mode, Search             string
+	Actions                               []string
+	Page                                  int
+	Draft                                 domain.Rule
+	Revision                              int64
+	ThresholdSource                       string
 }
 type interaction struct {
+	ledgerPageLoaded                           bool
+	digest                                     *storage.DigestPreference
+	opportunityScore                           *domain.Opportunity
+	opportunityCopy                            string
 	realtimeEnabled                            *bool
 	analysisKind, analysisPeriod, analysisText string
 	analysisMedia                              []byte
 	exportFrom, exportTo, exportNext           time.Time
-	orderRequested                             bool
+	orderRequested, orderExact                 bool
 	orderSource                                string
 	orderPage                                  int
 	orderSample                                market.Snapshot
@@ -79,6 +96,7 @@ type interaction struct {
 	save                                       bool
 	pref                                       []byte
 	change                                     *storage.RuleChange
+	tradeChange                                *storage.TradeChange
 	nav                                        storage.Navigation
 	callbackMessage                            int64
 	collections                                []storage.CollectionChange
@@ -173,14 +191,16 @@ func (i *interaction) input(ctx context.Context, text string) error {
 		return i.quickWatch(ctx, i.session.Draft.Side, n)
 	case "pref-input":
 		return i.preferenceValue(ctx, i.session.FilterDraft, text)
-	case "trade-price":
-		n, ok := parseInt(text)
-		if !ok || n < 1 || n > 900000 {
-			return i.say("请输入 1–900000 之间的整数价格。")
-		}
-		r := i.session.Draft
-		r.Revision = i.session.Revision
-		return i.complete(ctx, r, &n)
+	case "digest-config":
+		return i.digestConfig(ctx, text)
+	case "screen-edit":
+		return i.screenEdit(text)
+	case "screen-create":
+		return i.screenCreate(ctx, text)
+	case "replay-edit":
+		return i.replaySet(ctx, strings.Fields(text))
+	case "ledger-input":
+		return i.tradeInput(ctx, strings.Fields(text))
 	case "rank":
 		return i.selectRank(ctx, text)
 	case "variant":
@@ -214,17 +234,40 @@ func (i *interaction) input(ctx context.Context, text string) error {
 
 func (i *interaction) command(ctx context.Context, cmd string, args []string) error {
 	if cmd == "cancel" {
-		if i.session.Step == "item-attr-input" || i.session.Step == "item-attr" {
+		switch i.session.Step {
+		case "item-attr-input", "item-attr":
 			return i.itemAction(ctx, "item-back", "")
-		}
-		if i.session.Step == "item-filter-input" {
+		case "item-filter-input":
 			return i.itemAction(ctx, "item-filters", "")
-		}
-		if i.session.Step == "signal-input" {
+		case "signal-input":
 			return i.intelligenceSettings(ctx)
-		}
-		if i.session.Step == "pref-input" || i.session.Step == "pref-confirm" {
+		case "pref-input", "pref-confirm":
 			return i.preferenceView(ctx, "已取消当前操作。")
+		case "screen-edit":
+			return i.screenOptions()
+		case "screen-create":
+			return i.screenerMenu(ctx)
+		case "digest-config":
+			return i.digestAction(ctx, "digest", "")
+		case "replay-edit":
+			return i.replayMenu()
+		case "ledger-input", "ledger-confirm":
+			complete := i.session.TradeComplete
+			i.session.Trade = domain.Trade{}
+			i.session.TradeComplete = false
+			if complete && i.session.Draft.ID != "" && i.session.Revision > 0 {
+				r, err := i.rule(ctx, i.session.Draft.ID)
+				if err != nil {
+					return err
+				}
+				if r.ID != "" {
+					return i.detail(ctx, r)
+				}
+			}
+			if i.session.Item.Slug != "" {
+				return i.itemPage(ctx, "已取消交易录入。")
+			}
+			return i.requestLedgerPage(ctx, "ledger", " ")
 		}
 		if i.session.Draft.ID != "" && i.session.Revision > 0 && i.session.Step != "quick-price" {
 			r, err := i.rule(ctx, i.session.Draft.ID)
@@ -242,32 +285,45 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 		return i.command(ctx, "start", nil)
 	}
 	switch cmd {
+	case "trade":
+		return i.tradeCommand(ctx, args)
 	case "start":
 		i.clear()
 		return i.menu(ctx)
 	case "help":
 		return i.view(help, "menu", []choice{button("主菜单", "cmd start")})
 	case "search", "price", "watch":
-		i.clear()
-		i.session.Mode = cmd
 		if len(args) == 0 {
+			i.clear()
+			i.session.Mode = cmd
 			return i.searchInput()
 		}
 		if cmd == "search" {
-			return i.search(ctx, strings.Join(args, " "), 0)
+			query := strings.Join(args, " ")
+			if len([]rune(query)) > 64 || normalized(query) == "" {
+				return i.say("请输入 1–64 个有效字符。")
+			}
+			i.clear()
+			i.session.Mode = cmd
+			return i.search(ctx, query, 0)
 		}
 		if cmd == "watch" && len(args) > 1 && args[1] == "new_low" {
 			return i.directLow(ctx, args[0], args[2:])
+		}
+		if cmd == "price" && len(args) > 2 {
+			return i.say("用法 /price slug [rank]")
+		}
+		if cmd == "watch" && len(args) < 3 {
+			return i.say("用法 /watch slug buy|sell 目标价 [rank] 或 /watch slug new_low [rank]")
 		}
 		item, err := i.item(ctx, args[0])
 		if err != nil {
 			return i.say(err.Error())
 		}
 		if cmd == "price" {
-			if len(args) > 2 {
-				return i.say("用法 /price slug [rank]")
-			}
 			if len(args) == 1 {
+				i.clear()
+				i.session.Mode = cmd
 				return i.openItem(ctx, item, "cmd search")
 			}
 			n, valid := parseInt(args[1])
@@ -285,25 +341,25 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			if err != nil {
 				return err
 			}
+			i.clear()
+			i.session.Mode = cmd
 			r.Slug, r.Rank = item.Slug, &n
 			i.session.Item, i.session.ItemReturn = r, "cmd search"
 			return i.nextAttribute(ctx, item)
-		}
-		if len(args) < 3 {
-			return i.say("用法 /watch slug buy|sell 目标价 [rank] 或 /watch slug new_low [rank]")
 		}
 		target, ok := parseInt(args[2])
 		if !ok {
 			return i.say("目标价需要是整数。")
 		}
 		w := config.Watch{ID: "w-" + strings.ToLower(token()), Slug: item.Slug, Side: args[1], Target: target}
-		if len(args) > 3 && !strings.Contains(args[3], "=") {
-			n, ok := parseInt(args[3])
+		extra := args[3:]
+		if len(extra) > 0 && !strings.Contains(extra[0], "=") {
+			n, ok := parseInt(extra[0])
 			if !ok {
 				return i.say("Rank 需要是整数。")
 			}
 			w.Rank = &n
-			args = append(args[:3], args[4:]...)
+			extra = extra[1:]
 		}
 		p, err := i.preferences(ctx)
 		if err != nil {
@@ -311,13 +367,12 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 		}
 		r, err := i.defaults(p, false)
 		r.ID, r.Slug, r.Side, r.Target, r.Rank = w.ID, w.Slug, w.Side, w.Target, w.Rank
-		if err == nil && len(args) > 3 {
-			r, err = i.patch(ctx, r, args[3:])
+		if err == nil && len(extra) > 0 {
+			r, err = i.patch(ctx, r, extra)
 		} else if err == nil {
-			err = i.bot.Config.ValidateRule(r)
-		}
-		if err == nil {
-			err = validateItem(item, r)
+			if err = i.bot.Config.ValidateRule(r); err == nil {
+				err = validateItem(item, r)
+			}
 		}
 		if err != nil {
 			return i.say(err.Error())
@@ -380,6 +435,7 @@ const help = `/search 关键词 · 支持中英文与 slug
 /history 规则ID [24h|7d|30d|90d] · 挂牌价快照
 /status · 运行状态
 /settings [locale zh-hans|en | refresh] · 设置与目录刷新
+/trade · 持仓、实际交易与导出
 /cancel · 取消当前操作
 可输入 /start 使用菜单。`
 
@@ -395,7 +451,8 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 			i.result.Toast = "按钮无效"
 			return nil
 		}
-		id, rev, err := i.bot.Store.Callback(ctx, i.key.Bot, parts[1], i.key.Chat, i.now)
+		binding, err := i.bot.Store.Callback(ctx, i.key.Bot, parts[1], i.key.Chat, i.now)
+		id, rev := binding.RuleID, binding.Revision
 		if err != nil {
 			return err
 		}
@@ -410,15 +467,20 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 				if i.callbackMessage != i.nav.Message {
 					i.result.NewMessage = true
 				}
+				if parts[2] == "complete" {
+					i.session.Trade = domain.Trade{RuleID: r.ID, EventID: binding.EventID, EventKind: binding.EventKind}
+				}
 				err := i.ruleAction(ctx, r, parts[2], nil)
 				if err == nil && i.result.Toast == "" {
 					switch parts[2] {
 					case "pause":
-						i.result.Toast = "已暂停监控"
-					case "complete":
-						i.result.Toast = "已标记完成"
+						if i.change != nil {
+							i.result.Toast = "已暂停监控"
+						}
 					case "target":
-						i.result.Toast = "请在下方输入新目标价"
+						if i.session.Step == "edit-input" {
+							i.result.Toast = "请在下方输入新目标价"
+						}
 					}
 				}
 				return err
@@ -440,6 +502,12 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 func (i *interaction) action(ctx context.Context, action string) error {
 	kind, arg, _ := strings.Cut(action, " ")
 	switch kind {
+	case "digest", "digest-toggle", "digest-config", "digest-run":
+		return i.digestAction(ctx, kind, arg)
+	case "screener", "screen-pool", "screen-options", "screen-side", "screen-edit", "screen-preset", "screen-create", "screen-add", "screen-open", "screen-run", "screen-refresh", "screen-page", "screen-cancel", "screen-delete", "screen-delete-confirm":
+		return i.screenAction(ctx, kind, arg)
+	case "ledger", "ledger-input", "ledger-confirm", "ledger-detail", "ledger-edit", "ledger-void", "ledger-positions", "ledger-journal", "ledger-export", "ledger-position", "ledger-item", "ledger-stats", "ledger-refresh":
+		return i.tradeAction(ctx, kind, arg)
 	case "cmd":
 		return i.command(ctx, arg, nil)
 	case "search-input":
@@ -500,6 +568,15 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		}
 	case "intelligence-menu", "signal-settings", "signal-start", "signal-config", "signal-config-back", "signal-input", "signal-field", "signal-save":
 		return i.signalAction(ctx, kind, arg)
+	case "replay-menu", "replay-options", "replay-mode", "replay-period", "replay-source", "replay-edit", "replay-run", "replay-apply", "replay-apply-confirm":
+		return i.replayAction(ctx, kind, arg)
+	case "replay-cancel":
+		return i.view("已取消分析。", "replay-menu", []choice{button("策略回测", "replay-options")}, i.replayBack())
+	case "analysis-orders":
+		source, n, _ := strings.Cut(arg, " ")
+		page, _ := parseInt(n)
+		i.orderExact = true
+		return i.ordersPage(ctx, source, page)
 	case "analysis-menu":
 		return i.analysisMenu(ctx)
 	case "analysis-unit":
@@ -673,13 +750,22 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		if r.WatchMode().Intelligent() {
 			i.session.Item, i.session.AnalysisUnit = r, r.TradeUnit()
 			i.session.AnalysisSource = ""
-			i.session.AnalysisReturn = ruleChoice(r, "", "detail").action
-			i.session.ItemReturn = i.session.AnalysisReturn
+			back := ruleChoice(r, "", "detail").action
+			if r.Removed {
+				back = "cmd history"
+			}
+			i.session.AnalysisReturn = back
+			i.session.ItemReturn = back
 			return i.analysisPage(ctx, "history", period, "")
 		}
 		return i.history(ctx, r, period)
 	}
 	switch op {
+	case "backtest":
+		i.session.Item, i.session.Replay, i.session.ReplayRevision = r, r, r.Revision
+		i.session.AnalysisUnit, i.session.AnalysisSource, i.session.AnalysisReturn = r.TradeUnit(), "", ruleChoice(r, "", "detail").action
+		i.session.ReplayPeriod, i.session.ReplayManual, i.session.ReplayCoverage = "30d", false, 0
+		return i.replayMenu()
 	case "detail", "list":
 		return i.detail(ctx, r)
 	case "execution-hybrid", "execution-polling":
@@ -723,11 +809,19 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 	case "pause", "resume", "reactivate":
 		return i.changeLifecycle(ctx, r, op)
 	case "complete":
+		if r.Lifecycle() == "completed" {
+			return i.detail(ctx, r)
+		}
+		return i.view("如何完成此监控？", "complete-choice", []choice{ruleChoice(r, "仅完成监控", "complete-only")},
+			[]choice{ruleChoice(r, "记录实际交易并完成", "trade")}, []choice{ruleChoice(r, "记录成交并继续监控", "trade-only"), ruleChoice(r, "返回监控", "detail")})
+	case "complete-only":
 		return i.complete(ctx, r, nil)
-	case "trade":
-		i.session.Draft, i.session.Revision = r, r.Revision
-		return i.view("请输入你实际成交的价格（1–900000 p）。", "trade-price",
-			[]choice{ruleChoice(r, "跳过价格并完成", "complete"), ruleChoice(r, "返回监控", "detail")})
+	case "trade", "trade-only":
+		kind := domain.TradeBuy
+		if r.Side == "buy" {
+			kind = domain.TradeSell
+		}
+		return i.startTrade(ctx, r, kind, op == "trade")
 	case "technical":
 		return i.view(fmt.Sprintf("高级详情\n规则 %s · 修订 %d\n%s",
 			r.ID, r.Revision, ruleSummary(r)), "technical", []choice{ruleChoice(r, "返回", "detail")})
@@ -738,8 +832,12 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 	case "price":
 		if i.session.Step == "alert-detail" {
 			i.session.ItemReturn = i.session.Return
-		} else if i.session.Step != "item" {
-			i.session.ItemReturn = ruleChoice(r, "", "detail").action
+		} else if i.session.Step != "item" && i.session.DetailReturn != "item" {
+			if r.Removed {
+				i.session.ItemReturn = "cmd list"
+			} else {
+				i.session.ItemReturn = ruleChoice(r, "", "detail").action
+			}
 		}
 		i.session.Item = r
 		i.session.Draft, i.session.Revision = domain.Rule{}, 0
@@ -764,8 +862,12 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		if r.WatchMode().Intelligent() {
 			i.session.Item, i.session.AnalysisUnit = r, r.TradeUnit()
 			i.session.AnalysisSource = ""
-			i.session.AnalysisReturn = ruleChoice(r, "", "detail").action
-			i.session.ItemReturn = i.session.AnalysisReturn
+			back := ruleChoice(r, "", "detail").action
+			if r.Removed {
+				back = "cmd history"
+			}
+			i.session.AnalysisReturn = back
+			i.session.ItemReturn = back
 			return i.analysisPage(ctx, "history", period, "")
 		}
 		return i.history(ctx, r, period)
@@ -880,7 +982,11 @@ func applyFields(r *domain.Rule, args []string) error {
 		case "source":
 			r.Source = value
 		case "subtype":
-			r.Subtype = value
+			if value == "none" {
+				r.Subtype = ""
+			} else {
+				r.Subtype = value
+			}
 		case "rank", "charges", "amber_stars", "cyan_stars":
 			var n int
 			n, err = strconv.Atoi(value)

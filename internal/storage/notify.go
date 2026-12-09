@@ -9,6 +9,8 @@ import (
 )
 
 type Notification struct {
+	Digest       bool
+	Recipient    int64
 	Source       string
 	QueuedAt     time.Time
 	ID           int64
@@ -18,6 +20,8 @@ type Notification struct {
 	Revision     int64
 	NewLow       bool
 	PriceEvent   bool
+	EventID      *int64
+	EventKind    string
 }
 
 func (s *Store) QueueMarketAlert(ctx context.Context, destination string, now, until time.Time) error {
@@ -38,9 +42,10 @@ func (s *Store) Claim(ctx context.Context, destination string, now time.Time) (N
 	var next time.Time
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		at := now.UnixMilli()
-		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE EXISTS (
-			SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-			AND n.state='queued' AND n.low_event_id IS NULL AND n.attempts=0 AND n.expires_at<=?)`, at); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE (rule_id,order_id) IN (
+			SELECT rule_id,order_id FROM notifications
+			WHERE state='queued' AND rule_id IS NOT NULL AND order_id IS NOT NULL
+			AND low_event_id IS NULL AND attempts=0 AND expires_at<=?)`, at); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?,error='expired'
@@ -50,10 +55,12 @@ func (s *Store) Claim(ctx context.Context, destination string, now time.Time) (N
 		var due, blocked, queuedAt int64
 		key := "telegram_until:" + destination
 		err := tx.QueryRowContext(ctx, `SELECT n.id,n.text,n.attempts,n.next_attempt,COALESCE((SELECT value FROM service_state WHERE key=?),0)
-			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,n.item_slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL,n.price_event_id IS NOT NULL,n.observation_source,n.created_at
+			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,n.item_slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL,n.price_event_id IS NOT NULL,n.observation_source,n.created_at,
+			COALESCE(n.price_event_id,n.low_event_id,CASE WHEN n.rule_id IS NOT NULL THEN n.id END),
+			CASE WHEN n.price_event_id IS NOT NULL THEN 'price_event' WHEN n.low_event_id IS NOT NULL THEN 'new_low' WHEN n.rule_id IS NOT NULL THEN 'notice' ELSE '' END
    FROM notifications n LEFT JOIN rules r ON n.rule_id=r.id LEFT JOIN low_price_events e ON n.low_event_id=e.id
    WHERE n.destination=? AND n.state='queued' ORDER BY n.next_attempt,n.id LIMIT 1`, key, destination).
-			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow, &n.PriceEvent, &n.Source, &queuedAt)
+			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow, &n.PriceEvent, &n.Source, &queuedAt, &n.EventID, &n.EventKind)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -87,6 +94,17 @@ func (s *Store) Complete(ctx context.Context, n Notification, destination, state
 				return err
 			}
 		}
+		nextMS := int64(0)
+		if !next.IsZero() {
+			nextMS = next.UnixMilli()
+		}
+		if n.Digest {
+			_, err := tx.ExecContext(ctx, `UPDATE digest_deliveries SET state=CASE WHEN ?='queued' AND NOT EXISTS(
+                SELECT 1 FROM digest_preferences p WHERE p.bot=digest_deliveries.bot AND p.user_id=digest_deliveries.user_id AND p.enabled=1 AND p.revision=digest_deliveries.preference_revision
+            ) THEN 'cancelled' ELSE ? END,message_id=NULLIF(?,0),error=?,next_attempt=?,updated_at=? WHERE id=? AND state='sending'`,
+				state, state, messageID, detail, nextMS, now.UnixMilli(), n.ID)
+			return err
+		}
 		// A fresher state may have arrived while sendMessage was on the wire.
 		// When the observation replaced the alert, drop the outdated retry.
 		_, err := tx.ExecContext(ctx, `UPDATE notifications SET
@@ -97,12 +115,18 @@ func (s *Store) Complete(ctx context.Context, n Notification, destination, state
 				SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id
 				AND s.qualifying=1 AND s.handled=1 AND s.present=1 AND s.last_seen>=?)) THEN 'cancelled' ELSE ? END,
 			message_id=NULLIF(?,0),error=?,next_attempt=?,updated_at=? WHERE id=? AND state='sending'`,
-			state, state, state, now.Add(-30*time.Minute).UnixMilli(), state, messageID, detail, next.UnixMilli(), now.UnixMilli(), n.ID)
+			state, state, state, now.Add(-30*time.Minute).UnixMilli(), state, messageID, detail, nextMS, now.UnixMilli(), n.ID)
 		return err
 	})
 }
 
 func (s *Store) CurrentNotification(ctx context.Context, n Notification) (bool, error) {
+	if n.Digest {
+		var current bool
+		err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM digest_deliveries d JOIN digest_preferences p
+            ON p.bot=d.bot AND p.user_id=d.user_id AND p.enabled=1 AND p.revision=d.preference_revision WHERE d.id=? AND d.state='sending')`, n.ID).Scan(&current)
+		return current, err
+	}
 	if n.RuleID == "" {
 		return true, nil
 	}

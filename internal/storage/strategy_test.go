@@ -366,3 +366,105 @@ func TestStorageAuditFixesDestinationChangePruneSignalResetAndLargeBaseline(t *t
 		t.Fatalf("aged low_price_events not pruned: count=%d err=%v", count, err)
 	}
 }
+
+func TestAuditRegressionsStorage(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	r := marketRule(domain.Threshold)
+	r.Target = 15
+	r.Interval = time.Minute
+	r.Execution = "hybrid"
+	s, _ := priceFixture(t, r, now)
+	item := domain.Item{ID: "i1", Slug: r.Slug, Name: "Item"}
+
+	// 1. Out-of-order cached threshold snapshot must not cancel fresher realtime alert.
+	ord := domain.Order{ID: "o-fast", Side: "sell", Platinum: 10, Quantity: 1, User: domain.User{Name: "Seller", Status: "ingame"}}
+	rtSnap := market.Snapshot{Orders: []domain.Order{ord}, Version: "2", At: now.Add(2 * time.Minute), Source: market.Realtime, Confirmation: market.Confirmation{Source: market.Realtime, OrderIDs: map[string]struct{}{"o-fast": {}}}}
+	if obs, err := s.ObserveSnapshot(ctx, r, item, rtSnap, "chat", false); err != nil || obs.Queued != 1 {
+		t.Fatalf("realtime observe: %+v %v", obs, err)
+	}
+	staleSnap := market.Snapshot{Orders: nil, Version: "2", At: now.Add(time.Minute), Cached: true, Source: market.Scheduled}
+	if _, err := s.ObserveSnapshot(ctx, r, item, staleSnap, "chat", false); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Execution/priority fast path keeps queued notification even when Rule came from DB (with CreatedAt/Revision).
+	loaded, err := s.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loaded.Execution = "polling"
+	if err := s.ChangeRule(ctx, RuleChange{Rule: loaded}, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := s.Claim(ctx, "chat", now.Add(3*time.Minute))
+	if err != nil || n.ID == 0 {
+		t.Fatalf("notification lost across stale cached observe or execution fast path: %+v %v", n, err)
+	}
+	// 3. Complete with zero next time persists 0, not negative UnixMilli.
+	if err := s.Complete(ctx, n, "chat", "sent", 99, "", time.Time{}, time.Time{}, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var nextAttempt int64
+	if err := s.db.QueryRowContext(ctx, `SELECT next_attempt FROM notifications WHERE id=?`, n.ID).Scan(&nextAttempt); err != nil || nextAttempt != 0 {
+		t.Fatalf("next_attempt=%d err=%v", nextAttempt, err)
+	}
+	// 4. ObserveSnapshot with Revision==0 on paused rule returns ErrRuleChanged.
+	loaded.Revision++
+	loaded.Enabled = false
+	if err := s.ChangeRule(ctx, RuleChange{Rule: loaded}, now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	zeroRev := loaded
+	zeroRev.Revision = 0
+	if _, err := s.ObserveSnapshot(ctx, zeroRev, item, market.Snapshot{At: now.Add(5 * time.Minute), Source: market.Scheduled}, "chat", false); !errors.Is(err, ErrRuleChanged) {
+		t.Fatalf("paused rule with rev 0 accepted: %v", err)
+	}
+	// 5. SmartLow resets anomaly across !Sufficient outage.
+	smart := marketRule(domain.SmartLow)
+	smart.ID, smart.Revision = "smart-outage", 0
+	smart.Signal = domain.SignalPolicy{Days: 1, MinSamples: 4, CoverageHours: 1, Discount: 15, MinChange: 2, Percentile: 10}
+	if err := s.ChangeRule(ctx, RuleChange{Rule: smart}, now); err != nil {
+		t.Fatal(err)
+	}
+	smart.Revision = 1
+	for j := range 5 {
+		checkPrice(t, s, smart, now.Add(time.Duration(j)*30*time.Minute), 100, false)
+	}
+	checkPrice(t, s, smart, now.Add(150*time.Minute), 75, true)
+	if st, err := s.StrategyState(ctx, smart.ID); err != nil || st.Anomaly != 75 {
+		t.Fatalf("expected anomaly=75: %+v %v", st, err)
+	}
+	checkPrice(t, s, smart, now.Add(48*time.Hour), 75, false)
+	if st, err := s.StrategyState(ctx, smart.ID); err != nil || st.Sufficient || st.Anomaly != 0 {
+		t.Fatalf("anomaly retained across outage: %+v %v", st, err)
+	}
+	// 6. Pre-send cancelled digest does not block re-queuing for the same period.
+	key := BotKey{Bot: "123", User: 42, Chat: 42}
+	pref := DigestPreference{User: 42, Enabled: true, Cadence: "daily", Minute: 600, Zone: "UTC", Pool: "favorite"}
+	if err := s.QueueDigest(ctx, key, pref, "daily/2026-09-01", "first", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE digest_deliveries SET state='cancelled',error='schedule changed' WHERE period='daily/2026-09-01'`); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := s.DigestExists(ctx, key, "daily/2026-09-01"); err != nil || exists {
+		t.Fatalf("pre-send cancelled digest blocked period: exists=%v err=%v", exists, err)
+	}
+	if err := s.QueueDigest(ctx, key, pref, "daily/2026-09-01", "second", now.Add(time.Minute)); err != nil {
+		t.Fatalf("re-queue digest failed: %v", err)
+	}
+	// 7. Custom pools are exempt from 20-entry collection eviction.
+	for n := range 25 {
+		_, err := s.CommitUpdate(ctx, key.Bot, int64(n+1), BotAction{
+			Key:         key,
+			Collections: []CollectionChange{{Kind: "pools", Entry: "p" + strings.Repeat("x", 1) + string(rune('a'+n%26)) + string(rune('0'+n/26)), Body: "pool"}},
+		}, now.Add(time.Duration(n)*time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	pools, _, err := s.Collection(ctx, key, "pools", 0, 30)
+	if err != nil || len(pools) != 25 {
+		t.Fatalf("pools evicted: len=%d err=%v", len(pools), err)
+	}
+}

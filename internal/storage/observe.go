@@ -33,16 +33,28 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 				return err
 			}
 			hash := fmt.Sprintf("%x", sha256.Sum256(append(policyRaw, destination...)))
-			if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
-				WHERE rule_id=? AND state='queued' AND EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, at, r.ID, r.ID, hash); err != nil {
+			var changed bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules WHERE id=? AND policy<>? AND completed_at IS NULL AND removed=0)`, r.ID, hash).Scan(&changed); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `DELETE FROM order_state WHERE rule_id=? AND
-				EXISTS (SELECT 1 FROM rules WHERE id=? AND policy<>?)`, r.ID, r.ID, hash); err != nil {
-				return err
+			if changed {
+				if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
+					WHERE state IN ('queued','sending') AND state='queued' AND rule_id=?`, at, r.ID); err != nil {
+					return err
+				}
+				for _, table := range []string{"order_state", "low_watch_state", "strategy_state"} {
+					if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rule_id=?`, r.ID); err != nil {
+						return err
+					}
+				}
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO rules(id,config,policy,active,created_at) VALUES (?,?,?,?,?)
-				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active AND rules.completed_at IS NULL AND rules.removed=0`, r.ID, string(raw), hash, r.Enabled, at); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO rules(id,config,policy,active,low_since,created_at,strategy_since) VALUES (?,?,?,?,?,?,?)
+				ON CONFLICT(id) DO UPDATE SET config=excluded.config,policy=excluded.policy,active=excluded.active,
+				revision=CASE WHEN rules.policy<>excluded.policy THEN rules.revision+1 ELSE rules.revision END,
+				low_since=CASE WHEN rules.policy<>excluded.policy THEN excluded.low_since ELSE rules.low_since END,
+				strategy_since=CASE WHEN rules.policy<>excluded.policy THEN excluded.strategy_since ELSE rules.strategy_since END
+				WHERE rules.completed_at IS NULL AND rules.removed=0`,
+				r.ID, string(raw), hash, r.Enabled, lowSince(r, now), at, at); err != nil {
 				return err
 			}
 		}
@@ -53,9 +65,10 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 		if _, err := tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE outcome='running'`, at); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE EXISTS
-			(SELECT 1 FROM notifications n JOIN rules r ON r.id=n.rule_id WHERE r.active=0 AND n.state='queued' AND n.attempts=0
-			AND n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id)`); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE (rule_id,order_id) IN (
+			SELECT n.rule_id,n.order_id FROM notifications n LEFT JOIN rules r ON r.id=n.rule_id
+			WHERE n.state='queued' AND n.attempts=0 AND n.rule_id IS NOT NULL AND n.order_id IS NOT NULL
+			AND (n.destination<>? OR r.active=0))`, destination); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state='queued' AND
@@ -88,15 +101,13 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 	buy, sell := r.BestListings(orders)
 	err := s.transaction(ctx, func(tx *sql.Tx) error {
 		var since, strategySince int64
-		if r.Revision != 0 || r.WatchMode() == domain.NewLow || r.WatchMode().Intelligent() {
-			var current int64
-			err := tx.QueryRowContext(ctx, `SELECT revision,low_since,strategy_since FROM rules WHERE id=? AND active=1 AND removed=0`, r.ID).Scan(&current, &since, &strategySince)
-			if errors.Is(err, sql.ErrNoRows) || err == nil && current != max(r.Revision, 1) {
-				return ErrRuleChanged
-			}
-			if err != nil {
-				return err
-			}
+		var current int64
+		err := tx.QueryRowContext(ctx, `SELECT revision,low_since,strategy_since FROM rules WHERE id=? AND active=1 AND removed=0`, r.ID).Scan(&current, &since, &strategySince)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && (r.Revision != 0 || r.WatchMode() == domain.NewLow || r.WatchMode().Intelligent()) && current != max(r.Revision, 1) {
+			return ErrRuleChanged
+		}
+		if err != nil {
+			return err
 		}
 		early := sample.Confirmation.IsEarly()
 		if early {
@@ -108,19 +119,22 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 				return ErrRuleChanged
 			}
 		}
-		if early || !sample.Cached && sample.ObservationSource() == market.Scheduled {
+		recordObservation := func() error {
+			if !early && (sample.Cached || sample.ObservationSource() != market.Scheduled) {
+				return nil
+			}
 			var scheduledAt, eventAt any
 			if early {
 				eventAt = collected.UnixMilli()
 			} else {
 				scheduledAt = collected.UnixMilli()
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO rule_observations(rule_id,scheduled_at,event_at)
+			_, err := tx.ExecContext(ctx, `INSERT INTO rule_observations(rule_id,scheduled_at,event_at)
 				VALUES(?,?,?) ON CONFLICT(rule_id) DO UPDATE SET
-				scheduled_at=COALESCE(excluded.scheduled_at,scheduled_at),event_at=COALESCE(excluded.event_at,event_at)`,
-				r.ID, scheduledAt, eventAt); err != nil {
-				return err
-			}
+				scheduled_at=CASE WHEN excluded.scheduled_at IS NULL THEN scheduled_at WHEN scheduled_at IS NULL THEN excluded.scheduled_at ELSE max(scheduled_at,excluded.scheduled_at) END,
+				event_at=CASE WHEN excluded.event_at IS NULL THEN event_at WHEN event_at IS NULL THEN excluded.event_at ELSE max(event_at,excluded.event_at) END`,
+				r.ID, scheduledAt, eventAt)
+			return err
 		}
 		if r.WatchMode().Intelligent() {
 			if sample.Cached {
@@ -130,8 +144,14 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 			if r.Side == "buy" {
 				best = buy
 			}
-			if err := observeStrategy(ctx, tx, r, item, sample, best, strategySince, destination, dry, &result); err != nil {
+			observed, err := observeStrategy(ctx, tx, r, item, sample, best, strategySince, destination, dry, &result)
+			if err != nil {
 				return err
+			}
+			if observed {
+				if err := recordObservation(); err != nil {
+					return err
+				}
 			}
 			if result.Event {
 				if err := saveEventSource(ctx, tx, r.ID, sample); err != nil {
@@ -152,19 +172,29 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 		if err != nil {
 			return err
 		}
+		var observed bool
 		if r.WatchMode() == domain.NewLow {
-			if err := observeNewLow(ctx, tx, r, item, sample, since, destination, dry, &result); err != nil {
+			observed, err = observeNewLow(ctx, tx, r, item, sample, since, destination, dry, &result)
+			if err != nil {
 				return err
 			}
-		} else if err := observeThreshold(ctx, tx, r, item, sample, destination, dry, &result); err != nil {
-			return err
+		} else {
+			observed, err = observeThreshold(ctx, tx, r, item, sample, destination, dry, &result)
+			if err != nil {
+				return err
+			}
+		}
+		if observed {
+			if err := recordObservation(); err != nil {
+				return err
+			}
 		}
 		if result.NewLow || result.Queued > 0 || len(result.Preview) > 0 {
 			if err := saveEventSource(ctx, tx, r.ID, sample); err != nil {
 				return err
 			}
 		}
-		if early {
+		if early || !observed {
 			return nil
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO listing_snapshots
@@ -178,15 +208,25 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 }
 
 func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,
-	destination string, dry bool, result *Observation) error {
+	destination string, dry bool, result *Observation) (bool, error) {
 	collected, orders := sample.At, sample.Orders
 	at := collected.UnixMilli()
+	var latest int64
+	if err := tx.QueryRowContext(ctx, `SELECT max(
+		COALESCE((SELECT max(last_seen) FROM order_state WHERE rule_id=?1),0),
+		COALESCE((SELECT max(collected_at) FROM listing_snapshots WHERE rule_id=?1),0),
+		COALESCE((SELECT max(COALESCE(scheduled_at,0),COALESCE(event_at,0)) FROM rule_observations WHERE rule_id=?1),0))`, r.ID).Scan(&latest); err != nil {
+		return false, err
+	}
+	if at < latest || (sample.Cached && at <= latest) {
+		return false, nil
+	}
 	expires := collected.Add(min(2*r.Interval, 30*time.Minute)).UnixMilli()
 	available := 0
 	if destination != "" {
 		var queued int
 		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM notifications WHERE state IN ('queued','sending') AND low_event_id IS NULL`).Scan(&queued); err != nil {
-			return err
+			return false, err
 		}
 		available = min(20, max(0, 1000-queued))
 	}
@@ -204,7 +244,7 @@ func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domai
 		}
 		change, err := observeOrder(ctx, tx, r, item, o, sample, expires, destination, available, dry && len(result.Preview) < 20)
 		if err != nil {
-			return err
+			return false, err
 		}
 		result.NewOrders += change.NewOrders
 		result.PriceChanges += change.PriceChanges
@@ -213,20 +253,21 @@ func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domai
 		available -= change.Queued
 		result.Preview = append(result.Preview, change.Preview...)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND last_seen<>? AND EXISTS
-			(SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-			AND n.state='queued' AND n.attempts=0)`, r.ID, at); err != nil {
-		return err
+	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND last_seen<>? AND (rule_id,order_id) IN (
+			SELECT rule_id,order_id FROM notifications
+			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id IS NOT NULL AND attempts=0)`, r.ID, at, r.ID); err != nil {
+		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued'
+	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
+			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id IS NOT NULL
 			AND EXISTS (SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id AND s.last_seen<>?)`,
 		at, r.ID, at); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET present=0 WHERE rule_id=? AND present=1 AND last_seen<>?`, r.ID, at); err != nil {
-		return err
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, o domain.Order, sample market.Snapshot, expires int64, destination string, available int, dry bool) (Observation, error) {
@@ -254,13 +295,13 @@ func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.It
 	handled := previous.handled && matches && previous.qualifying && !changed
 	if previous.qualifying && (!matches || changed) {
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
-			WHERE rule_id=? AND order_id=? AND state='queued'`, at, r.ID, o.ID); err != nil {
+			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id=?`, at, r.ID, o.ID); err != nil {
 			return result, err
 		}
 	}
 	if matches && handled {
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET expires_at=?,text=CASE WHEN observation_source IN ('realtime','reconciliation') THEN text ELSE ? END
-			WHERE rule_id=? AND order_id=? AND state='queued'`, expires, domain.Notification(item, r, o, collected), r.ID, o.ID); err != nil {
+			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id=?`, expires, domain.Notification(item, r, o, collected), r.ID, o.ID); err != nil {
 			return result, err
 		}
 	}

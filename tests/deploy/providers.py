@@ -13,6 +13,7 @@ root = Path(sys.argv[1])
 item = {
     "id": "acceptance-item",
     "slug": "rolling_guard",
+    "maxRank": 10,
     "i18n": {"en": {"name": "Rolling Guard"}, "zh-hans": {"name": "翻滚防护"}},
 }
 order = {
@@ -54,6 +55,8 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self):
         self.record_request()
         method = urlsplit(self.path).path.rsplit("/", 1)[-1]
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        trade_fixture = root / "trade-fixture"
         routes = {
             "getMe": {"id": 987654321, "is_bot": True, "username": "acceptance_fixture_bot"},
             "getChat": {"id": 42},
@@ -61,15 +64,28 @@ class Provider(BaseHTTPRequestHandler):
             "getUpdates": [],
             "setMyCommands": True,
             "sendMessage": {"message_id": 20000},
+            "editMessageText": True,
+            "editMessageReplyMarkup": True,
+            "answerCallbackQuery": True,
         }
         if method not in routes:
             self.reply(404, {})
         else:
             if method == "getUpdates":
-                time.sleep(1)
-            if method == "sendMessage":
+                try:
+                    updates = json.loads((trade_fixture / "updates.json").read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    updates = []
+                routes[method] = [update for update in updates if update["update_id"] >= payload["offset"]]
+                if not routes[method]:
+                    time.sleep(1)
+            if method == "sendMessage" and not trade_fixture.is_dir():
                 with (root / "sent").open("a", encoding="utf-8") as log:
                     log.write("sendMessage\n")
+            if method in ("sendMessage", "editMessageText", "editMessageReplyMarkup") and trade_fixture.is_dir():
+                message_id = payload.get("message_id", routes["sendMessage"]["message_id"])
+                with (trade_fixture / "views.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps({"message_id": message_id, "keyboard": payload.get("reply_markup", {})}, ensure_ascii=False) + "\n")
             self.reply(200, {"ok": True, "result": routes[method]})
 
     def record_request(self):

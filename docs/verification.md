@@ -136,3 +136,88 @@ go test -mod=readonly -race -count=1 -timeout=3m ./...
 | 引擎、实时与存储回归 | 新增回归用例覆盖：第三方极端异常挂单单条跳过、智能规则不被缓存巡检饿死、实时合并续期 `CandidateTTL`、队列满优先淘汰 `Reconciliation`、`NewHigh` 兼容 `perTrade=0`、更换目标清理孤儿通知、`Prune` 清理过期 `low_price_events`、`Signal` 参数修改重置 `strategy_state`、`RealtimeProfile` 兼容 `>= 1e6` 浮点基准 |
 | 部署脚本检查 | `bash -n deploy/install.sh` 通过；实测验证便携 `major:minor` 设备号解析、FD 8/9 关闭语法以及 `install_first` 拒绝相对 `database.path` |
 | 未覆盖边界 | 本次本地验证未在真实 root + systemd 虚拟机执行 `deploy/install.sh` 端到端安装/升级/回滚，亦未对接真实外部 API/Telegram 端点（交由 CI 虚拟机矩阵与发布流程验收） |
+
+## v0.6.0 · Advanced Market Analytics & Trading Intelligence
+
+### 基线与本地验证
+
+2026-12-09 核对工作树。`main` 与正式 `v0.5.5` 标签都指向 `1c4060c17bd8bf97ba2149a8855df46f444f8583`，Schema 6。下载正式 Release 两个架构的归档，校验发行清单以及每个归档。本次在 `tests/deploy/baselines.tsv` 固定这三个 SHA256。Schema 1–6 迁移保持发布版本，v0.6.0 追加 Schema 7。 [v0.5.5 正式发行](https://github.com/eurekaevan/FormaWatch/releases/tag/v0.5.5)
+
+| 门槛 | 开发工作树实测结果 |
+| --- | --- |
+| 依赖及静态检查 | `go mod verify`、`go vet -mod=readonly ./...`、golangci-lint、`actionlint`、`goreleaser check`、部署脚本 Bash 语法、`git diff --check` 通过 |
+| 单元、集成与竞态 | `go test -mod=readonly -race -count=1 -timeout=3m ./...` 通过 |
+| 可比序列和评分 | 配置及采集来源隔离、交易包装、缓存和事件采样排除、缺失一侧和负价差、覆盖及缺口、过期、部分评分、双侧方向和结果确定性 |
+| 挂牌回放 | 五策略、严格排除当前点、暖机、乱序/重复时间、冷却/迟滞、区间扩大后的信号一致、右端观察不足、取消/超时、数据与参数上限。Telegram 参数选择在确认前不改规则、不入价格预警队列 |
+| 账本 | 标准 20/15 p 购入、32/18 p 出售例子，FIFO 部分出售的数量与成本守恒，补录、修订、撤销、未知成本、异用户隔离、库存不足、并发幂等、原子完成、事件关联、重启、清理和 CSV 防公式注入 |
+| 筛选与简报 | 用户商品池隔离、最低分过滤、缺样显示未知、本地筛选网络计数为零、空闲刷新共享按次限流、取消、同周期去重、时区日期和 DST 重复时钟、关闭状态、价格队列优先、发送失败与重启不确定状态 |
+
+### 本地性能
+
+Fedora Linux AMD64，Intel Core Ultra 9 185H，Go 1.27.4。命令 `go test -mod=readonly -run '^$' -bench 'Benchmark(Replay90Days|LedgerReadAndRebuild|ReadSeries90Days|LocalScreener|RealtimeUnrelatedEvents)' -benchmem -benchtime=350ms -p 1 ./internal/domain ./internal/storage ./internal/bot ./internal/scheduler`。回放基准输入有 90 天评估与 30 天预热。筛选使用每个变体 170 个周期样本与一个持久化确认价。数据按测试确定性生成，数值只描述本机该次运行。整个命令含构建及夹具约 14.33 秒墙钟、18.08 秒用户态 CPU、2.05 秒内核态 CPU，`time` 报告的进程峰值 RSS 为 231,388 KiB。
+
+| 负载 | 每次耗时 | Go 分配 |
+| --- | ---: | ---: |
+| 90 天回放，4 组 Smart Low，7 天滚动窗 | 428 ms | 2.73 MB |
+| 90 天回放，4 组 Smart Low，30 天滚动窗 | 1.39 s | 2.79 MB |
+| 90 天现有 SQLite 序列读取 | 193 ms | 1.19 MB |
+| 账本查询和明细重建，10 / 100 / 1,000 条 | 0.228 / 1.34 / 11.4 ms | 31.4 / 273 / 2,793 KB |
+| 本地筛选，10 / 100 个变体 | 14.8 / 153.5 ms | 0.498 / 4.94 MB |
+| 1 / 10 / 100 条规则时无关实时事件过滤 | 64.9 / 56.5 / 72.2 ns | 0 B |
+
+现有 90 天读取夹具在测量时约 18.6 MB 主文件与 18.8 MB WAL。基准未对长期运行规模、生产 VPS 资源、外部限流响应或并发下通知延迟作数量承诺。真实 systemd 故障与恢复验证独立于上表。
+
+### 新增文件与数据类型
+
+| 文件 | 用途 |
+| --- | --- |
+| `internal/domain/opportunity.go` | `QualityGrade`、`DataQuality` 记录历史覆盖与来源，`PriceLevel`、`DepthSide`、`MarketDepth` 共享可见盘口计算，`ScoreComponent`、`Opportunity` 保留权重、分项及评分有效性。 |
+| `internal/domain/replay.go` | `ReplayOptions` 保存可复现参数，`ReplaySignal` 记录带基准的触发与后续挂牌观察，`ReplayResult` 保存单参数组合的指标。 |
+| `internal/domain/ledger.go` | `PositionItem` 隔离实际库存标的，`TradeKind`、`Trade` 表达确认及更正，`Allocation`、`Realization`、`Position`、`Ledger` 保留可重建的 FIFO 成本分配、收益与持仓。 |
+| `internal/storage/ledger.go` | `TradeChange` 在同一 SQLite 事务处理交易和可选的规则完成。 |
+| `internal/storage/digest.go` | `DigestPreference` 表达用户时区、商品池与发送修订，存储方法按周期去重并持久化实际投递。 |
+| `internal/storage/migrations/007_trading_intelligence.sql` | 追加账本、修订、简报与来源关联，迁移已有收藏表并保留已有记录。 |
+| `internal/bot/advanced_analysis.go` | 商品评分、监控回放、参数确认、回放图表和 CSV 的 Telegram 页面。 |
+| `internal/bot/ledger.go` | 成交确认、更正、持仓和账本导出页面，`positionValue` 独立承载两侧参考报价。 |
+| `internal/bot/screener.go` | `screenFilter` 保存筛选条件，`screenRow` 携带报价分数与变化，用于用户商品池和本地筛选。 |
+| `internal/bot/digest.go` | 根据当地日历生成手动或定期简报，定期任务只读取所选本地范围。 |
+| `internal/domain/advanced_test.go` | 验证评分、前视隔离、FIFO 守恒及回放基准。 |
+| `internal/storage/trading_test.go` | 验证存储隔离、事务、更正与简报状态，并测量账本重建。 |
+| `tests/deploy/schema6-fixture.sql` | 给正式 v0.5.5 建立含实时、策略和采样来源状态的升级夹具。 |
+| `docs/analytics.md`、`docs/trading.md` | 分别定义评分、回放、筛选口径，以及可核对的成本与恢复语义。 |
+
+原文件中增加 `ReferenceQuote` 表达最新成功响应及空价，`CallbackBinding` 将预警来源绑定到原修订，`runningQuote` 保存用户任务的当前取消句柄，`idleRequest` 标记共享市场客户端的空闲预算请求。`waitObserved` 仅用于测试确定地观察已合并请求。FIFO 内部批次与持仓计算结构均由账本原始记录重建。没有新增外部依赖或公共接口层。
+
+### 发行归档与 systemd 验证
+
+最终本地候选构建时间为 `2026-12-09T12:15:15Z`。归档的 `worktree-` 构建标识引用本地源码清单，SHA256 为 `e98b6570dda944b696c48304db106b4501965ffc02d488089aceacc90fab0700`。`checksums.txt` SHA256 为 `bb382e4fd405648993a831d89bb8c2ecf2b45fdd353df88af833361caca5713f`。归档保存在 `dist/v0.6.0/`，实测日志和源码清单保存在 `dist/v0.6.0-evidence/`。验证报告在归档构建后补齐。
+
+| 归档 | SHA256 |
+| --- | --- |
+| `formawatch_0.6.0_linux_amd64.tar.gz` | `57ed95be4f3044b970a03ded847f693321e36d53e7de52346121bda1a85de8bd` |
+| `formawatch_0.6.0_linux_arm64.tar.gz` | `605426502fdc761634f45168dbe3aa80cd85dce4207bf463a5e483349587c429` |
+
+部署来宾运行 Debian 12 systemd 252，AMD64 和 ARM64 均由 QEMU 执行。Market REST、WebSocket 与 Telegram 使用来宾内的受控 TLS 服务。较早一次临时来宾中的跨版本、回滚及简报结果用于排查，下面的发布验收只记录最终归档的结果。
+
+同一批归档通过双架构的 SHA256、包内容、ELF 架构、静态链接、版本及配置检查，两侧均在对应架构的 Linux 进程中运行候选程序。开发工作树通过全量竞态测试。 [AMD64 归档日志](../dist/v0.6.0-evidence/amd64-release-smoke.log) · [ARM64 归档日志](../dist/v0.6.0-evidence/arm64-release-smoke.log) · [竞态测试日志](../dist/v0.6.0-evidence/go-race.log)
+
+AMD64 全新安装和重复安装通过。测试同时核对了简报默认关闭、维护门控持有时服务可报告本地 READY、简报在门控解除后投递一次，以及服务重启时同周期保持一份投递。 [全新安装日志](../dist/v0.6.0-evidence/amd64-fresh.log)
+
+v0.5.5 的两条正式基线都在正常升级中验证了未 checkpoint 的 WAL，并检查了旧数据库、凭据、用户偏好、收藏和规则状态。两侧均通过受控 Telegram 确认一个 2 件、41 p 的实际交易，重复提交只保留一笔，手动回滚后从独立的 Schema 7 快照读回该笔交易且 `integrity_check` 为 `ok`。恢复的旧安装保持 Schema 6。
+
+并行 QEMU 运行的单活跃规则夹具中，AMD64 的升级总耗时 45.1 秒、停机至就绪 14.6 秒，读取到 19,820 KiB RSS。ARM64 的升级总耗时 50.3 秒、停机至就绪 20.3 秒，读取到 20,416 KiB RSS。两侧数据库主文件为 212,992 字节，测量时 WAL 为 181,312 字节。该测量覆盖本地 systemd 就绪及受控数据路径。
+
+| 真实 systemd 场景 | 最终候选结果 |
+| --- | --- |
+| v0.5.5 AMD64 → v0.6.0 | A–J 通过，含真实交易确认、手动回滚及新版账本快照。 [日志](../dist/v0.6.0-evidence/amd64-v055.log) |
+| v0.5.5 ARM64 → v0.6.0 | A–J 通过，含真实交易确认、手动回滚及新版账本快照。 [日志](../dist/v0.6.0-evidence/arm64-v055.log) |
+| v0.4.0 AMD64 → v0.6.0 | A–J 通过。 [日志](../dist/v0.6.0-evidence/amd64-v040.log) |
+| v0.4.0 ARM64 → v0.6.0 | A–J 通过。 [日志](../dist/v0.6.0-evidence/arm64-v040.log) |
+| v0.3.0 AMD64 → v0.6.0 | A–J 通过，覆盖 Schema 4–7 连续迁移。 [日志](../dist/v0.6.0-evidence/amd64-v030.log) |
+| v0.6.0 AMD64 全新安装和重复安装 | 通过，默认关闭简报、维护门控和简报重启去重验证通过。 [日志](../dist/v0.6.0-evidence/amd64-fresh.log) |
+
+A–J 同时覆盖预检保护、迁移和 READY 后失败自动回滚、两处 SIGKILL 恢复、市场及 Telegram 降级、WebSocket 不可用时继续 REST 采样、同版本重装不替换进程，以及保留原有停用和停止状态。
+
+ARM64 Go 测试的 10 个套件在并行来宾运行中通过。WebSocket 套件的 `TestUnsafeHandshakes/untrusted_TLS_certificate` 首轮先触发连接超时。其他来宾退出后，在独立 ARM64 来宾用相同测试二进制重跑整个 WebSocket 套件，通过了证书分类和其余用例。两次运行都保留日志。 [ARM64 首轮日志](../dist/v0.6.0-evidence/arm64-go-tests.log) · [WebSocket 隔离复测](../dist/v0.6.0-evidence/arm64-ws-retry.log)
+
+正式发布、托管 GitHub Actions、真实 Telegram Bot、线上 Warframe Market 和生产 VPS 验收仍未执行。这里的 Linux ARM64 执行环境为 QEMU 来宾，未测量物理 ARM64 VPS 的资源或网络性能。

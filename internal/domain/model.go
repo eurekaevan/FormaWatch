@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 type Item struct {
@@ -83,7 +84,7 @@ func (r Rule) Lifecycle() string {
 }
 
 func (r Rule) ComparableTo(other Rule) bool {
-	return r.Slug == other.Slug && r.Side == other.Side && r.Source == other.Source &&
+	return r.Slug == other.Slug && r.Side == other.Side && r.Query().Source == other.Query().Source &&
 		r.Platform == other.Platform && r.Crossplay == other.Crossplay && r.Status == other.Status &&
 		r.MinQuantity == other.MinQuantity && r.Subtype == other.Subtype && r.TradeUnit() == other.TradeUnit() &&
 		sameAttribute(r.Rank, other.Rank) && sameAttribute(r.Charges, other.Charges) &&
@@ -92,7 +93,7 @@ func (r Rule) ComparableTo(other Rule) bool {
 
 func (r Rule) EquivalentTo(other Rule) bool {
 	return r.ComparableTo(other) && r.WatchMode() == other.WatchMode() &&
-		(r.WatchMode() == NewLow || r.Target == other.Target) &&
+		(r.WatchMode() != Threshold || r.Target == other.Target) &&
 		(!r.WatchMode().Intelligent() || r.TradeUnit() == other.TradeUnit() && r.SignalSettings() == other.SignalSettings())
 }
 
@@ -118,8 +119,10 @@ func (r Rule) HasExtraVariant() bool {
 }
 
 func (r Rule) Eligible(o Order) bool {
-	if r.WatchMode() == NewLow && (o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 ||
-		o.ID == "" || o.User.Name == "" || o.User.Status == "" || (o.Side != "sell" && o.Side != "buy")) {
+	if o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 {
+		return false
+	}
+	if r.WatchMode() == NewLow && (o.ID == "" || o.User.Name == "" || o.User.Status == "" || (o.Side != "sell" && o.Side != "buy")) {
 		return false
 	}
 	matches := func(want, actual *int) bool { return want == nil || actual != nil && *want == *actual }
@@ -166,9 +169,10 @@ func Summarize(r Rule, orders []Order) Quote {
 		if !r.Eligible(o) {
 			continue
 		}
-		if o.Side == "buy" {
+		switch o.Side {
+		case "buy":
 			buy = append(buy, o.Platinum)
-		} else {
+		case "sell":
 			sell = append(sell, o.Platinum)
 		}
 	}
@@ -193,8 +197,14 @@ func priceStats(prices []int) Stats {
 
 // TradeCommand formats a single game whisper for a validated listing.
 func TradeCommand(name string, o Order) string {
-	if o.User.Name == "" || strings.ContainsAny(o.User.Name, " \t\r\n") || strings.HasPrefix(o.User.Name, "/") {
+	if o.User.Name == "" || len(o.User.Name) > 100 || strings.HasPrefix(o.User.Name, "/") ||
+		o.Platinum <= 0 || (o.Side != "buy" && o.Side != "sell") {
 		return ""
+	}
+	for _, r := range o.User.Name {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return ""
+		}
 	}
 	verb := "buy"
 	if o.Side == "buy" {

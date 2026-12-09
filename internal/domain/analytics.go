@@ -25,7 +25,7 @@ func (r Rule) SeriesKey(side string) string {
 func (r Rule) TradeUnit() int { return max(r.PerTrade, 1) }
 
 func (r Rule) SeriesOrder(o Order) bool {
-	return o.Platinum > 0 && r.Eligible(o) && max(o.PerTrade, 1) == r.TradeUnit() &&
+	return o.Platinum > 0 && o.Quantity >= r.TradeUnit() && r.Eligible(o) && max(o.PerTrade, 1) == r.TradeUnit() &&
 		sameAttribute(r.Rank, o.Rank) && sameAttribute(r.Charges, o.Charges) &&
 		sameAttribute(r.AmberStars, o.AmberStars) && sameAttribute(r.CyanStars, o.CyanStars) &&
 		r.Subtype == o.Subtype

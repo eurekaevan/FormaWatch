@@ -61,6 +61,7 @@ type Realtime struct {
 	pause    func() time.Duration
 	wake     chan struct{}
 
+	profileMu     sync.Mutex
 	mu            sync.Mutex
 	enabled       bool
 	index         map[watchKey][]watchProfile
@@ -138,8 +139,10 @@ func (rt *Realtime) reload(ctx context.Context, rules []domain.Rule) error {
 	if rt == nil {
 		return nil
 	}
+	rt.profileMu.Lock()
 	enabled, err := rt.store.RealtimeEnabled(ctx)
 	if err != nil {
+		rt.profileMu.Unlock()
 		return err
 	}
 	profiles := make(map[string]watchProfile)
@@ -151,6 +154,7 @@ func (rt *Realtime) reload(ctx context.Context, rules []domain.Rule) error {
 			}
 			item, baseline, err := rt.store.RealtimeProfile(ctx, rule)
 			if err != nil {
+				rt.profileMu.Unlock()
 				return err
 			}
 			profiles[rule.ID] = watchProfile{rule, item, baseline}
@@ -161,13 +165,18 @@ func (rt *Realtime) reload(ctx context.Context, rules []domain.Rule) error {
 	rt.enabled, rt.profiles = enabled, profiles
 	rt.reindex()
 	for query, batch := range rt.pending {
+		priority := 0
 		for id, revision := range batch.rules {
 			if p, ok := profiles[id]; !ok || p.rule.Revision != revision {
 				delete(batch.rules, id)
+			} else {
+				priority = max(priority, p.rule.Priority)
 			}
 		}
 		if len(batch.rules) == 0 {
 			delete(rt.pending, query)
+		} else {
+			batch.priority = priority
 		}
 	}
 	for id, preview := range rt.opportunities {
@@ -181,6 +190,7 @@ func (rt *Realtime) reload(ctx context.Context, rules []domain.Rule) error {
 		}
 	}
 	rt.mu.Unlock()
+	rt.profileMu.Unlock()
 	rt.Socket.SetSubscriptions(scopes)
 	return nil
 }
@@ -189,6 +199,8 @@ func (rt *Realtime) updateProfiles(ctx context.Context, rules []domain.Rule) {
 	if rt == nil {
 		return
 	}
+	rt.profileMu.Lock()
+	defer rt.profileMu.Unlock()
 	for _, rule := range rules {
 		if rule.ExecutionMode() != "hybrid" || !rule.SupportsRealtime() {
 			continue
@@ -224,7 +236,11 @@ func (p watchProfile) matches(event ws.Event) bool {
 	r := p.rule
 	if event.User.Platform != "" {
 		same := event.User.Platform == r.Platform
-		if !same && (!r.Crossplay || event.User.Platform == "switch" || event.User.Crossplay != nil && !*event.User.Crossplay) {
+		crossplay := r.Crossplay && r.Platform != "switch"
+		if !same && (!crossplay || event.User.Platform == "switch" || event.User.Crossplay != nil && !*event.User.Crossplay) {
+			return false
+		}
+		if event.User.Crossplay != nil && *event.User.Crossplay != crossplay {
 			return false
 		}
 	}
@@ -282,17 +298,35 @@ func (rt *Realtime) ingest(event ws.Event) {
 	}
 	rt.ring[rt.cursor], rt.seen[key] = seenEvent{key, event.Received}, event.Received
 	rt.cursor = (rt.cursor + 1) % len(rt.ring)
-	queuedQueries := make(map[domain.Query]bool)
+	queryOutcome := make(map[domain.Query]bool)
+	anyQueued := false
 	for _, rule := range matched {
-		rt.opportunities[rule.ID] = Opportunity{event.Platinum, event.Received.Add(rt.settings.CandidateTTL.Duration), rule.Revision}
 		query := rule.Query()
-		if rt.pending[query] != nil && !queuedQueries[query] {
+		if queued, seen := queryOutcome[query]; seen && !queued {
+			continue
+		}
+		alreadyHad := rt.pending[query] != nil
+		_, seenQuery := queryOutcome[query]
+		if alreadyHad && !seenQuery {
 			rt.stats.Coalesced++
 		}
-		rt.enqueue(rule, event.Received, event.ID)
-		queuedQueries[query] = true
+		queued := rt.enqueueOrder(rule, event.Received, event.ID, !seenQuery)
+		queryOutcome[query] = queued
+		if queued {
+			anyQueued = true
+			expires := event.Received.Add(rt.settings.CandidateTTL.Duration)
+			prev, ok := rt.opportunities[rule.ID]
+			better := !ok || prev.revision != rule.Revision || !event.Received.Before(prev.Expires) ||
+				rule.Side == "sell" && event.Platinum <= prev.Price ||
+				rule.Side == "buy" && event.Platinum >= prev.Price
+			if better {
+				rt.opportunities[rule.ID] = Opportunity{event.Platinum, expires, rule.Revision}
+			}
+		}
 	}
-	rt.signal()
+	if anyQueued {
+		rt.signal()
+	}
 }
 
 // A reconnect can leave a coverage gap. The same queue and budget meter
@@ -327,6 +361,10 @@ func (rt *Realtime) signal() {
 }
 
 func (rt *Realtime) enqueue(rule domain.Rule, received time.Time, id string) {
+	rt.enqueueOrder(rule, received, id, true)
+}
+
+func (rt *Realtime) enqueueOrder(rule domain.Rule, received time.Time, id string, recordOrderID bool) bool {
 	query := rule.Query()
 	batch := rt.pending[query]
 	if batch == nil {
@@ -352,7 +390,7 @@ func (rt *Realtime) enqueue(rule domain.Rule, received time.Time, id string) {
 			}
 			if !evicted {
 				rt.stats.Dropped++
-				return
+				return false
 			}
 		}
 		batch = &pendingRefresh{Confirmation: market.Confirmation{Source: market.Reconciliation, Received: received, OrderIDs: make(map[string]struct{})},
@@ -365,17 +403,24 @@ func (rt *Realtime) enqueue(rule domain.Rule, received time.Time, id string) {
 		if extended := received.Add(rt.settings.CandidateTTL.Duration); extended.After(batch.expires) {
 			batch.expires = extended
 		}
-		if len(batch.OrderIDs) < 16 {
-			batch.OrderIDs[id] = struct{}{}
-		} else if _, exists := batch.OrderIDs[id]; !exists {
-			rt.stats.Dropped++
+		if recordOrderID {
+			if len(batch.OrderIDs) < 16 {
+				batch.OrderIDs[id] = struct{}{}
+			} else if _, exists := batch.OrderIDs[id]; !exists {
+				rt.stats.Dropped++
+			}
 		}
 	}
 	batch.rules[rule.ID] = rule.Revision
 	batch.priority = max(batch.priority, rule.Priority)
+	return true
 }
 
 func (rt *Realtime) next(now time.Time, active map[domain.Query]running) (domain.Query, *pendingRefresh, time.Time) {
+	return rt.nextFor(now, active, nil)
+}
+
+func (rt *Realtime) nextFor(now time.Time, active map[domain.Query]running, jobs map[string]*scheduled) (domain.Query, *pendingRefresh, time.Time) {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	var selected domain.Query
@@ -392,6 +437,19 @@ func (rt *Realtime) next(now time.Time, active map[domain.Query]running) (domain
 			delete(rt.pending, query)
 			continue
 		}
+		if jobs != nil {
+			hasJob := false
+			for id, revision := range p.rules {
+				if job := jobs[id]; job != nil && job.rule.Revision == revision {
+					hasJob = true
+					break
+				}
+			}
+			if !hasJob {
+				delete(rt.pending, query)
+				continue
+			}
+		}
 		due := p.due
 		if last := rt.last[query]; !last.IsZero() && last.Add(rt.settings.MinimumInterval.Duration).After(due) {
 			due = last.Add(rt.settings.MinimumInterval.Duration)
@@ -399,7 +457,7 @@ func (rt *Realtime) next(now time.Time, active map[domain.Query]running) (domain
 		if budgetAt.After(due) {
 			due = budgetAt
 		}
-		if pause := rt.pause(); pause > 0 {
+		if pause := rt.pause(); pause > 0 && now.Add(pause).After(due) {
 			due = now.Add(pause)
 		}
 		if p.expires.Before(due) {

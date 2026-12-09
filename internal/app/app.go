@@ -132,11 +132,14 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		return fmt.Errorf("initialize notification outbox: %w", err)
 	}
 	if controller != nil {
-		unlockBot, err := bot.LockConsumer(sender.BotID())
+		unlockBot, err := bot.LockConsumer(sender.LockKey())
 		if err != nil {
 			return errors.New("telegram consumer lock unavailable")
 		}
 		defer unlockBot()
+		if err := store.RecoverDigests(ctx, sender.BotID(), time.Now()); err != nil {
+			return fmt.Errorf("recover digest delivery state: %w", err)
+		}
 		if _, _, err := store.Offset(ctx, sender.BotID()); err != nil {
 			return fmt.Errorf("initialize Telegram offset: %w", err)
 		}
@@ -167,6 +170,7 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		if controller != nil {
 			wg.Go(func() { controller.Run(bg) })
 			wg.Go(func() { controller.CatalogLoop(bg) })
+			wg.Go(func() { controller.DigestLoop(bg) })
 		}
 		if sender != nil {
 			wg.Go(func() {
@@ -240,24 +244,50 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 	client := httpx.NewClient(s.Config.HTTP)
 	defer client.CloseIdleConnections()
 	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)
-	store, dbErr := storage.Open(ctx, s.Config.Database.Path)
-	if dbErr == nil {
-		defer func() { _ = store.Close() }()
-		until, err := store.PausedUntil(ctx)
+	var dbErr error
+	until, exists, err := storage.ReadOnlyPausedUntil(ctx, s.Config.Database.Path)
+	if err != nil {
 		dbErr = err
-		if err == nil {
+	} else if exists {
+		if _, checkErr := storage.CheckDatabase(ctx, s.Config.Database.Path); checkErr != nil {
+			dbErr = checkErr
+		} else {
 			marketClient.RestorePause(until)
-			s.Log.Info("sqlite_ok", "journal_mode", "wal")
+			s.Log.Info("sqlite_ok", "mode", "read_only")
+		}
+	} else if s.DryRun {
+		s.Log.Info("sqlite_skipped", "reason", "not_initialized")
+	} else {
+		unlock, lockErr := storage.LockWriter(s.Config.Database.Path)
+		if lockErr != nil {
+			dbErr = lockErr
+		} else {
+			defer unlock()
+			store, openErr := storage.Open(ctx, s.Config.Database.Path)
+			if openErr != nil {
+				dbErr = openErr
+			} else {
+				defer func() { _ = store.Close() }()
+				s.Log.Info("sqlite_ok", "journal_mode", "wal")
+			}
 		}
 	}
-	if stored, exists, err := storage.PreviewRules(ctx, s.Config.Database.Path); err == nil && exists {
+	if stored, hasStored, err := storage.PreviewRules(ctx, s.Config.Database.Path); err == nil && hasStored {
 		s.Rules = stored
 	}
 	marketErr := s.doctorMarket(ctx, marketClient)
-	if store != nil && !s.DryRun {
+	if !s.DryRun {
 		var failure *httpx.Error
 		if errors.As(marketErr, &failure) && failure.Kind == httpx.Forbidden {
-			dbErr = errors.Join(dbErr, store.PauseMarket(ctx, time.Now().Add(failure.RetryAfter)))
+			if unlock, lockErr := storage.LockWriter(s.Config.Database.Path); lockErr == nil {
+				if store, openErr := storage.Open(ctx, s.Config.Database.Path); openErr == nil {
+					dbErr = errors.Join(dbErr, store.PauseMarket(ctx, time.Now().Add(failure.RetryAfter)))
+					_ = store.Close()
+				} else {
+					dbErr = errors.Join(dbErr, openErr)
+				}
+				unlock()
+			}
 		}
 	}
 	var telegramErr error

@@ -63,11 +63,14 @@ jobs:
           fi
 
           tag_ref="refs/tags/$RELEASE_TAG"
-          refs=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$tag_ref" "$tag_ref^{}")
-          if [[ -z $refs ]]; then
+          if ! tag_json=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" 2>/dev/null); then
             gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="$tag_ref" -f sha="$GITHUB_SHA" --silent
           else
-            tag_commit=$(awk -v ref="$tag_ref" '$2 == ref { tag=$1 } $2 == ref "^{}" { peeled=$1 } END { print peeled ? peeled : tag }' <<< "$refs")
+            obj_type=$(jq -r '.object.type' <<< "$tag_json")
+            tag_commit=$(jq -r '.object.sha' <<< "$tag_json")
+            if [[ $obj_type == tag ]]; then
+              tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag_commit" --jq '.object.sha')
+            fi
             if [[ $tag_commit != "$GITHUB_SHA" ]]; then
               echo "Tag $RELEASE_TAG points to a different commit." >&2
               exit 1
@@ -79,6 +82,8 @@ jobs:
             RELEASE_TITLE='Real-time Market Monitoring & Hybrid Event Engine'
           elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.5.5 ]]; then
             RELEASE_TITLE='Telegram Interaction, Reliability & Deployment Hardening'
+          elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.6.0 ]]; then
+            RELEASE_TITLE='Advanced Market Analytics & Trading Intelligence'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \

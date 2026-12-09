@@ -46,21 +46,21 @@ func (s *Store) StrategyState(ctx context.Context, id string) (StrategyState, er
 }
 
 func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot, best domain.BestListing,
-	since int64, destination string, dry bool, result *Observation) error {
+	since int64, destination string, dry bool, result *Observation) (bool, error) {
 	at := sample.At.UnixMilli()
 	collected := time.UnixMilli(at)
 	if at < since {
-		return nil
+		return false, nil
 	}
 	state, err := scanStrategy(tx.QueryRowContext(ctx, "SELECT "+strategyStateColumns+" FROM strategy_state WHERE rule_id=?", r.ID))
 	if err != nil || !collected.After(state.Collected) {
-		return err
+		return false, err
 	}
 	series := r.SeriesKey(r.Side)
 	var conflicting bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM price_samples WHERE series=?1 AND collected_at=?2 AND price IS NOT NULLIF(?3,0))`,
 		series, at, best.Order.Platinum).Scan(&conflicting); err != nil || conflicting {
-		return err
+		return false, err
 	}
 	var distribution domain.Distribution
 	var cutoff float64
@@ -70,7 +70,7 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 	switch r.WatchMode() {
 	case domain.NewHigh:
 		if state.Baseline == 0 && sample.Confirmation.IsEarly() {
-			return nil
+			return false, nil
 		}
 		price := float64(best.Order.Platinum)
 		if price > state.Baseline {
@@ -84,7 +84,7 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 		if err := tx.QueryRowContext(ctx, `SELECT count(*),min(price),min(collected_at),max(collected_at) FROM price_samples
 			WHERE series=? AND collected_at>=? AND collected_at<? AND price IS NOT NULL`,
 			series, collected.Add(-policy.Window()).UnixMilli(), at).Scan(&state.Count, &low, &first, &last); err != nil {
-			return err
+			return false, err
 		}
 		state.Baseline, state.Coverage = float64(low.Int64), time.Duration(last.Int64-first.Int64)*time.Millisecond
 		state.Sufficient = policy.Ready(state.Count, state.Coverage, r.WatchMode())
@@ -95,14 +95,16 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 	case domain.SmartLow:
 		history, err := readSeries(ctx, tx, series, collected.Add(-policy.Window()), collected)
 		if err != nil {
-			return err
+			return false, err
 		}
 		state.Count = len(history.Points)
 		state.Coverage = history.Last.Sub(history.First)
 		state.Sufficient = policy.Ready(state.Count, state.Coverage, r.WatchMode())
 		distribution = domain.SummarizePrices(history.Points)
 		state.Baseline, baseline = distribution.Median, distribution.Median
-		if state.Sufficient && best.Count > 0 {
+		if !state.Sufficient {
+			state.Anomaly = 0
+		} else if best.Count > 0 {
 			cutoff = distribution.P10
 			if policy.Percentile != 10 {
 				cutoff = domain.PriceQuantile(history.Points, policy.Percentile)
@@ -122,10 +124,10 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 		collected_at=excluded.collected_at,valid_at=excluded.valid_at,current_price=excluded.current_price,baseline=excluded.baseline,
 		anomaly_price=excluded.anomaly_price,sample_count=excluded.sample_count,covered_ms=excluded.covered_ms,sufficient=excluded.sufficient`,
 		r.ID, at, validAt, state.Current, state.Baseline, state.Anomaly, state.Count, state.Coverage.Milliseconds(), state.Sufficient); err != nil || reason == "" {
-		return err
+		return err == nil, err
 	}
 	result.Event, result.Queued, result.Preview, err = recordStrategyEvent(ctx, tx, r, item, sample, best.Order, baseline, state, distribution, cutoff, reason, destination, dry)
-	return err
+	return err == nil, err
 }
 
 func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,

@@ -29,6 +29,15 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			}
 			return fmt.Errorf("claim notification: %w", err)
 		}
+		if n.ID == 0 && !once && controller != nil {
+			n, err = store.ClaimDigest(ctx, sender.BotID(), destination, time.Now())
+			if err != nil {
+				n = storage.Notification{}
+				if ctx.Err() == nil {
+					s.Log.Warn("digest_claim_failed", "error", err)
+				}
+			}
+		}
 		if n.ID == 0 {
 			delay := time.Second
 			if once {
@@ -48,29 +57,37 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		started := time.Now()
 		var keys telegram.Keyboard
 		text := n.Text
-		if controller != nil {
+		if controller != nil && !n.Digest {
 			text = controller.NotificationText(ctx, sender.RecipientID(), text)
-			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n.RuleID, n.Revision, n.Slug, text, n.NewLow)
+			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n, text)
 		}
 		valid, err := store.CurrentNotification(ctx, n)
 		if err != nil {
 			return err
 		}
-		if !valid {
+		if !valid || n.Digest && !controller.DigestAllowed(n.Recipient) {
 			if err := store.Complete(ctx, n, destination, "cancelled", 0, "rule revision superseded", time.Time{}, time.Time{}, time.Now()); err != nil {
-				return err
+				if !n.Digest {
+					return err
+				}
+				s.Log.Warn("digest_cancel_state_failed", "error", err)
 			}
 			continue
 		}
 		var messageID int64
-		if len(keys) > 0 {
+		if n.Digest {
+			messageID, err = sender.SendKeyboard(ctx, n.Recipient, text, nil)
+		} else if len(keys) > 0 {
 			messageID, err = sender.SendKeyboard(ctx, sender.RecipientID(), text, keys)
 		} else {
 			messageID, err = sender.Send(ctx, text)
 		}
 		final, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
 		if saveErr != nil {
-			return saveErr
+			if !n.Digest {
+				return saveErr
+			}
+			s.Log.Warn("digest_delivery_state_failed", "error", saveErr)
 		}
 		if err == nil && realtime != nil && (n.Source == market.Realtime || n.Source == market.Reconciliation) {
 			realtime.Delivered(n.QueuedAt)

@@ -43,17 +43,20 @@ for arch in amd64 arm64; do
     path="$stage/$arch"
     mkdir -- "$path"
     archive_entries=$(tar --quoting-style=escape -tzf "$archive")
-    while IFS= read -r entry; do
-        [[ $entry =~ ^([a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+/?$ && /$entry/ != *'/../'* && /$entry/ != *'/./'* ]] ||
-            fail "Unsafe archive entry in $archive."
-    done <<< "$archive_entries"
-    tar -tvzf "$archive" | awk 'substr($1, 1, 1) !~ /^[-d]$/ { bad=1 } END { exit bad }'
+    awk '!/^([[:alnum:]_][[:alnum:]_.-]*\/)*[[:alnum:]_][[:alnum:]_.-]*\/?$/ || seen[$0]++ { exit 1 }' <<< "$archive_entries" ||
+        fail "Unsafe or duplicate archive entry in $archive."
+    tar --quoting-style=escape -tvzf "$archive" | awk '
+        $1 !~ /^[-d]r[-w][-x]r-[-x]r-[-x]$/ { bad = 1 }
+        END { exit bad }
+    ' || fail "Archive contains unsafe file type or permissions in $archive."
     tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$path"
     for required in \
         README.md LICENSE licenses/golang.org-x-image.txt licenses/github.com-coder-websocket.txt CHANGELOG.md formawatch.example.toml \
-        docs/market-intelligence.md docs/new-low.md docs/recovery.md docs/realtime.md docs/telegram.md docs/upgrade.md docs/verification.md \
+        docs/analytics.md docs/market-intelligence.md docs/new-low.md docs/recovery.md docs/realtime.md \
+        docs/telegram.md docs/trading.md docs/upgrade.md docs/verification.md \
         deploy/formawatch.service deploy/formawatch.sysusers.conf deploy/formawatch.toml \
-        tests/deploy/providers.py tests/deploy/schema4-fixture.sql tests/deploy/schema5-fixture.sql tests/deploy/baselines.tsv; do
+        tests/deploy/providers.py tests/deploy/schema4-fixture.sql tests/deploy/schema5-fixture.sql \
+        tests/deploy/schema6-fixture.sql tests/deploy/baselines.tsv; do
         [[ -f "$path/$required" ]] || fail "$archive is missing $required."
         case $(stat -c %a "$path/$required") in
             444|644) ;;

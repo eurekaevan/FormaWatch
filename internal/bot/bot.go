@@ -42,6 +42,8 @@ type Bot struct {
 	polling, recent string
 	requested       time.Time
 	quotes          chan quoteTask
+	quoteMu         sync.Mutex
+	quoteJobs       map[storage.BotKey]runningQuote
 }
 
 type reply struct {
@@ -384,6 +386,14 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 				return err
 			}
 			action.SaveSession, action.Preference, action.Rule = i.save, i.pref, i.change
+			action.Trade = i.tradeChange
+			action.Digest = i.digest
+			if i.tradeChange != nil {
+				action.ResolveTrade = func(err error) ([]byte, []byte, error) {
+					_ = i.view(tradeError(err), "menu", []choice{button("我的交易", "cmd trade"), button("主菜单", "cmd start")})
+					return i.marshal()
+				}
+			}
 			action.Collections, action.Batch = i.collections, i.batch
 			action.RealtimeEnabled = i.realtimeEnabled
 			if i.result.Text != "" {
@@ -415,16 +425,20 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 		}
 		if response.Text != "" || response.Callback != "" {
 			action.Reply, _ = json.Marshal(response)
-			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, Text: "规则已更新或删除。请使用 /list 获取最新规则。", Keys: oldKeys})
-			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, Text: "达到监控数量上限。", Keys: oldKeys})
+			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, NewMessage: response.NewMessage, Text: "规则已更新或删除。请使用 /list 获取最新规则。", Keys: oldKeys})
+			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, NewMessage: response.NewMessage, Text: "达到监控数量上限。", Keys: oldKeys})
 		}
 	}
 	changed, err := b.Store.CommitUpdate(ctx, id, u.ID, action, time.Now())
-	if err == nil && quote != nil {
-		select {
-		case b.quotes <- *quote:
-		default:
-			err = b.finishQuote(ctx, *quote, "行情请求较多，请稍后刷新。")
+	if err == nil && action.Generation != "" && b.quotes != nil {
+		b.cancelQuote(action.Key, "")
+		if quote != nil {
+			taskCtx, cancel := context.WithCancel(ctx)
+			quote.ctx = taskCtx
+			b.registerQuote(action.Key, runningQuote{generation: action.Generation, cancel: cancel})
+			if !b.enqueueQuote(*quote) {
+				err = b.finishQuote(ctx, *quote, "分析队列已满，请稍后重试。")
+			}
 		}
 	}
 	if changed {
@@ -473,12 +487,13 @@ func (i *interaction) localizedNotice(ctx context.Context, text string) string {
 	return strings.Join(lines, "\n")
 }
 
-func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev int64, slug, text string, newLow bool) telegram.Keyboard {
+func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notification, text string) telegram.Keyboard {
+	id, slug, newLow := n.RuleID, n.Slug, n.NewLow
 	if id == "" || chat <= 0 || !b.allowed(telegram.User{ID: chat}, telegram.Chat{ID: chat, Type: "private"}) {
 		return nil
 	}
 	key := token()
-	err := b.Store.SaveCallback(ctx, b.Out.BotID(), key, chat, id, rev, time.Now().Add(7*24*time.Hour))
+	err := b.Store.SaveCallback(ctx, b.Out.BotID(), key, chat, storage.CallbackBinding{RuleID: id, Revision: n.Revision, EventID: n.EventID, EventKind: n.EventKind}, time.Now().Add(7*24*time.Hour))
 	if err != nil {
 		b.Log.Warn("telegram_notification_buttons_unavailable")
 		return nil
@@ -504,7 +519,7 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev i
 		{{Text: "Warframe Market", URL: itemURL(slug)}},
 	}
 	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(line, "/w ") && len([]rune(line)) <= 256 {
+		if strings.HasPrefix(line, "/w ") && utf16Len(line) <= 256 {
 			keys[2] = append(keys[2], telegram.Button{Text: "复制联系指令", Copy: &telegram.CopyText{Text: line}})
 			break
 		}
@@ -514,10 +529,7 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev i
 
 func parseInt(raw string) (int, bool) { n, err := strconv.Atoi(raw); return n, err == nil }
 
-// fitMessage caps outgoing text within Telegram's 4096 UTF-16 code unit limit.
-func fitMessage(text string) string {
-	const limit = 4096
-	const suffix = "\n…（内容过长已截断）"
+func utf16Len(text string) int {
 	units := 0
 	for _, r := range text {
 		if r > 0xFFFF {
@@ -526,18 +538,17 @@ func fitMessage(text string) string {
 			units++
 		}
 	}
-	if units <= limit {
+	return units
+}
+
+// fitMessage caps outgoing text within Telegram's 4096 UTF-16 code unit limit.
+func fitMessage(text string) string {
+	const limit = 4096
+	const suffix = "\n…（内容过长已截断）"
+	if utf16Len(text) <= limit {
 		return text
 	}
-	suffixUnits := 0
-	for _, r := range suffix {
-		if r > 0xFFFF {
-			suffixUnits += 2
-		} else {
-			suffixUnits++
-		}
-	}
-	budget := limit - suffixUnits
+	budget := limit - utf16Len(suffix)
 	var b strings.Builder
 	used := 0
 	for _, r := range text {

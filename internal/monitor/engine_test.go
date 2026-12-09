@@ -120,3 +120,53 @@ func TestIntelligentRuleNotStarvedByCachedThresholdPoll(t *testing.T) {
 		t.Fatalf("intelligent rule starved: state=%+v requests=%d err=%v", state, requests.Load(), err)
 	}
 }
+
+func TestThresholdNotStarvedByQueryTTLAndCheckEarlyFallbackLanguage(t *testing.T) {
+	ctx := t.Context()
+	var requests atomic.Int32
+	client := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		n := requests.Add(1)
+		price := 50
+		if n >= 2 {
+			price = 10
+		}
+		_, _ = fmt.Fprintf(w, `{"apiVersion":"test","data":[{"id":"s1","type":"sell","platinum":%d,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Seller","status":"ingame"}}],"error":null}`, price)
+	})
+	m := market.New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: 100}, client)
+	m.EnableCache(time.Minute)
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "threshold.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	start := time.Now().Add(-time.Second)
+	if err := store.SaveItem(ctx, domain.Item{ID: "i1", Slug: "item", Name: "English Item"}, "en", start); err != nil {
+		t.Fatal(err)
+	}
+	r := domain.Rule{ID: "t1", Slug: "item", Mode: domain.Threshold, Side: "sell", Target: 20, Source: "all", Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Enabled: true, Interval: 20 * time.Millisecond, Revision: 1}
+	if err := store.BootstrapRules(ctx, []domain.Rule{r}, "chat", start); err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{Market: m, Store: store, Destination: "chat", Log: slog.New(slog.NewTextHandler(io.Discard, nil)), MetadataTTL: time.Hour}
+	if err := e.Check(ctx, []domain.Rule{r}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if err := e.Check(ctx, []domain.Rule{r}); err != nil {
+		t.Fatal(err)
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("threshold rule starved by QueryTTL: requests=%d", requests.Load())
+	}
+	// CheckEarly falls back to ItemAnyLanguage when rule language differs from cached item language.
+	zhRule := r
+	zhRule.ID, zhRule.Language, zhRule.Execution, zhRule.Revision = "t-zh", "zh-hans", "hybrid", 0
+	if err := store.ChangeRule(ctx, storage.RuleChange{Rule: zhRule}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	zhRule.Revision = 1
+	report, err := e.CheckEarly(ctx, []domain.Rule{zhRule}, market.Confirmation{Source: market.Realtime, Received: time.Now(), OrderIDs: map[string]struct{}{"s1": {}}})
+	if err != nil || report.Confirmed != 1 || report.Queued != 1 {
+		t.Fatalf("CheckEarly failed language fallback: report=%+v err=%v", report, err)
+	}
+}

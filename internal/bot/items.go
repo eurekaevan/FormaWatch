@@ -331,14 +331,14 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 	}
 	var rows [][]choice
 	if attributesReady {
-		rows = append(rows, []choice{low, button("设置目标价", "quick-target")}, []choice{button("智能监控", "intelligence-menu"), button("市场分析", "analysis-menu")})
+		rows = append(rows, []choice{low, button("设置目标价", "quick-target")}, []choice{button("智能监控", "intelligence-menu"), button("市场分析", "analysis-menu")}, []choice{button("交易操作", "ledger-item")})
 	} else {
 		text += "\n沿用原监控的属性范围。选择具体交易属性后可新建监控或收藏。"
 	}
 	rows = append(rows, []choice{button("查看订单", "item-orders top 0"), button("历史行情", "item-history")})
 	filterRow := []choice{button("报价过滤", "item-filters")}
 	if attributesReady {
-		filterRow = append(filterRow, button(favorite, "favorite"))
+		filterRow = append(filterRow, button(favorite, "favorite"), button("商品池", "screen-add"))
 	}
 	rows = append(rows, filterRow, []choice{button("刷新价格", "item-refresh"), link("打开市场", itemURL(r.Slug))})
 	if item.MaxRank != nil || item.MaxCharges != nil || item.MaxAmberStars != nil || item.MaxCyanStars != nil || len(item.Subtypes) > 0 {
@@ -369,6 +369,13 @@ func (i *interaction) quickRule(ctx context.Context, side string, target int) (d
 	if len(i.session.ItemFilters) > 0 {
 		if err := applyFields(&r, i.session.ItemFilters); err != nil {
 			return r, err
+		}
+		if r.Platform == "switch" && r.Crossplay {
+			if item.Platform != "" && item.Platform != "switch" {
+				r.Platform = item.Platform
+			} else {
+				r.Crossplay = false
+			}
 		}
 	}
 	r.Mode = domain.Threshold
@@ -433,6 +440,9 @@ func (i *interaction) ruleConfirmation(r domain.Rule, text string, undo bool) er
 }
 
 func (i *interaction) orderRule() domain.Rule {
+	if i.orderExact {
+		return i.analysisRule()
+	}
 	r := i.session.Item
 	if i.orderSource == "all" || r.HasExtraVariant() || r.Status == "offline" {
 		r.Source = "all"
@@ -446,7 +456,7 @@ func (i *interaction) loadOrders(ctx context.Context) {
 	r := i.orderRule()
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	sample, err := i.bot.Market.Snapshot(ctx, r.Query())
+	sample, err := i.bot.Market.QuoteSnapshot(ctx, r.Query(), false)
 	if err != nil {
 		i.bot.marketError(ctx, err)
 		i.orderFailed = true
@@ -468,15 +478,25 @@ func (i *interaction) ordersPage(ctx context.Context, source string, page int) e
 
 func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	r, page, source, sample := i.orderRule(), i.orderPage, i.orderSource, i.orderSample
+	command := "item-orders"
+	if i.orderExact {
+		command = "analysis-orders"
+	}
 	if i.orderFailed || notice != "" {
 		if notice == "" {
 			notice = "暂时无法获取订单。"
 		}
-		return i.view(notice, "item-orders", []choice{button("重试", "item-orders "+source+" "+strconv.Itoa(page)), button("返回商品", "item")})
+		return i.view(notice, "item-orders", []choice{button("重试", command+" "+source+" "+strconv.Itoa(page)), button("返回商品", "item")})
 	}
-	orders := slices.DeleteFunc(slices.Clone(sample.Orders), func(o domain.Order) bool { return !r.Eligible(o) })
+	orders := slices.DeleteFunc(slices.Clone(sample.Orders), func(o domain.Order) bool {
+		if i.orderExact {
+			return !r.SeriesOrder(o) || o.Quantity < r.TradeUnit()
+		}
+		return !r.Eligible(o)
+	})
 	sortOrders(orders)
 	start, end, last := pageBounds(len(orders), page, 6)
+	page = min(max(page, 0), last)
 	item, err := i.item(ctx, r.Slug)
 	if err != nil {
 		return i.say(err.Error())
@@ -489,7 +509,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	for n, o := range orders[start:end] {
 		text += fmt.Sprintf("\n%d. %s %d p · %s · %s · 库存 %d", start+n+1, sideLabel(o.Side), o.Platinum, trim(o.User.Name, 64), statusLabel(o.User.Status), o.Quantity)
 		trade := domain.TradeCommand(item.Name("en"), o)
-		if trade != "" && len([]rune(trade)) <= 256 {
+		if trade != "" && utf16Len(trade) <= 256 {
 			rows = append(rows, []choice{{label: fmt.Sprintf("复制第 %d 条联系指令", start+n+1), copy: &telegram.CopyText{Text: trade}}})
 		}
 	}
@@ -497,19 +517,21 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		text += "\n没有符合筛选条件的订单。"
 	}
 	navRow := []choice{button("返回商品", "item")}
-	if r.Source != "all" {
+	if i.orderExact {
+		navRow = append([]choice{button("市场分析", "analysis-menu")}, navRow...)
+	} else if r.Source != "all" {
 		navRow = append([]choice{button("完整可见订单", "item-orders all 0")}, navRow...)
 	} else if !r.HasExtraVariant() && r.Status != "offline" {
 		navRow = append([]choice{button("有限样本", "item-orders top 0")}, navRow...)
 	}
-	rows = append(rows, pager(page, last, "item-orders "+source+" "), navRow)
+	rows = append(rows, pager(page, last, command+" "+source+" "), navRow)
 	return i.view(text, "item-orders", rows...)
 }
 
 func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) error {
 	r := i.session.Item
 	r.ID, r.Mode, r.Side, r.Target = "quote", domain.Threshold, "sell", 1
-	r.PerTrade, r.Signal = 0, domain.SignalPolicy{}
+	r.PerTrade, r.Signal, r.Execution, r.Priority = 0, domain.SignalPolicy{}, "", 0
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
 		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "source"}, key) {
@@ -524,8 +546,10 @@ func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) err
 	if itemErr != nil {
 		return i.say(itemErr.Error())
 	}
-	if err == nil {
+	if err == nil && i.session.RuleReturn == "" {
 		err = validateItem(item, r)
+	} else if err == nil && r.Source == "top" && r.HasExtraVariant() {
+		err = fmt.Errorf("该属性组合需使用 source=all。")
 	}
 	if err != nil {
 		return i.say(err.Error())
@@ -535,6 +559,7 @@ func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) err
 		i.session.ItemFilters = slices.DeleteFunc(i.session.ItemFilters, func(v string) bool { return strings.HasPrefix(v, key+"=") })
 		i.session.ItemFilters = append(i.session.ItemFilters, field)
 	}
+	i.session.AnalysisSource = ""
 	i.session.Item, i.session.Quote = r, nil
 	return i.quoteItem(ctx, false)
 }

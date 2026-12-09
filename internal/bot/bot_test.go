@@ -26,7 +26,7 @@ import (
 
 const itemJSON = `{"id":"item","slug":"rolling_guard","maxRank":10,"i18n":{"en":{"name":"Rolling Guard"},"zh-hans":{"name":"翻滚防护"}}}`
 
-func fixture(t *testing.T) (*Bot, string) {
+func fixture(t testing.TB) (*Bot, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.WriteFile(path, []byte(`[telegram]
@@ -191,7 +191,7 @@ func TestWatchWizardAndNotifications(t *testing.T) {
 	if err := b.handle(t.Context(), replay); err != nil {
 		t.Fatal(err)
 	}
-	keys := b.NotificationKeys(t.Context(), owner, r.ID, r.Revision, r.Slug, "sample\n/w Player Hi!", false)
+	keys := b.NotificationKeys(t.Context(), owner, storage.Notification{RuleID: r.ID, Revision: r.Revision, Slug: r.Slug, NewLow: false}, "sample\n/w Player Hi!")
 	if len(keys) != 3 || keys[2][1].Copy == nil {
 		t.Fatal(keys)
 	}
@@ -346,7 +346,7 @@ func TestTelegramRuleStartsSchedulerAndQueuesAlert(t *testing.T) {
 	if err != nil || n.ID == 0 || n.RuleID == "" || !strings.Contains(n.Text, "挂牌价：8") || strings.Contains(n.Text, "Mixed") {
 		t.Fatalf("notification=%+v err=%v", n, err)
 	}
-	if keys := b.NotificationKeys(ctx, owner, n.RuleID, n.Revision, n.Slug, n.Text, n.NewLow); len(keys) == 0 || keys[0][0].Data == "" {
+	if keys := b.NotificationKeys(ctx, owner, n, n.Text); len(keys) == 0 || keys[0][0].Data == "" {
 		t.Fatal(keys)
 	}
 }

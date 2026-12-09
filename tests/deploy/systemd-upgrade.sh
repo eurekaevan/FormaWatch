@@ -214,7 +214,11 @@ set -euo pipefail
 cd /var/lib/formawatch-acceptance
 if [[ -f enable-realtime && $(/usr/local/bin/formawatch version) == "FormaWatch $1 "* ]]; then
     rm -- enable-realtime
-    printf '\n[realtime]\nenabled = true\n' >> /etc/formawatch/formawatch.toml
+    if grep -Fxq '[realtime]' /etc/formawatch/formawatch.toml; then
+        sed -i '/^\[realtime\]$/,/^\[/s/^enabled = false$/enabled = true/' /etc/formawatch/formawatch.toml
+    else
+        printf '\n[realtime]\nenabled = true\n' >> /etc/formawatch/formawatch.toml
+    fi
     sqlite3 -bail prices.db "UPDATE rules SET config=json_set(config,'$.Execution','hybrid') WHERE id='threshold'"
     if [[ -f hold-post ]]; then
         sqlite3 -bail prices.db "UPDATE notifications SET next_attempt=0 WHERE text='fixture-pending'"
@@ -230,7 +234,7 @@ if [[ $1 == stop && -f break-migration ]]; then
     collision=$(< break-migration)
     rm -- break-migration
     case $collision in
-        price_samples|rule_observations) sqlite3 -bail prices.db "CREATE TABLE $collision(fixture_reason TEXT)" ;;
+        price_samples|rule_observations|trades) sqlite3 -bail prices.db "CREATE TABLE $collision(fixture_reason TEXT)" ;;
         *) exit 1 ;;
     esac
 fi
@@ -310,6 +314,15 @@ side = "sell"
 target_platinum = 17
 enabled = false
 EOF
+if (( ${old_schema:-0} >= 6 )); then
+    cat >> "$conf/formawatch.toml" <<'EOF'
+
+[realtime]
+enabled = false
+queue_capacity = 137
+requests_per_second = 0.31
+EOF
+fi
 chgrp formawatch -- "$conf/formawatch.toml"
 chmod 0640 -- "$conf/formawatch.toml"
 
@@ -325,18 +338,27 @@ old_healthy() {
     assert_eq enabled "$(systemctl is-enabled "$unit")"
     [[ ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]]
 }
+enable_due_digest() {
+    local zone=UTC offset=0
+    # Choose a local date that stays inside the current digest period during the restart.
+    if [[ $(date -u +%H) == 23 ]]; then zone=Etc/GMT-1; offset=1; fi
+    sql "INSERT INTO digest_preferences(bot,user_id,cadence,zone,minute,pool,enabled)
+        VALUES ('987654321',42,'daily','$zone',strftime('%H','now','+$offset hours')*60+strftime('%M','now'),'favorite',1)"
+}
 
 printf '\nInstall verified %s with the custom configuration\n' "${baseline_tag:-v$target_version}"
 bash "$initial/deploy/install.sh"
 if $fresh; then
     fresh_state=$(systemctl show "$unit" -p StatusText --value)
     target_schema=$(sql -readonly 'PRAGMA user_version')
-    [[ $target_schema =~ ^[0-9]+$ && $target_schema -ge 6 ]] || fail 'missing realtime schema'
+    [[ $target_schema =~ ^[0-9]+$ && $target_schema -ge 7 ]] || fail 'missing trading schema'
     [[ $fresh_state == *"local=ready version=$target_version schema=$target_schema "* ]] || fail 'fresh install did not become ready'
     assert_eq "$new_version" "$("$installed" version)"
     assert_eq disabled "$(systemctl is-enabled "$unit" || true)"
     assert_eq active "$(systemctl is-active "$unit")"
     assert_eq 5 "$(sql -readonly 'SELECT count(*) FROM rules')"
+    assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM trades')"
+    assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM digest_preferences WHERE enabled=1')"
     fresh_pid=$(systemctl show "$unit" -p MainPID --value)
     "${upgrade[@]}"
     assert_eq "$fresh_pid" "$(systemctl show "$unit" -p MainPID --value)"
@@ -344,7 +366,27 @@ if $fresh; then
     [[ ! -e $backup/latest && ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]] ||
         fail 'same-version install left a transaction'
     [[ ! -e $work/websocket-requests ]] || fail 'fresh install enabled realtime by default'
-    printf '\nPASS first installation and repeated install on %s.\n' "$(uname -m)"
+
+    printf '\nA due digest waits for maintenance to end and survives service restart\n'
+    systemctl stop "$unit"
+    enable_due_digest
+    touch "$conf/.upgrade-maintenance"
+    requests_before_gate=$(stat -c %s "$work/requests")
+    systemctl start "$unit"
+    assert_eq "local=ready version=$target_version schema=$target_schema external=pending" \
+        "$(systemctl show "$unit" -p StatusText --value)"
+    sleep 2
+    assert_eq "$requests_before_gate" "$(stat -c %s "$work/requests")"
+    assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM digest_deliveries')"
+    [[ ! -s $work/sent ]] || fail 'Telegram sent a message before the maintenance gate opened'
+    rm -- "$conf/.upgrade-maintenance"
+    digest_delivered() { [[ $(sql -readonly 'SELECT state,attempts FROM digest_deliveries') == 'sent|1' ]]; }
+    wait_for 30 digest_delivered
+    systemctl restart "$unit"
+    sleep 2
+    assert_eq 1 "$(wc -l < "$work/sent" | tr -d ' ')"
+    digest_delivered || fail 'digest delivery state changed after restart'
+    printf '\nPASS first installation, repeated install and digest delivery on %s.\n' "$(uname -m)"
     exit 0
 fi
 
@@ -355,6 +397,9 @@ destination=$(printf '%s' '987654321:42' | sha256sum)
 sed "s/DESTINATION_HASH/${destination%% *}/" "$fixture_dir/schema4-fixture.sql" | sqlite3 -bail "$db"
 if (( old_schema >= 5 )); then
     sed "s/DESTINATION_HASH/${destination%% *}/" "$fixture_dir/schema5-fixture.sql" | sqlite3 -bail "$db"
+fi
+if (( old_schema >= 6 )); then
+    sqlite3 -bail "$db" < "$fixture_dir/schema6-fixture.sql"
 fi
 sql -readonly 'PRAGMA journal_mode' | grep -Fxq wal
 sha256sum -- "$conf/formawatch.toml" "$conf/credentials/telegram_token" "$conf/credentials/telegram_chat_id" \
@@ -394,6 +439,14 @@ check_fixture() {
             assert_eq 4 "$(sql -readonly "SELECT count(*) FROM price_samples WHERE api_version='fixture-v040' AND observation_source='legacy'")"
         fi
     fi
+    if (( old_schema >= 6 )); then
+        assert_eq 'hybrid|2' "$(sql -readonly "SELECT json_extract(config,'$.Execution'),json_extract(config,'$.Priority') FROM rules WHERE id='new-high'")"
+        assert_eq 'realtime|3600000' "$(sql -readonly "SELECT event_source,event_at-scheduled_at FROM rule_observations WHERE rule_id='new-high'")"
+        assert_eq 'manual:53:2,realtime:40:1,reconciliation:42:2,scheduled:51:3' \
+            "$(sql -readonly "SELECT group_concat(source_value) FROM (SELECT observation_source || ':' || price || ':' || listings AS source_value FROM price_samples WHERE api_version='fixture-v055' ORDER BY observation_source)")"
+        assert_eq 'realtime|realtime' "$(sql -readonly "SELECT e.observation_source,n.observation_source FROM low_price_events e JOIN notifications n ON n.low_event_id=e.id WHERE n.text='fixture-sent'")"
+        assert_eq 'reconciliation|reconciliation' "$(sql -readonly "SELECT e.observation_source,n.observation_source FROM price_events e JOIN notifications n ON n.price_event_id=e.id WHERE e.summary='fixture-high-event'")"
+    fi
     assert_eq 1 "$(sql -readonly "SELECT value FROM service_state WHERE key='rules_bootstrapped'")"
     assert_eq ok "$(sql -readonly 'PRAGMA integrity_check')"
     assert_eq '' "$(sql -readonly 'PRAGMA foreign_key_check')"
@@ -429,6 +482,7 @@ assert_eq "$old_main_pid" "$(systemctl show "$unit" -p MainPID --value)"
 printf '\nC. A post-preflight migration failure rolls back to Schema %s\n' "$old_schema"
 collision=price_samples
 if (( old_schema >= 5 )); then collision=rule_observations; fi
+if (( old_schema >= 6 )); then collision=trades; fi
 printf '%s\n' "$collision" > "$control/break-migration"
 chmod 0644 -- "$control/break-migration"
 expect_failure "${upgrade[@]}"
@@ -448,6 +502,14 @@ assert_eq "$target_schema" "$(< "$control/failed-start-schema")"
 old_healthy
 check_fixture
 
+queue_trade_command() {
+    mkdir -- "$work/trade-fixture"
+    cat > "$work/trade-fixture/updates.new" <<'EOF'
+[{"update_id":7242,"message":{"message_id":19999,"from":{"id":42},"chat":{"id":42,"type":"private"},"text":"/trade buy rolling_guard 2 41"}}]
+EOF
+    mv -- "$work/trade-fixture/updates.new" "$work/trade-fixture/updates.json"
+}
+
 interrupt_upgrade() {
     local point=$1 schema=$2
     systemctl reset-failed "$unit"
@@ -464,11 +526,16 @@ interrupt_upgrade() {
             "$(systemctl show "$unit" -p StatusText --value)"
         grep -Fxq '[realtime]' "$conf/formawatch.toml" || fail 'realtime was disabled during gate test'
         assert_eq hybrid "$(sql -readonly "SELECT json_extract(config,'$.Execution') FROM rules WHERE id='threshold'")"
+        enable_due_digest
+        queue_trade_command
         sleep 2
         [[ ! -e $work/websocket-requests ]] || fail 'WebSocket handshake escaped the maintenance gate'
         assert_eq 'queued|0|1' "$(sql -readonly "SELECT state,next_attempt,attempts FROM notifications WHERE text='fixture-pending'")"
+        assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM trades')"
+        assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM digest_deliveries')"
         [[ ! -s $work/sent ]] || fail 'Telegram notification escaped the maintenance gate'
         assert_eq "$(< "$control/held-post-requests")" "$(stat -c %s "$work/requests")"
+        mv -- "$work/trade-fixture" "$work/held-trade-fixture"
     fi
     kill -KILL -- "-$upgrade_pid"
     wait "$upgrade_pid" 2>/dev/null || true
@@ -529,6 +596,7 @@ assert_eq enabled "$(systemctl is-enabled "$unit")"
 systemctl is-active --quiet "$unit"
 [[ ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]] || fail 'committed gate or journal remains'
 assert_eq 804 "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-final-wal-commit'")"
+assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM digest_preferences WHERE enabled=1')"
 check_fixture
 sha256sum -c -- "$work/config.sha256"
 stat -c '%a %u %g %n' -- "$conf/formawatch.toml" "$conf/credentials" "$conf/credentials/"* | diff - "$work/config.permissions"
@@ -590,16 +658,60 @@ if [[ -f $work/${legacy_dropin##*/} ]]; then
     systemctl daemon-reload
 fi
 sql "INSERT INTO service_state VALUES ('fixture-after-upgrade', 940)"
+if (( old_schema >= 6 )); then
+    printf '\nRecord a confirmed trade through Telegram on the upgraded service\n'
+    queue_trade_command
+    views="$work/trade-fixture/views.jsonl"
+    wait_for 25 grep -Fqs '确认记录' "$views"
+    assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM trades')"
+    python3 - "$work/trade-fixture" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+directory = Path(sys.argv[1])
+for line in (directory / "views.jsonl").read_text(encoding="utf-8").splitlines():
+    view = json.loads(line)
+    for row in view["keyboard"].get("inline_keyboard", []):
+        for button in row:
+            if button["text"] == "确认记录":
+                callback = {"from": {"id": 42}, "data": button["callback_data"],
+                            "message": {"message_id": view["message_id"], "chat": {"id": 42, "type": "private"}}}
+                updates = [{"update_id": number, "callback_query": {**callback, "id": str(number)}}
+                           for number in (7243, 7244)]
+                temporary = directory / "updates.new"
+                temporary.write_text(json.dumps(updates), encoding="utf-8")
+                temporary.replace(directory / "updates.json")
+                sys.exit(0)
+raise SystemExit("Trade confirmation button missing")
+PY
+    trade_processed() {
+        [[ $(sql -readonly "SELECT next_id || ':' || (SELECT count(*) FROM bot_replies WHERE bot='987654321' AND update_id BETWEEN 7242 AND 7244) FROM bot_offsets WHERE bot='987654321'") == 7245:0 ]]
+    }
+    wait_for 25 trade_processed
+    trade_query="SELECT bot,user_id,kind,quantity,platinum,voided,json_extract(item,'$.ItemID'),json_extract(item,'$.Rank') FROM trades"
+    assert_eq '987654321|42|buy|2|41|0|acceptance-item|0' "$(sql -readonly "$trade_query")"
+    mv -- "$work/trade-fixture" "$work/completed-trade-fixture"
+fi
 expect_failure bash "$candidate/deploy/install.sh" rollback </dev/null
 assert_eq "$new_version" "$("$installed" version)"
-bash "$candidate/deploy/install.sh" rollback --yes
+bash "$candidate/deploy/install.sh" rollback --yes 2> "$work/rollback-warning.log" || {
+    cat "$work/rollback-warning.log" >&2
+    fail 'manual rollback failed'
+}
+grep -Fq 'Trade records added since the upgrade will be kept' "$work/rollback-warning.log"
 old_healthy
 assert_eq 804 "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-final-wal-commit'")"
 assert_eq '' "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
 manual_manifest=$(grep -l -x 'operation=manual-rollback' "$backup"/*/manifest)
 manual_backup=${manual_manifest%/manifest}/database
 assert_eq "$target_schema" "$(sqlite3 -readonly -bail "$manual_backup" 'PRAGMA user_version')"
+assert_eq ok "$(sqlite3 -readonly -bail "$manual_backup" 'PRAGMA integrity_check')"
 assert_eq 940 "$(sqlite3 -readonly -bail "$manual_backup" "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
+if (( old_schema >= 6 )); then
+    assert_eq '987654321|42|buy|2|41|0|acceptance-item|0' "$(sqlite3 -readonly -bail "$manual_backup" "$trade_query")"
+    assert_eq 0 "$(sql -readonly "SELECT count(*) FROM sqlite_schema WHERE name='trades'")"
+fi
 check_fixture
 sha256sum -c -- "$work/config.sha256"
 

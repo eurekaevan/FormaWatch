@@ -5,7 +5,6 @@ import (
 	"net/url"
 
 	"formawatch/internal/domain"
-	"formawatch/internal/httpx"
 )
 
 type CatalogItem struct {
@@ -46,7 +45,7 @@ func (c *Client) Catalog(ctx context.Context, q domain.Query) ([]CatalogItem, er
 		return nil, err
 	}
 	if len(en) == 0 || len(zh) == 0 {
-		return nil, &httpx.Error{Kind: httpx.Protocol}
+		return nil, c.protocolError()
 	}
 	local := make(map[string]CatalogItem, len(zh))
 	for _, i := range zh {
@@ -56,7 +55,7 @@ func (c *Client) Catalog(ctx context.Context, q domain.Query) ([]CatalogItem, er
 	for n := range en {
 		i := &en[n]
 		if i.ID == "" || i.Slug == "" || seen[i.Slug] || i.Languages["en"].Name == "" || (i.MaxRank != nil && (*i.MaxRank < 0 || *i.MaxRank > 255)) {
-			return nil, &httpx.Error{Kind: httpx.Protocol}
+			return nil, c.protocolError()
 		}
 		seen[i.Slug] = true
 		if translated := local[i.ID]; translated.Slug == i.Slug && translated.Languages["zh-hans"].Name != "" {
@@ -70,7 +69,7 @@ func (c *Client) CatalogItem(ctx context.Context, q domain.Query) (CatalogItem, 
 	var item CatalogItem
 	err := c.get(ctx, "/v2/item/"+url.PathEscape(q.Slug), q, &item)
 	if err == nil && (item.ID == "" || item.Slug != q.Slug) {
-		err = &httpx.Error{Kind: httpx.Protocol}
+		err = c.protocolError()
 	}
 	return item, err
 }

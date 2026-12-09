@@ -74,6 +74,10 @@ func NewLowNotification(item Item, o Order, initial, previous int, collected tim
 		status = singleLine(o.User.Status, 32)
 	}
 	player := singleLine(o.User.Name, 100)
+	perTrade := ""
+	if quantity := max(o.PerTrade, 1); quantity > 1 {
+		perTrade = fmt.Sprintf("（每笔 %d 件）", quantity)
+	}
 	rank := ""
 	if o.Rank != nil {
 		rank = fmt.Sprintf("\nRank：%d", *o.Rank)
@@ -82,7 +86,7 @@ func NewLowNotification(item Item, o Order, initial, previous int, collected tim
 	if whisper != "" {
 		whisper = "\n" + whisper
 	}
-	return fmt.Sprintf("新低价 · %s / %s\n本轮最低挂牌价：%d p / 笔\n此前观测最低价：%d p\n初始监控价：%d p\n本次跌幅：%s\n累计跌幅：%s\n卖家：%s（%s）\n库存：%d%s\n采集时间：%s\nhttps://warframe.market/items/%s%s",
+	return fmt.Sprintf("新低价 · %s / %s\n本轮最低挂牌价：%d p / 笔\n此前观测最低价：%d p\n初始监控价：%d p\n本次跌幅：%s\n累计跌幅：%s\n卖家：%s（%s）\n库存：%d%s%s\n采集时间：%s\nhttps://warframe.market/items/%s%s",
 		zh, en, o.Platinum, previous, initial, PriceDrop(previous, o.Platinum), PriceDrop(initial, o.Platinum),
-		player, status, o.Quantity, rank, collected.UTC().Format(time.RFC3339), item.Slug, whisper)
+		player, status, o.Quantity, perTrade, rank, collected.UTC().Format(time.RFC3339), item.Slug, whisper)
 }

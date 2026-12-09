@@ -103,8 +103,8 @@ func (s *Store) History(ctx context.Context, r domain.Rule, since time.Time) (Hi
  AND json_extract(rule_config,'$.Side')=? AND json_extract(rule_config,'$.Status')=?
  AND json_extract(rule_config,'$.MinQuantity')=? AND json_extract(rule_config,'$.Charges') IS ?
  AND json_extract(rule_config,'$.AmberStars') IS ? AND json_extract(rule_config,'$.CyanStars') IS ?
- AND COALESCE(json_extract(rule_config,'$.Subtype'),'')=? ORDER BY collected_at,id`,
-		r.ID, since.UnixMilli(), r.Source, r.Slug, r.Platform, r.Crossplay, r.Rank, r.Side, r.Status, r.MinQuantity, r.Charges, r.AmberStars, r.CyanStars, r.Subtype)
+ AND COALESCE(json_extract(rule_config,'$.Subtype'),'')=? AND COALESCE(json_extract(rule_config,'$.Mode'),'threshold')=? ORDER BY collected_at,id`,
+		r.ID, since.UnixMilli(), r.Source, r.Slug, r.Platform, r.Crossplay, r.Rank, r.Side, r.Status, r.MinQuantity, r.Charges, r.AmberStars, r.CyanStars, r.Subtype, string(r.WatchMode()))
 	if err != nil {
 		return h, err
 	}

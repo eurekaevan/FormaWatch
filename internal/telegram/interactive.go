@@ -2,12 +2,13 @@ package telegram
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
-
-	"formawatch/internal/httpx"
 )
 
 type Keyboard [][]Button
@@ -54,7 +55,20 @@ type Command struct {
 	Description string `json:"description"`
 }
 
-func (c *Client) BotID() string                   { id, _, _ := strings.Cut(c.token, ":"); return id }
+func (c *Client) BotID() string {
+	id, _, ok := strings.Cut(c.token, ":")
+	if !ok {
+		return ""
+	}
+	return id
+}
+func (c *Client) LockKey() string {
+	if c.token == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("formawatch-telegram-lock:" + c.token))
+	return hex.EncodeToString(sum[:16])
+}
 func (c *Client) RecipientID() int64              { id, _ := strconv.ParseInt(c.recipient, 10, 64); return id }
 func (c *Client) WithHTTP(h *http.Client) *Client { copy := *c; copy.http = h; return &copy }
 
@@ -65,14 +79,14 @@ func (c *Client) Identity(ctx context.Context) (string, error) {
 	}
 	err := c.call(ctx, "getMe", struct{}{}, &me)
 	if err == nil && (!me.Bot || me.Name == "") {
-		err = &httpx.Error{Kind: httpx.Protocol}
+		err = c.protocolError()
 	}
 	return me.Name, err
 }
 
 func (c *Client) GetUpdates(ctx context.Context, offset int64, timeout time.Duration) ([]Update, error) {
 	var result []Update
-	err := c.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": int(timeout.Seconds()), "limit": 20,
+	err := c.call(ctx, "getUpdates", map[string]any{"offset": offset, "timeout": max(0, int(timeout.Seconds())), "limit": 20,
 		"allowed_updates": []string{"message", "callback_query"}}, &result)
 	return result, err
 }
@@ -90,6 +104,9 @@ func (c *Client) SetCommands(ctx context.Context, commands []Command) error {
 }
 
 func (c *Client) SendKeyboard(ctx context.Context, chat int64, text string, keys Keyboard) (int64, error) {
+	if chat == 0 {
+		return 0, errors.New("telegram chat ID is required")
+	}
 	return c.send(ctx, strconv.FormatInt(chat, 10), text, keys)
 }
 
@@ -103,7 +120,7 @@ func (c *Client) send(ctx context.Context, chat, text string, keys Keyboard) (in
 	}
 	err := c.call(ctx, "sendMessage", payload, &result)
 	if err == nil && result.ID <= 0 {
-		err = &httpx.Error{Kind: httpx.Protocol}
+		err = c.protocolError()
 	}
 	return result.ID, err
 }
@@ -127,13 +144,16 @@ func nonNil(keys Keyboard) Keyboard {
 }
 
 func (c *Client) Answer(ctx context.Context, id, text string) error {
+	if runes := []rune(text); len(runes) > 200 {
+		text = string(runes[:199]) + "…"
+	}
 	return c.boolean(ctx, "answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text})
 }
 func (c *Client) boolean(ctx context.Context, method string, payload any) error {
 	var result bool
 	err := c.call(ctx, method, payload, &result)
 	if err == nil && !result {
-		err = &httpx.Error{Kind: httpx.Protocol}
+		err = c.protocolError()
 	}
 	return err
 }

@@ -1,9 +1,11 @@
 package market
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,4 +155,55 @@ func newTestClient(httpClient *http.Client, retries int, rate float64) *Client {
 	h := config.HTTP{MaxRetries: retries, RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: 2 * time.Second}}
 	m := config.Market{RequestsPerSecond: rate, ForbiddenProbeInterval: config.Duration{Duration: time.Minute}}
 	return New(testhttp.URL, "test", h, m, httpClient)
+}
+
+func TestConcurrent429WaitsWithoutSpuriousPausedAndHealthTracksProtocol(t *testing.T) {
+	var calls atomic.Int64
+	httpClient := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/item/bad_item" {
+			_, _ = fmt.Fprint(w, `{"apiVersion":"2","data":{"id":"","slug":"bad_item"},"error":null}`)
+			return
+		}
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"2","data":[],"error":null}`)
+	})
+	c := newTestClient(httpClient, 1, 100)
+	c.RestorePause(time.Time{})
+	if c.PauseRemaining() != 0 {
+		t.Fatalf("zero RestorePause left pause=%s", c.PauseRemaining())
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, slug := range []string{"one", "two"} {
+		wg.Go(func() {
+			_, _, err := c.Orders(t.Context(), domain.Query{Slug: slug, Source: "all"})
+			errs <- err
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent 429 worker failed: %v", err)
+		}
+	}
+	beforeFailures := c.Health().Failures
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, _, err := c.Orders(canceledCtx, domain.Query{Slug: "canceled", Source: "all"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled: %v", err)
+	}
+	if c.Health().Failures != beforeFailures {
+		t.Fatalf("caller cancel incremented health failures: %d -> %d", beforeFailures, c.Health().Failures)
+	}
+	if _, err := c.Item(t.Context(), domain.Query{Slug: "bad_item", Source: "all"}); err == nil {
+		t.Fatal("expected protocol error for empty item id")
+	}
+	if c.Health().Error == "" || c.Health().Failures != beforeFailures+1 {
+		t.Fatalf("post-unmarshal protocol error not recorded in health: %+v", c.Health())
+	}
 }

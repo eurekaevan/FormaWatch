@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -265,10 +266,15 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 	cancel()
 	if err != nil {
 		if response != nil {
-			delay, _ := strconv.Atoi(response.Header.Get("Retry-After"))
-			retry := time.Duration(max(0, min(delay, 86400))) * time.Second
-			if date, parseErr := http.ParseTime(response.Header.Get("Retry-After")); parseErr == nil {
-				retry = min(24*time.Hour, time.Until(date))
+			var retry time.Duration
+			if header := strings.TrimSpace(response.Header.Get("Retry-After")); header != "" {
+				if delay, parseErr := strconv.Atoi(header); parseErr == nil {
+					retry = time.Duration(max(0, min(delay, 86400))) * time.Second
+				} else if errors.Is(parseErr, strconv.ErrRange) && !strings.HasPrefix(header, "-") {
+					retry = 24 * time.Hour
+				} else if date, parseErr := http.ParseTime(header); parseErr == nil {
+					retry = max(0, min(24*time.Hour, time.Until(date)))
+				}
 			}
 			code := response.StatusCode
 			return &failure{fmt.Sprintf("WebSocket handshake HTTP %d", code), retry,
@@ -278,7 +284,7 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 		var cert *tls.CertificateVerificationError
 		var dns *net.DNSError
 		switch {
-		case errors.Is(dialCtx.Err(), context.DeadlineExceeded):
+		case errors.Is(dialCtx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded):
 			return errors.New("WebSocket connection timed out")
 		case errors.As(err, &cert):
 			return errors.New("WebSocket TLS certificate verification failed")
@@ -305,6 +311,7 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 	socket.SetReadLimit(16 << 10)
 	readCtx, stopRead := context.WithCancel(context.WithoutCancel(ctx))
 	readerDone := make(chan struct{})
+	var closing atomic.Bool
 	var readErr error
 	responses := make(chan error, 1)
 	var pending envelope
@@ -335,11 +342,11 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 				}
 				event.Received, event.Generation = time.Now(), generation
 				confirmed := c.status.Subscriptions > 0
-				if valid && confirmed {
+				if valid && confirmed && !closing.Load() {
 					c.status.LastEvent = event.Received
 				}
 				c.mu.Unlock()
-				if valid && confirmed {
+				if valid && confirmed && !closing.Load() {
 					accept(event)
 				}
 			case strings.HasSuffix(env.Route, ":ok") || strings.HasSuffix(env.Route, ":error") ||
@@ -347,15 +354,18 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 				c.mu.Lock()
 				switch {
 				case env.Route == "@wfm|protect/error":
+					refused := &failure{message: "WebSocket public subscription refused", blocked: true}
 					if pending.ID != "" {
 						pending = envelope{}
-						responses <- &failure{message: "WebSocket public subscription refused", blocked: true}
-						c.mu.Unlock()
-					} else {
-						c.mu.Unlock()
-						readErr = &failure{message: "WebSocket public subscription refused", blocked: true}
-						return
+						responses <- refused
 					}
+					c.mu.Unlock()
+					readErr = refused
+					return
+				case strings.HasPrefix(env.Route, "@ws:error/cmd/") && pending.ID != "" && (env.ID == "" || env.ID == pending.ID):
+					pending = envelope{}
+					responses <- errors.New("WebSocket subscription command rejected")
+					c.mu.Unlock()
 				case pending.ID == "" || env.ID != pending.ID:
 					c.status.Unknown++
 					c.mu.Unlock()
@@ -370,7 +380,7 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 					pending = envelope{}
 					responses <- nil
 					c.mu.Unlock()
-				case env.Route == pending.Route+":error" || strings.HasPrefix(env.Route, "@ws:error/cmd/"):
+				case env.Route == pending.Route+":error":
 					pending = envelope{}
 					responses <- errors.New("WebSocket subscription command rejected")
 					c.mu.Unlock()
@@ -398,10 +408,24 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 	defer timer.Stop()
 	syncNeeded := true
 	announced := false
+	closeGracefully := func() {
+		closing.Store(true)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = socket.Close(websocket.StatusNormalClosure, "")
+		}()
+		select {
+		case <-done:
+		case <-time.After(500 * time.Millisecond):
+			_ = socket.CloseNow()
+			<-done
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			c.state(Stopping)
-			_ = socket.Close(websocket.StatusNormalClosure, "")
+			closeGracefully()
 			return ctx.Err()
 		}
 		if marketPause != nil {
@@ -430,7 +454,7 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 			}
 			c.mu.Unlock()
 			if route == "" && len(desired) == 0 {
-				_ = socket.Close(websocket.StatusNormalClosure, "")
+				closeGracefully()
 				return nil
 			}
 			if route != "" {
@@ -448,12 +472,37 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 					select {
 					case err = <-responses:
 					case <-readerDone:
-						err = errors.New("WebSocket closed during subscription update")
+						select {
+						case err = <-responses:
+						default:
+							var rejected *failure
+							if errors.As(readErr, &rejected) {
+								err = rejected
+							} else {
+								err = errors.New("WebSocket closed during subscription update")
+							}
+						}
 					case <-commandCtx.Done():
 						err = errors.New("WebSocket command acknowledgement timed out")
 					}
 				} else {
-					err = errors.New("WebSocket command write failed")
+					select {
+					case r := <-responses:
+						if r != nil {
+							err = r
+						} else {
+							err = errors.New("WebSocket command write failed")
+						}
+					case <-readerDone:
+						var rejected *failure
+						if errors.As(readErr, &rejected) {
+							err = rejected
+						} else {
+							err = errors.New("WebSocket command write failed")
+						}
+					default:
+						err = errors.New("WebSocket command write failed")
+					}
 				}
 				cancel()
 				if err != nil {

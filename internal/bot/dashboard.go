@@ -56,6 +56,7 @@ func (i *interaction) menu(ctx context.Context) error {
 		i.bot.Version, status, i.time(ctx, marketHealth.LastData), h.Active, h.Paused, count)
 	return i.view(text, "menu",
 		[]choice{button("搜索商品", "cmd search"), button("我的监控", "cmd list")},
+		[]choice{button("我的交易", "cmd trade"), button("市场机会", "screener")},
 		[]choice{button("收藏商品", "collection favorite 0"), button("最近预警", "alerts all 7d 0")},
 		[]choice{button("偏好设置", "cmd settings"), button("系统状态", "cmd status")})
 }
@@ -87,7 +88,8 @@ func displaySummaryName(w storage.WatchSummary, locale string) string {
 }
 
 func (i *interaction) dashboard(ctx context.Context, page int) error {
-	size := min(6, i.bot.Config.Telegram.WatchPageSize)
+	size := max(1, min(6, i.bot.Config.Telegram.WatchPageSize))
+	page = max(0, page)
 	list, total, err := i.bot.Store.WatchDashboard(ctx, i.session.Filter, i.session.Sort, "", page*size, size)
 	if err != nil {
 		return err
@@ -186,11 +188,12 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 	}
 	filter, period := fields[0], fields[1]
 	page, _ := parseInt(fields[2])
+	page = max(0, page)
 	since := i.now.Add(-7 * 24 * time.Hour)
 	if period == "24h" {
 		since = i.now.Add(-24 * time.Hour)
 	}
-	size := min(6, i.bot.Config.Telegram.WatchPageSize)
+	size := max(1, min(6, i.bot.Config.Telegram.WatchPageSize))
 	list, more, err := i.bot.Store.Alerts(ctx, filter, since, page*size, size)
 	if err != nil {
 		return err
@@ -283,10 +286,15 @@ func (i *interaction) alertDetail(ctx context.Context, index int) error {
 }
 
 func (i *interaction) batchSelection(ctx context.Context, mode string, page int) error {
-	size := i.bot.Config.Telegram.WatchPageSize
+	size := max(1, i.bot.Config.Telegram.WatchPageSize)
+	page = max(0, page)
 	rules, total, err := i.bot.Store.WatchDashboard(ctx, mode, "created", "", page*size, size)
 	if err != nil {
 		return err
+	}
+	last := max(total-1, 0) / size
+	if page > last {
+		return i.batchSelection(ctx, mode, last)
 	}
 	i.session.ListPage = page
 	var rows [][]choice

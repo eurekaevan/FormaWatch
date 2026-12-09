@@ -68,9 +68,10 @@ func (s *Store) BootstrapRules(ctx context.Context, seed []domain.Rule, destinat
 		if _, err := tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE outcome='running'`, at); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE EXISTS (
-			SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-			AND n.state='queued' AND n.attempts=0 AND (n.destination<>? OR EXISTS(SELECT 1 FROM rules r WHERE r.id=n.rule_id AND r.active=0)))`, destination); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE (rule_id,order_id) IN (
+			SELECT n.rule_id,n.order_id FROM notifications n LEFT JOIN rules r ON r.id=n.rule_id
+			WHERE n.state='queued' AND n.attempts=0 AND n.rule_id IS NOT NULL AND n.order_id IS NOT NULL
+			AND (n.destination<>? OR r.active=0))`, destination); err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state='queued' AND
@@ -243,9 +244,10 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 	if !change.Delete && !change.Complete && !change.Reactivate && !change.ResetLow && (r.Execution != previous.Execution || r.Priority != previous.Priority) {
 		same := r
 		same.Execution, same.Priority = previous.Execution, previous.Priority
+		same.Revision, same.CreatedAt, same.CompletedAt, same.TradePrice, same.Removed = previous.Revision, previous.CreatedAt, previous.CompletedAt, previous.TradePrice, previous.Removed
 		if reflect.DeepEqual(same, previous) {
-			if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE rule_id=? AND rule_revision=?
-				AND state IN ('queued','sending')`, r.Revision+1, r.ID, r.Revision); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE state IN ('queued','sending') AND rule_id=? AND rule_revision=?`,
+				r.Revision+1, r.ID, r.Revision); err != nil {
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE rule_id=? AND outcome='running'`, now.UnixMilli(), r.ID)
@@ -255,19 +257,19 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 
 	// Prior sends retain their cooldown and dedup state. Pending, unsent
 	// alerts are re-evaluated under the new revision on the next poll.
-	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND EXISTS (
-		SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-		AND n.state='queued' AND n.attempts=0)`, r.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE order_state SET handled=0 WHERE rule_id=? AND (rule_id,order_id) IN (
+		SELECT rule_id,order_id FROM notifications
+		WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id IS NOT NULL AND attempts=0)`, r.ID, r.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE rule_id=? AND state='queued' AND
+	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=? WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND
 		((low_event_id IS NULL AND price_event_id IS NULL) OR ? OR (price_event_id IS NOT NULL AND ?))`,
 		now.UnixMilli(), r.ID, change.Delete || change.Complete, resetStrategy); err != nil {
 		return err
 	}
-	if !change.Delete && !change.Complete && !resetStrategy {
-		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE rule_id=? AND state IN ('queued','sending')
-			AND (low_event_id IS NOT NULL OR price_event_id IS NOT NULL)`, r.Revision+1, r.ID); err != nil {
+	if !change.Delete && !change.Complete {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE state IN ('queued','sending') AND rule_id=?
+			AND (low_event_id IS NOT NULL OR (price_event_id IS NOT NULL AND NOT ?))`, r.Revision+1, r.ID, resetStrategy); err != nil {
 			return err
 		}
 	}

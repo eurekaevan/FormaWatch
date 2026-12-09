@@ -51,7 +51,7 @@ func market(ctx context.Context, client *http.Client) error {
 	req.Header.Set("Platform", "pc")
 	req.Header.Set("Crossplay", "true")
 	req.Header.Set("Language", "en")
-	req.Header.Set("User-Agent", "FormaWatch/0.5.5")
+	req.Header.Set("User-Agent", "FormaWatch/0.6.0")
 	var result struct {
 		Version string          `json:"apiVersion"`
 		Error   json.RawMessage `json:"error"`

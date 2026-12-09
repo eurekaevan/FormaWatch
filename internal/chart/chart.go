@@ -9,6 +9,8 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"slices"
+	"strings"
 	"time"
 
 	"golang.org/x/image/font"
@@ -36,6 +38,7 @@ var (
 
 type Series struct {
 	Buy, Sell, Events []domain.PricePoint
+	Baseline          []domain.PricePoint // Non-nil for replay charts, even without a valid baseline.
 }
 
 // Render draws representative observations. Lines and bands break when
@@ -44,13 +47,35 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !from.Before(to) || len(data.Sell)+len(data.Buy) == 0 {
+	if !from.Before(to) {
+		return nil, fmt.Errorf("no prices in the chart interval")
+	}
+	filterPoints := func(in []domain.PricePoint) []domain.PricePoint {
+		if in == nil {
+			return nil
+		}
+		out := make([]domain.PricePoint, 0, len(in))
+		for _, p := range in {
+			if p.Price > 0 && !p.At.Before(from) && !p.At.After(to) {
+				out = append(out, p)
+			}
+		}
+		if !slices.IsSortedFunc(out, func(a, b domain.PricePoint) int { return a.At.Compare(b.At) }) {
+			slices.SortFunc(out, func(a, b domain.PricePoint) int { return a.At.Compare(b.At) })
+		}
+		return out
+	}
+	sell := filterPoints(data.Sell)
+	buy := filterPoints(data.Buy)
+	events := filterPoints(data.Events)
+	baseline := filterPoints(data.Baseline)
+	if len(sell)+len(buy) == 0 {
 		return nil, fmt.Errorf("no prices in the chart interval")
 	}
 	const left, right, top, bottom = 72, width - 28, 78, height - 65
 	var low, high int
 	have := false
-	for _, points := range [][]domain.PricePoint{data.Sell, data.Buy, data.Events} {
+	for _, points := range [][]domain.PricePoint{sell, buy, events, baseline} {
 		for _, p := range points {
 			if !have {
 				low, high, have = p.Price, p.Price, true
@@ -67,9 +92,9 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 	fill(canvas, canvas.Bounds(), color.RGBA{249, 251, 254, 255})
 	fill(canvas, image.Rect(left, top, right+1, bottom+1), color.White)
-	label(canvas, left, 27, title, ink)
-	label(canvas, left, 47, attributes, ink)
-	label(canvas, left, 65, "Listing price (p / trade)     Times shown in UTC", ink)
+	labelMax(canvas, left, 27, right, title, ink)
+	labelMax(canvas, left, 47, right, attributes, ink)
+	labelMax(canvas, left, 65, right, "Listing price (p / trade)     Times shown in UTC", ink)
 	span := float64(to.Sub(from))
 	x := func(at time.Time) int {
 		pos := left + int(float64(right-left)*float64(at.Sub(from))/span)
@@ -80,20 +105,33 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 		return min(max(pos, top), bottom)
 	}
 	for i := 0; i <= 4; i++ {
-		price := low + (high-low)*i/4
+		price := low + int(int64(high-low)*int64(i)/4)
 		h := y(float64(price))
 		fill(canvas, image.Rect(left, h, right+1, h+1), grid)
-		label(canvas, 14, h+4, fmt.Sprint(price), ink)
+		labelMax(canvas, 8, h+4, left-4, fmt.Sprint(price), ink)
 		at := from.Add(time.Duration(span * float64(i) / 4))
 		pos := x(at)
 		fill(canvas, image.Rect(pos, top, pos+1, bottom), grid)
-		label(canvas, min(pos-20, width-82), bottom+20, at.UTC().Format("01-02 15:04"), ink)
+		labelMax(canvas, min(pos-20, width-82), bottom+20, width-4, at.UTC().Format("01-02 15:04"), ink)
 	}
-	points := data.Sell
+	points := sell
 	if len(points) == 0 {
-		points = data.Buy
+		points = buy
 	}
-	rolling, err := rollingPrices(ctx, points)
+	var rolling []domain.Distribution
+	var err error
+	if baseline == nil {
+		rolling, err = rollingPrices(ctx, points)
+	}
+	for i, p := range baseline {
+		px, py := x(p.At), y(float64(p.Price))
+		if i > 0 && p.At.Sub(baseline[i-1].At) <= maxGap {
+			prev := baseline[i-1]
+			line(canvas, x(prev.At), y(float64(prev.Price)), px, py, median)
+		} else if i+1 == len(baseline) || baseline[i+1].At.Sub(p.At) > maxGap {
+			fill(canvas, image.Rect(px-1, py-1, px+2, py+2), median)
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +161,7 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	for _, side := range []struct {
 		points []domain.PricePoint
 		color  color.RGBA
-	}{{data.Sell, ask}, {data.Buy, bid}} {
+	}{{sell, ask}, {buy, bid}} {
 		for i, p := range side.points {
 			px, py := x(p.At), y(float64(p.Price))
 			if i > 0 && p.At.Sub(side.points[i-1].At) <= maxGap {
@@ -133,14 +171,19 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 			fill(canvas, image.Rect(px-1, py-1, px+2, py+2), side.color)
 		}
 	}
-	for _, p := range data.Events {
+	for _, p := range events {
 		px, py := x(p.At), y(float64(p.Price))
 		fill(canvas, image.Rect(px-3, py-3, px+4, py+4), event)
 	}
 	label(canvas, left, height-14, "Best ask", ask)
 	label(canvas, left+100, height-14, "Best bid", bid)
-	label(canvas, left+198, height-14, "24h median / P10-P90", median)
-	label(canvas, left+380, height-14, "Price event", event)
+	if baseline != nil {
+		label(canvas, left+198, height-14, "Replay baseline", median)
+		label(canvas, left+380, height-14, "Replay signal", event)
+	} else {
+		label(canvas, left+198, height-14, "24h median / P10-P90", median)
+		label(canvas, left+380, height-14, "Price event", event)
+	}
 	label(canvas, left+496, height-14, "Gap > 90 min", ink)
 	var output bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
@@ -173,6 +216,33 @@ func rollingPrices(ctx context.Context, points []domain.PricePoint) ([]domain.Di
 func label(dst draw.Image, x, y int, text string, c color.Color) {
 	d := font.Drawer{Dst: dst, Src: image.NewUniform(c), Face: basicfont.Face7x13, Dot: fixed.P(x, y)}
 	d.DrawString(text)
+}
+
+func labelMax(dst draw.Image, x, y, maxX int, text string, c color.Color) {
+	maxChars := (maxX - x) / basicfont.Face7x13.Advance
+	if maxChars <= 0 {
+		return
+	}
+	var b strings.Builder
+	for _, r := range text {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t':
+			b.WriteByte(' ')
+		case r >= 0x20 && r <= 0x7e:
+			b.WriteByte(byte(r))
+		default:
+			b.WriteByte('?')
+		}
+	}
+	clean := b.String()
+	if len(clean) > maxChars {
+		if maxChars > 3 {
+			clean = clean[:maxChars-3] + "..."
+		} else {
+			clean = clean[:maxChars]
+		}
+	}
+	label(dst, x, y, clean, c)
 }
 
 func fill(dst draw.Image, r image.Rectangle, c color.Color) {

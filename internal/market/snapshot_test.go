@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -177,5 +178,186 @@ func TestScheduledReadOutlivesFailedEarlyFlight(t *testing.T) {
 	}
 	if err := <-done; err == nil {
 		t.Fatal("early request unexpectedly succeeded")
+	}
+}
+
+func TestIdleSnapshotSharesBudgetAndDoesNotQueue(t *testing.T) {
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	client := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[],"error":null}`)
+	})
+	c := New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: 1}, client)
+	c.EnableCache(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	q := domain.Query{Slug: "first", Source: "all"}
+	done := make(chan error, 1)
+	go func() { _, err := c.Snapshot(ctx, q); done <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	other := domain.Query{Slug: "second", Source: "all"}
+	if _, err := c.IdleSnapshot(ctx, other); !errors.Is(err, ErrIdleBudget) {
+		t.Fatal(err)
+	}
+	joined := make(chan error, 1)
+	joinCtx, cancelJoin := context.WithCancel(ctx)
+	go func() { _, err := c.IdleSnapshot(joinCtx, q); joined <- err }()
+	cancelJoin()
+	if err := <-joined; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.IdleSnapshot(ctx, other); !errors.Is(err, ErrIdleBudget) || calls.Load() != 1 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+// Observing Done distinguishes an in-flight waiter from an independent fetch.
+type waitObserved struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *waitObserved) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+func TestNormalSnapshotRetriesAfterFailedIdleLeader(t *testing.T) {
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	client := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			close(entered)
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[],"error":null}`)
+	})
+	c := New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: 100}, client)
+	c.EnableCache(time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	q := domain.Query{Slug: "same", Source: "all"}
+	idle := make(chan error, 1)
+	go func() { _, err := c.IdleSnapshot(ctx, q); idle <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	wait := &waitObserved{Context: ctx, waiting: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { _, err := c.Snapshot(wait, q); done <- err }()
+	select {
+	case <-wait.waiting:
+	case <-ctx.Done():
+		t.Fatal("monitor did not join the idle request")
+	}
+	close(release)
+	if err := <-idle; err == nil {
+		t.Fatal("idle failure missing")
+	}
+	if err := <-done; err != nil || calls.Load() != 2 {
+		t.Fatal(err, calls.Load())
+	}
+}
+
+func TestSingleflightEarlyFailureManualSourceAndLastSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var calls atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	client := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(entered)
+			<-release
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if n == 3 {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(40 * time.Millisecond):
+			}
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"2","data":[],"error":null}`)
+	})
+	c := New(testhttp.URL, "test", config.HTTP{MaxRetries: 1, RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: time.Second}}, config.Market{RequestsPerSecond: 100}, client)
+	c.EnableCache(0)
+	q := domain.Query{Slug: "item", Source: "all", Rank: -1}
+
+	// 1. Scheduled follower retries after unretried early 502 failure.
+	earlyDone := make(chan error, 1)
+	go func() {
+		_, err := c.Confirm(ctx, q, Confirmation{Source: Realtime, Received: time.Now()})
+		earlyDone <- err
+	}()
+	<-entered
+	wait := &waitObserved{Context: ctx, waiting: make(chan struct{})}
+	schedDone := make(chan error, 1)
+	go func() { _, err := c.Snapshot(wait, q); schedDone <- err }()
+	<-wait.waiting
+	close(release)
+	if err := <-earlyDone; err == nil {
+		t.Fatal("expected early 502 error")
+	}
+	if err := <-schedDone; err != nil || calls.Load() != 2 {
+		t.Fatalf("scheduled follower did not retry failed early flight: err=%v calls=%d", err, calls.Load())
+	}
+	// 2. EnableCache(0) still populates LastSnapshot.
+	if _, ok := c.LastSnapshot(q); !ok {
+		t.Fatal("LastSnapshot empty when ttl=0")
+	}
+	// 3. Scheduled follower joining in-flight Manual request keeps Scheduled SampleSource.
+	c.EnableCache(time.Minute)
+	var wg sync.WaitGroup
+	var schedSnap Snapshot
+	wg.Go(func() { _, _ = c.QuoteSnapshot(ctx, q, true) })
+	time.Sleep(10 * time.Millisecond)
+	wg.Go(func() {
+		var err error
+		schedSnap, err = c.Snapshot(ctx, q)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	wg.Wait()
+	if schedSnap.SampleSource() != Scheduled {
+		t.Fatalf("joined scheduled snapshot got source=%q want %q", schedSnap.SampleSource(), Scheduled)
+	}
+	// 4. Successful Confirm keeps LastSnapshot populated while forcing next Snapshot to miss cache.
+	if _, err := c.Confirm(ctx, q, Confirmation{Source: Realtime, Received: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.LastSnapshot(q); !ok {
+		t.Fatal("LastSnapshot cleared by Confirm")
+	}
+	nextSnap, err := c.Snapshot(ctx, q)
+	if err != nil || nextSnap.Cached {
+		t.Fatalf("Snapshot reused noReuse confirm cache: %+v %v", nextSnap, err)
 	}
 }

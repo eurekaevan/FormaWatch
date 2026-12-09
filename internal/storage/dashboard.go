@@ -22,8 +22,10 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	// Look up the latest comparable snapshot using the per-rule time index.
 	// Configuration changes that affect only scheduling do not invalidate it.
 	const snapshot = `SELECT s.id FROM listing_snapshots s WHERE s.rule_id=r.id AND
-	  json_extract(s.rule_config,'$.Slug','$.Platform','$.Crossplay','$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Subtype','$.Status','$.MinQuantity','$.Side','$.Source')
-	  =json_extract(r.config,'$.Slug','$.Platform','$.Crossplay','$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Subtype','$.Status','$.MinQuantity','$.Side','$.Source')
+	  json_extract(s.rule_config,'$.Slug','$.Platform','$.Crossplay','$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Status','$.MinQuantity','$.Side','$.Source')
+	  =json_extract(r.config,'$.Slug','$.Platform','$.Crossplay','$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Status','$.MinQuantity','$.Side','$.Source')
+	  AND COALESCE(json_extract(s.rule_config,'$.Subtype'),'')=COALESCE(json_extract(r.config,'$.Subtype'),'')
+	  AND COALESCE(json_extract(s.rule_config,'$.Mode'),'threshold')=COALESCE(json_extract(r.config,'$.Mode'),'threshold')
 	  ORDER BY s.collected_at DESC,s.id DESC LIMIT 1`
 	const condition = `r.removed=0 AND (?='' OR r.id=?) AND CASE ?
 	  WHEN 'active' THEN r.active=1
@@ -48,8 +50,11 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	    COALESCE(l.initial_price,0) initial,COALESCE(l.current_price,0) current_price,COALESCE(l.lowest_price,0) lowest,
 	    COALESCE(l.break_count,0) breaks,l.broken_at,l.checked_at,
 	    CASE WHEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high') THEN i.current_price
+	      WHEN json_extract(r.config,'$.Mode')='new_low' AND l.checked_at IS NOT NULL AND (s.collected_at IS NULL OR l.checked_at/1000000>=s.collected_at) THEN l.current_price
 	      ELSE CASE WHEN json_extract(r.config,'$.Side')='buy' THEN json_extract(s.quote_json,'$.buy.max') ELSE json_extract(s.quote_json,'$.sell.min') END END price,
-	    CASE WHEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high') THEN i.collected_at ELSE s.collected_at END AS sample,
+	    CASE WHEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high') THEN CASE WHEN i.current_price IS NOT NULL AND i.valid_at>0 THEN i.valid_at ELSE i.collected_at END
+	      WHEN json_extract(r.config,'$.Mode')='new_low' AND l.checked_at IS NOT NULL AND (s.collected_at IS NULL OR l.checked_at/1000000>=s.collected_at) THEN l.checked_at/1000000
+	      ELSE s.collected_at END AS sample,
 	    COALESCE(t.finished_at,t.started_at) task,COALESCE(t.outcome,'') outcome,
 	    NULLIF(max(COALESCE(l.broken_at/1000000,0),
 	      COALESCE((SELECT n.created_at FROM notifications n WHERE n.rule_id=r.id ORDER BY n.created_at DESC,n.id DESC LIMIT 1),0),
@@ -117,7 +122,7 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 	  FROM low_price_events e LEFT JOIN notifications n ON n.low_event_id=e.id
 	  WHERE e.collected_at>=? AND ? IN ('all','new_low')
 	  UNION ALL
-	  SELECT n.id,'threshold',n.rule_id,COALESCE(n.item_slug,json_extract(r.config,'$.Slug')),n.text,n.state,n.price,n.created_at,n.attempts
+	  SELECT n.id,'threshold',n.rule_id,COALESCE(n.item_slug,json_extract(r.config,'$.Slug'),''),n.text,n.state,n.price,n.created_at,n.attempts
 	  FROM notifications n JOIN rules r ON r.id=n.rule_id
 	  WHERE n.low_event_id IS NULL AND n.price_event_id IS NULL AND n.created_at>=? AND ? IN ('all','threshold')
 	  UNION ALL

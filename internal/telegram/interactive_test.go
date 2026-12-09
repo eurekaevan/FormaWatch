@@ -84,3 +84,37 @@ func TestCallbackExpiredDoesNotDegradeAvailabilityAndRetryAfterCapped(t *testing
 		t.Fatalf("retry_after was not capped: %v", err)
 	}
 }
+
+func TestTelegramAuditRegressions(t *testing.T) {
+	noColon := New(testhttp.URL+"/", "secret-token-without-colon", "1", testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/botsecret-token-without-colon/getMe":
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"is_bot":false}}`)
+		case "/botsecret-token-without-colon/answerCallbackQuery":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: text is too long"}`)
+		case "/botsecret-token-without-colon/editMessageText":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: MESSAGE_ID_INVALID"}`)
+		}
+	}))
+	if id := noColon.BotID(); id != "" {
+		t.Fatalf("BotID leaked raw token without colon: %q", id)
+	}
+	key := noColon.LockKey()
+	if len(key) != 32 || strings.Contains(key, "secret") {
+		t.Fatalf("unexpected LockKey: %q", key)
+	}
+	if err := noColon.Answer(t.Context(), "cb", "ok"); errors.Is(err, ErrCallbackExpired) || err == nil {
+		t.Fatalf("non-expiry 400 misclassified as ErrCallbackExpired: %v", err)
+	}
+	if noColon.Availability() != "unavailable" {
+		t.Fatalf("non-expiry 400 did not mark unavailable: %s", noColon.Availability())
+	}
+	if err := noColon.EditText(t.Context(), 1, 2, "hi", nil); !errors.Is(err, ErrEditUnavailable) {
+		t.Fatalf("MESSAGE_ID_INVALID not mapped to ErrEditUnavailable: %v", err)
+	}
+	if err := noColon.GetMe(t.Context()); err == nil || noColon.Availability() != "unavailable" {
+		t.Fatalf("non-bot getMe failed to set unavailable: err=%v avail=%s", err, noColon.Availability())
+	}
+}

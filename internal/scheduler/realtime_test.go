@@ -377,3 +377,34 @@ func TestRealtimeCoalesceExtendsExpiryEvictsReconciliationAndMatchesZeroPerTrade
 		t.Fatal("NewHigh rejected WS event with perTrade=0")
 	}
 }
+
+func TestRealtimeCrossplayPauseOrderingAndStaleBatchBudget(t *testing.T) {
+	p := watchProfile{
+		rule: domain.Rule{ID: "r1", Slug: "item", Side: "sell", Platform: "pc", Crossplay: true, Status: "any", Target: 50, MinQuantity: 1, Revision: 1},
+	}
+	ev := testEvent("o1", "sell", 40)
+	ev.User.Crossplay = new(false)
+	if p.matches(ev) {
+		t.Fatal("pc crossplay=true rule matched pc crossplay=false event")
+	}
+	pause := time.Second
+	rt := NewRealtime(nil, nil, config.Realtime{
+		QueueCapacity: 4, RequestsPerSecond: 1,
+		Coalesce: config.Duration{Duration: time.Millisecond}, CandidateTTL: config.Duration{Duration: time.Minute},
+		MinimumInterval: config.Duration{Duration: 10 * time.Second},
+	}, 4, func() time.Duration { return pause }, nil)
+	now := time.Now()
+	rt.last[p.rule.Query()] = now
+	rt.enqueue(p.rule, now, "o1")
+	_, batch, deadline := rt.next(now.Add(500*time.Millisecond), nil)
+	if batch != nil || deadline.Before(now.Add(9*time.Second)) {
+		t.Fatalf("shorter pause overwrote longer minimum interval due: batch=%+v deadline=%s", batch, deadline.Sub(now))
+	}
+	// Stale batch whose rule is absent from jobs must not consume budget or increment Requests.
+	pause = 0
+	rt.last[p.rule.Query()] = time.Time{}
+	_, batch, _ = rt.nextFor(now.Add(5*time.Millisecond), nil, map[string]*scheduled{})
+	if batch != nil || rt.Stats().Requests != 0 || rt.Stats().QueueDepth != 0 {
+		t.Fatalf("stale batch consumed budget or remained queued: batch=%+v stats=%+v", batch, rt.Stats())
+	}
+}

@@ -138,7 +138,7 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 				earlyRunning = earlyRunning || batch.early
 			}
 			if !earlyRunning {
-				query, pending, next := rt.next(now, active)
+				query, pending, next := rt.nextFor(now, active, jobs)
 				if !next.IsZero() && (deadline.IsZero() || next.Before(deadline)) {
 					deadline = next
 				}

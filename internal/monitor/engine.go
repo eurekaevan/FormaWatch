@@ -86,11 +86,18 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 		if err == nil && !exists {
 			var local market.CatalogItem
 			local, err = e.Store.CatalogItem(ctx, q.Slug)
-			if err == nil && local.ID == "" {
-				return nil
+			if err == nil && local.ID != "" {
+				item = domain.Item{ID: local.ID, Slug: local.Slug, Name: local.Name(q.Language), MaxRank: local.MaxRank,
+					EnglishName: local.Languages["en"].Name, ChineseName: local.Languages["zh-hans"].Name}
+			} else if err == nil {
+				item, exists, err = e.Store.ItemAnyLanguage(ctx, q.Slug)
+				if err == nil && !exists {
+					return nil
+				}
 			}
-			item = domain.Item{ID: local.ID, Slug: local.Slug, Name: local.Name(q.Language), MaxRank: local.MaxRank,
-				EnglishName: local.Languages["en"].Name, ChineseName: local.Languages["zh-hans"].Name}
+		}
+		if err == nil && item.EnglishName == "" {
+			item = e.fillEnglishName(ctx, q, item)
 		}
 	} else {
 		item, err = e.item(ctx, q)
@@ -117,13 +124,24 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 	} else {
 		sample, err = e.Market.Snapshot(ctx, q)
 		if err == nil && sample.Cached {
+			sampleAt := sample.At.Truncate(time.Millisecond)
 			for _, r := range valid {
-				if !r.WatchMode().Intelligent() {
-					continue
+				var observed time.Time
+				var stateErr error
+				switch {
+				case r.WatchMode().Intelligent():
+					var state storage.StrategyState
+					state, stateErr = e.Store.StrategyState(ctx, r.ID)
+					observed = state.Collected
+				case r.WatchMode() == domain.NewLow:
+					var state storage.LowState
+					state, stateErr = e.Store.LowState(ctx, r.ID)
+					observed = state.Checked
+				default:
+					observed, _, _, stateErr = e.Store.ObservationTimes(ctx, r.ID)
 				}
-				state, stateErr := e.Store.StrategyState(ctx, r.ID)
-				if stateErr == nil && (state.Collected.Before(sample.At.Truncate(time.Millisecond)) ||
-					r.Interval > 0 && !state.Collected.IsZero() && time.Since(state.Collected) >= r.Interval) {
+				if stateErr != nil || observed.Before(sampleAt) ||
+					r.Interval > 0 && !observed.IsZero() && time.Since(observed) >= r.Interval {
 					sample, err = e.Market.FreshSnapshot(ctx, q)
 					break
 				}
@@ -229,14 +247,14 @@ func (e *Engine) item(ctx context.Context, q domain.Query) (domain.Item, error) 
 		return domain.Item{}, fmt.Errorf("read item cache: %w", err)
 	}
 	if exists && time.Since(at) < e.MetadataTTL {
-		return cached, nil
+		return e.fillEnglishName(ctx, q, cached), nil
 	}
 	item, err := e.Market.Item(ctx, q)
 	if err != nil {
 		var failure *httpx.Error
 		if exists && errors.As(err, &failure) && (failure.Kind == httpx.Network || failure.Kind == httpx.Server) {
 			e.Log.Warn("using stale item metadata", "slug", q.Slug, "error", err)
-			return cached, nil
+			return e.fillEnglishName(ctx, q, cached), nil
 		}
 		return domain.Item{}, err
 	}
@@ -244,6 +262,28 @@ func (e *Engine) item(ctx context.Context, q domain.Query) (domain.Item, error) 
 		return domain.Item{}, fmt.Errorf("save item cache: %w", err)
 	}
 	return item, nil
+}
+
+func (e *Engine) fillEnglishName(ctx context.Context, q domain.Query, item domain.Item) domain.Item {
+	if item.EnglishName != "" {
+		return item
+	}
+	if q.Language == "en" {
+		item.EnglishName = item.Name
+		return item
+	}
+	if catalog, err := e.Store.CatalogItem(ctx, q.Slug); err == nil && catalog.ID != "" {
+		if name := catalog.Languages["en"].Name; name != "" {
+			item.EnglishName = name
+			return item
+		}
+	}
+	enQuery := q
+	enQuery.Language = "en"
+	if en, _, exists, err := e.Store.Item(ctx, enQuery); err == nil && exists && en.Name != "" {
+		item.EnglishName = en.Name
+	}
+	return item
 }
 
 func (e *Engine) finishBatch(ctx context.Context, rules []domain.Rule, cause error) error {
@@ -321,7 +361,8 @@ func (e *Engine) lowNames(ctx context.Context, q domain.Query, item domain.Item)
 		}
 		localized := q
 		localized.Language = entry.lang
-		lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+		timeout := max(5*time.Second, min(2*time.Minute, e.Market.LimiterSpacing()+5*time.Second))
+		lookup, cancel := context.WithTimeout(ctx, timeout)
 		alternate, err := e.item(lookup, localized)
 		cancel()
 		if err == nil {

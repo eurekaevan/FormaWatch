@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -10,7 +11,7 @@ import (
 	"formawatch/internal/market"
 )
 
-const analysisBucket = 30 * time.Minute
+const analysisBucket = domain.PriceBucket
 
 type SeriesHistory struct {
 	Points       []domain.PricePoint
@@ -24,6 +25,7 @@ type SeriesHistory struct {
 type PriceSample struct {
 	At                 time.Time
 	Series, APIVersion string
+	ObservationSource  string
 	Price              *int
 	Listings           int
 }
@@ -34,7 +36,7 @@ func (s *Store) SamplePage(ctx context.Context, r domain.Rule, from, to time.Tim
 	if !from.Before(to) || to.Sub(from) > 90*24*time.Hour {
 		return nil, time.Time{}, fmt.Errorf("price export range must be positive and at most 90 days")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT series,collected_at,price,listings,api_version FROM (
+	rows, err := s.db.QueryContext(ctx, `SELECT series,collected_at,price,listings,api_version,observation_source FROM (
 		SELECT * FROM (SELECT * FROM price_samples WHERE series=?1 AND collected_at>=?3 AND collected_at<?4
 			ORDER BY collected_at DESC LIMIT ?5)
 		UNION ALL
@@ -50,7 +52,7 @@ func (s *Store) SamplePage(ctx context.Context, r domain.Rule, from, to time.Tim
 	for rows.Next() {
 		var sample PriceSample
 		var at int64
-		if err := rows.Scan(&sample.Series, &at, &sample.Price, &sample.Listings, &sample.APIVersion); err != nil {
+		if err := rows.Scan(&sample.Series, &at, &sample.Price, &sample.Listings, &sample.APIVersion, &sample.ObservationSource); err != nil {
 			return nil, time.Time{}, err
 		}
 		sample.At = time.UnixMilli(at)
@@ -161,4 +163,86 @@ func (s *Store) PriceEventPoints(ctx context.Context, series string, from, to ti
 		points = append(points, domain.PricePoint{At: time.UnixMilli(at), Price: price})
 	}
 	return points, rows.Err()
+}
+
+// AnalyticalSeries selects exact series and explicit observation sources. It
+// returns the latest valid price per bucket without treating empty responses
+// as zero. Legacy rows are only reported as present, never used here.
+func (s *Store) AnalyticalSeries(ctx context.Context, series string, from, to time.Time, manual bool) ([]domain.PricePoint, domain.DataQuality, error) {
+	if !from.Before(to) || to.Sub(from) > 120*24*time.Hour {
+		return nil, domain.DataQuality{}, fmt.Errorf("analysis range must be positive and at most 120 days")
+	}
+	const window = `series=?1 AND collected_at>=?2 AND collected_at<?3`
+	rows, err := s.db.QueryContext(ctx, `WITH bins AS (
+		SELECT max(collected_at) last,count(*) valid FROM price_samples WHERE `+window+`
+		AND price>0 AND (observation_source='scheduled' OR (?5 AND observation_source='manual')) GROUP BY collected_at/?4
+	) SELECT bins.last,p.price,bins.valid,0 FROM bins JOIN price_samples p ON p.series=?1 AND p.collected_at=bins.last
+	UNION ALL SELECT NULL,NULL,0,EXISTS(SELECT 1 FROM price_samples WHERE `+window+` AND observation_source='legacy')
+	ORDER BY 1`, series, from.UnixMilli(), to.UnixMilli(), domain.PriceBucket.Milliseconds(), manual)
+	if err != nil {
+		return nil, domain.DataQuality{}, err
+	}
+	defer func() { _ = rows.Close() }()
+	var points []domain.PricePoint
+	var count int
+	var legacy bool
+	for rows.Next() {
+		var at, price sql.NullInt64
+		var n int
+		var old bool
+		if err := rows.Scan(&at, &price, &n, &old); err != nil {
+			return nil, domain.DataQuality{}, err
+		}
+		legacy = legacy || old
+		if at.Valid {
+			points = append(points, domain.PricePoint{At: time.UnixMilli(at.Int64), Price: int(price.Int64)})
+			count += n
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, domain.DataQuality{}, err
+	}
+	quality := domain.AssessQuality(points, from, to, count)
+	quality.Legacy, quality.Policy = legacy, "scheduled"
+	if manual {
+		quality.Policy += "+manual"
+	}
+	return points, quality, nil
+}
+
+// ReferenceQuote is the last actual response, including a nil price when that
+// response had no qualifying listing. It never substitutes an older price.
+type ReferenceQuote struct {
+	Price  *int
+	At     time.Time
+	Source string
+}
+
+func (s *Store) ReferenceQuotes(ctx context.Context, keys []string, from, to time.Time) (map[string]ReferenceQuote, error) {
+	result := make(map[string]ReferenceQuote, len(keys))
+	if len(keys) == 0 {
+		return result, nil
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.series,p.price,p.collected_at,p.observation_source FROM (SELECT DISTINCT value AS series FROM json_each(?)) j
+	JOIN price_samples p ON p.series=j.series AND p.collected_at=(SELECT collected_at FROM price_samples
+	WHERE series=j.series AND collected_at>=? AND collected_at<=? ORDER BY collected_at DESC LIMIT 1)`, string(raw), from.UnixMilli(), to.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var q ReferenceQuote
+		var series string
+		var at int64
+		if err = rows.Scan(&series, &q.Price, &at, &q.Source); err != nil {
+			return nil, err
+		}
+		q.At = time.UnixMilli(at)
+		result[series] = q
+	}
+	return result, rows.Err()
 }

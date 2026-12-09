@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"syscall"
+	"time"
 )
 
 func TargetSchema() (int, error) {
@@ -29,15 +31,26 @@ func openDiagnostic(path string) (*sql.DB, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("database path must be absolute")
 	}
-	info, err := os.Lstat(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
+	}
+	info, err := file.Stat()
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return nil, errors.Join(err, closeErr)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("database must be a private regular file")
 	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	return sql.Open("sqlite", dsn.String())
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
 }
 
 // CheckDatabase reads committed data, including a live WAL, without migrating.
@@ -47,14 +60,19 @@ func CheckDatabase(ctx context.Context, path string) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var result string
-	if err := db.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&result); err != nil {
+	if err := tx.QueryRowContext(ctx, "PRAGMA integrity_check(1)").Scan(&result); err != nil {
 		return 0, fmt.Errorf("SQLite integrity check: %w", err)
 	}
 	if result != "ok" {
 		return 0, errors.New("SQLite integrity check failed")
 	}
-	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
+	rows, err := tx.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
 		return 0, err
 	}
@@ -65,7 +83,39 @@ func CheckDatabase(ctx context.Context, path string) (int, error) {
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	return schema(ctx, db)
+	var version int
+	err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)
+	return version, err
+}
+
+// ReadOnlyPausedUntil reads the persisted market pause without creating or migrating the DB.
+func ReadOnlyPausedUntil(ctx context.Context, path string) (time.Time, bool, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, false, nil
+	}
+	db, err := openDiagnostic(path)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	defer func() { _ = db.Close() }()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return time.Time{}, true, err
+	}
+	if version == 0 {
+		return time.Time{}, true, nil
+	}
+	var value int64
+	err = tx.QueryRowContext(ctx, `SELECT value FROM service_state WHERE key='market_forbidden_until'`).Scan(&value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, true, nil
+	}
+	return time.UnixMilli(value), true, err
 }
 
 // BackupDatabase uses SQLite's transactional snapshot, including committed WAL

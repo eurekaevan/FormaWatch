@@ -84,11 +84,19 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("unsupported schema version %d", current)
 	}
 	var mode string
-	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+	if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
 		return err
 	}
 	if mode != "wal" {
-		return fmt.Errorf("WAL not available (journal mode %q)", mode)
+		if err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+			return err
+		}
+		if mode != "wal" {
+			return fmt.Errorf("WAL not available (journal mode %q)", mode)
+		}
+	}
+	if current == len(entries) {
+		return nil
 	}
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		var current int
@@ -135,6 +143,16 @@ func (s *Store) Item(ctx context.Context, q domain.Query) (domain.Item, time.Tim
 		return item, time.Time{}, false, nil
 	}
 	return item, time.UnixMilli(fetched), err == nil, err
+}
+
+func (s *Store) ItemAnyLanguage(ctx context.Context, slug string) (domain.Item, bool, error) {
+	item := domain.Item{Slug: slug}
+	err := s.db.QueryRowContext(ctx, `SELECT item_id,name,max_rank FROM items WHERE slug=? ORDER BY language='en' DESC,fetched_at DESC LIMIT 1`,
+		slug).Scan(&item.ID, &item.Name, &item.MaxRank)
+	if errors.Is(err, sql.ErrNoRows) {
+		return item, false, nil
+	}
+	return item, err == nil, err
 }
 
 func (s *Store) SaveItem(ctx context.Context, item domain.Item, language string, at time.Time) error {
@@ -197,9 +215,9 @@ func (s *Store) Prune(ctx context.Context, before, ordersBefore time.Time) error
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM order_state WHERE last_seen < ? AND last_attempt < ? AND NOT EXISTS
-			(SELECT 1 FROM notifications n WHERE n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id
-			AND n.state IN ('queued','sending'))`, ordersBefore.UnixMilli(), ordersBefore.UnixMilli()); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM order_state WHERE (rule_id IN (SELECT id FROM rules WHERE removed=1) OR (last_seen < ? AND last_attempt < ?)) AND NOT EXISTS
+			(SELECT 1 FROM notifications n WHERE n.state IN ('queued','sending') AND n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id)`,
+			ordersBefore.UnixMilli(), ordersBefore.UnixMilli()); err != nil {
 			return err
 		}
 		return nil

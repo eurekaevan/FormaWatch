@@ -18,8 +18,14 @@ func (c *Client) SendCSV(ctx context.Context, chat int64, caption string, csv []
 }
 
 func (c *Client) upload(ctx context.Context, chat int64, method, field, filename, caption string, data []byte) error {
+	if chat == 0 {
+		return errors.New("telegram chat ID is required")
+	}
 	if len(data) == 0 || len(data) > 2<<20 {
 		return errors.New("attachment must be 1 byte to 2 MiB")
+	}
+	if runes := []rune(caption); len(runes) > 1024 {
+		caption = string(runes[:1023]) + "…"
 	}
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
@@ -48,8 +54,8 @@ func (c *Client) upload(ctx context.Context, chat int64, method, field, filename
 	if err := c.request(ctx, method, req, &message); err != nil {
 		return err
 	}
-	if message.ID == 0 {
-		return errors.New("media response is missing message ID")
+	if message.ID <= 0 {
+		return c.protocolError()
 	}
 	return nil
 }

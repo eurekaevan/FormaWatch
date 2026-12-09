@@ -30,7 +30,11 @@ type Client struct {
 	healthMu      sync.Mutex
 	health        Health
 	blockedUntil  atomic.Int64
+	throttleMu    sync.Mutex
+	throttleUntil time.Time
 }
+
+var errLimiterDeadline = errors.New("market limiter deadline exceeded")
 
 func New(base, version string, h config.HTTP, m config.Market, client *http.Client) *Client {
 	return &Client{
@@ -42,11 +46,63 @@ func New(base, version string, h config.HTTP, m config.Market, client *http.Clie
 
 // RestorePause is called before the scheduler starts.
 func (c *Client) RestorePause(until time.Time) {
+	if until.IsZero() {
+		c.blockedUntil.Store(0)
+		return
+	}
 	c.blockedUntil.Store(until.UnixNano())
 }
 
+func (c *Client) forbiddenRemaining() time.Duration {
+	until := c.blockedUntil.Load()
+	if until <= 0 {
+		return 0
+	}
+	return max(0, time.Until(time.Unix(0, until)))
+}
+
+func (c *Client) throttleRemaining() time.Duration {
+	c.throttleMu.Lock()
+	until := c.throttleUntil
+	c.throttleMu.Unlock()
+	if until.IsZero() {
+		return 0
+	}
+	return max(0, time.Until(until))
+}
+
+func (c *Client) noteThrottle(wait time.Duration) {
+	if wait <= 0 {
+		return
+	}
+	until := time.Now().Add(wait)
+	c.throttleMu.Lock()
+	if until.After(c.throttleUntil) {
+		c.throttleUntil = until
+	}
+	c.throttleMu.Unlock()
+}
+
 func (c *Client) PauseRemaining() time.Duration {
-	return max(0, time.Until(time.Unix(0, c.blockedUntil.Load())))
+	return max(c.forbiddenRemaining(), c.throttleRemaining())
+}
+
+// LimiterSpacing returns the nominal spacing between rate-limited requests.
+func (c *Client) LimiterSpacing() time.Duration {
+	if c.limiter == nil {
+		return 0
+	}
+	limit := float64(c.limiter.Limit())
+	if limit <= 0 {
+		return 0
+	}
+	return time.Duration(float64(time.Second) / limit)
+}
+
+func (c *Client) protocolError() error {
+	err := &httpx.Error{Kind: httpx.Protocol}
+	c.record(err)
+	return err
 }
 
 type earlyRequest struct{}
@@ -65,7 +121,7 @@ func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) 
 		return domain.Item{}, fmt.Errorf("item metadata: %w", err)
 	}
 	if data.ID == "" || data.Slug != q.Slug || (data.MaxRank != nil && *data.MaxRank < 0) {
-		return domain.Item{}, &httpx.Error{Kind: httpx.Protocol}
+		return domain.Item{}, c.protocolError()
 	}
 	name := data.Languages[q.Language].Name
 	if name == "" {
@@ -94,16 +150,16 @@ func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, st
 		version, err = c.fetch(ctx, path, q, &data)
 		if err == nil {
 			if data.Buy == nil || data.Sell == nil {
-				return nil, "", &httpx.Error{Kind: httpx.Protocol}
+				return nil, "", c.protocolError()
 			}
 			for _, o := range data.Buy {
 				if o.Side != "buy" {
-					return nil, "", &httpx.Error{Kind: httpx.Protocol}
+					return nil, "", c.protocolError()
 				}
 			}
 			for _, o := range data.Sell {
 				if o.Side != "sell" {
-					return nil, "", &httpx.Error{Kind: httpx.Protocol}
+					return nil, "", c.protocolError()
 				}
 			}
 			orders = append(data.Buy, data.Sell...)
@@ -119,7 +175,7 @@ func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, st
 	for _, o := range orders {
 		if o.ID == "" || seen[o.ID] || (o.Side != "buy" && o.Side != "sell") ||
 			(o.Rank != nil && *o.Rank < 0) || o.UpdatedAt.IsZero() || o.User.Name == "" || o.User.Status == "" {
-			return nil, "", &httpx.Error{Kind: httpx.Protocol}
+			return nil, "", c.protocolError()
 		}
 		seen[o.ID] = true
 		if o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 || o.PerTrade < 0 || o.PerTrade > o.Quantity {
@@ -139,7 +195,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 	for attempt := 0; ; attempt++ {
 		version, err := c.once(ctx, path, q, data, attempt)
 		var failure *httpx.Error
-		if ctx.Value(earlyRequest{}) != nil || !errors.As(err, &failure) || !failure.Retryable() || attempt >= c.settings.MaxRetries ||
+		if ctx.Value(earlyRequest{}) != nil || ctx.Value(idleRequest{}) != nil || !errors.As(err, &failure) || !failure.Retryable() || attempt >= c.settings.MaxRetries ||
 			failure.RetryAfter > c.settings.RetryMax.Duration {
 			return version, err
 		}
@@ -150,16 +206,49 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 }
 
 func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (_ string, result error) {
-	select {
-	case c.slot <- struct{}{}:
-		defer func() { <-c.slot }()
-	case <-ctx.Done():
-		return "", ctx.Err()
+	idle := ctx.Value(idleRequest{}) != nil
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	if remaining := c.PauseRemaining(); remaining > 0 {
+	if idle {
+		select {
+		case c.slot <- struct{}{}:
+		default:
+			return "", ErrIdleBudget
+		}
+	} else {
+		select {
+		case c.slot <- struct{}{}:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	defer func() { <-c.slot }()
+	if remaining := c.forbiddenRemaining(); remaining > 0 {
 		return "", &httpx.Error{Kind: httpx.Paused, RetryAfter: remaining}
 	}
-	if err := c.limiter.Wait(ctx); err != nil {
+	if remaining := c.throttleRemaining(); remaining > 0 {
+		if idle {
+			return "", ErrIdleBudget
+		}
+		if ctx.Value(earlyRequest{}) != nil || remaining > c.settings.RetryMax.Duration {
+			return "", &httpx.Error{Kind: httpx.Paused, RetryAfter: remaining}
+		}
+		if err := httpx.Wait(ctx, remaining); err != nil {
+			return "", err
+		}
+		if remaining := c.forbiddenRemaining(); remaining > 0 {
+			return "", &httpx.Error{Kind: httpx.Paused, RetryAfter: remaining}
+		}
+	}
+	if idle {
+		if !c.limiter.Allow() {
+			return "", ErrIdleBudget
+		}
+	} else if err := c.limiter.Wait(ctx); err != nil {
+		if ctx.Err() == nil {
+			return "", fmt.Errorf("market limiter: %w: %w", errLimiterDeadline, err)
+		}
 		return "", fmt.Errorf("market limiter: %w", err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
@@ -171,7 +260,12 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	req.Header.Set("Crossplay", strconv.FormatBool(q.Crossplay))
 	req.Header.Set("Language", q.Language)
 	req.Header.Set("User-Agent", c.agent)
-	defer func() { c.record(result) }()
+	defer func() {
+		if result != nil && ctx.Err() != nil {
+			return
+		}
+		c.record(result)
+	}()
 	status, delay, body, err := httpx.Do(c.http, req, 16<<20)
 	if err != nil {
 		return "", err
@@ -184,7 +278,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 			failure.RetryAfter = c.probeInterval
 		case httpx.Throttled:
 			failure.RetryAfter = max(delay, httpx.Delay(c.settings, attempt))
-			c.blockedUntil.Store(time.Now().Add(failure.RetryAfter).UnixNano())
+			c.noteThrottle(failure.RetryAfter)
 		}
 		return "", failure
 	}

@@ -81,7 +81,7 @@ func (p SignalPolicy) Validate(mode WatchMode, retention int) error {
 }
 
 func (p SignalPolicy) SmartSignal(price, anomaly int, median, cutoff float64) (next int, reason string) {
-	if median <= 0 {
+	if price <= 0 || median <= 0 {
 		return anomaly, ""
 	}
 	deviation := 100 * (median - float64(price)) / median

@@ -8,17 +8,23 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"syscall"
 
 	"formawatch/internal/domain"
 )
 
 // PreviewRules reads the existing rules without bootstrapping or migrating.
 func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error) {
-	info, err := os.Lstat(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	} else if err != nil {
 		return nil, false, err
+	}
+	info, err := file.Stat()
+	closeErr := file.Close()
+	if err != nil || closeErr != nil {
+		return nil, false, errors.Join(err, closeErr)
 	}
 	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
 		return nil, false, errors.New("database must be a regular file with no group or other permissions")
@@ -29,8 +35,15 @@ func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error)
 		return nil, false, err
 	}
 	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
 	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return nil, false, err
 	}
 	if version == 0 {
@@ -44,12 +57,12 @@ func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error)
 		return nil, false, fmt.Errorf("unsupported schema version %d", version)
 	}
 	var count int
-	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM rules").Scan(&count); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM rules").Scan(&count); err != nil {
 		return nil, false, err
 	}
 	if count == 0 && version >= 2 {
 		var initialized bool
-		err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM service_state WHERE key='rules_bootstrapped')").Scan(&initialized)
+		err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM service_state WHERE key='rules_bootstrapped')").Scan(&initialized)
 		if err != nil || !initialized {
 			return nil, false, err
 		}
@@ -61,7 +74,7 @@ func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error)
 	if version >= 2 {
 		query += " WHERE removed=0"
 	}
-	rows, err := db.QueryContext(ctx, query+" ORDER BY id")
+	rows, err := tx.QueryContext(ctx, query+" ORDER BY id")
 	if err != nil {
 		return nil, false, err
 	}

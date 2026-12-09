@@ -109,16 +109,21 @@ func ruleSummary(r domain.Rule) string {
 	if !r.Enabled {
 		active = "已暂停"
 	}
-	if r.WatchMode() == domain.NewLow {
+	switch r.WatchMode() {
+	case domain.NewLow:
 		return fmt.Sprintf("%s · %s · 新低价监控\n%s · 完整可见卖单\n%s · 库存 ≥%d · 周期 %s",
 			r.Slug, active, profile(r), filterStatus(r.Status), r.MinQuantity, r.Interval)
+	case domain.NewHigh, domain.RollingLow, domain.SmartLow:
+		return fmt.Sprintf("%s · %s · %s · %s\n%s · %s · 每笔 %d 件\n%s · 库存 ≥%d · 周期 %s · %s",
+			r.Slug, active, modeLabel(r), sideLabel(r.Side), profile(r), r.Source, r.TradeUnit(), filterStatus(r.Status), r.MinQuantity, r.Interval, replayParams(r))
+	default:
+		direction := "≤"
+		if r.Side == "buy" {
+			direction = "≥"
+		}
+		return fmt.Sprintf("%s · %s · 固定目标价格 · %s %s %d p\n%s · %s\n%s · 库存 ≥%d · 周期 %s · 冷却 %s",
+			r.Slug, active, sideLabel(r.Side), direction, r.Target, profile(r), r.Source, filterStatus(r.Status), r.MinQuantity, r.Interval, r.Cooldown)
 	}
-	direction := "≤"
-	if r.Side == "buy" {
-		direction = "≥"
-	}
-	return fmt.Sprintf("%s · %s · 固定目标价格 · %s %s %d p\n%s · %s\n%s · 库存 ≥%d · 周期 %s · 冷却 %s",
-		r.Slug, active, sideLabel(r.Side), direction, r.Target, profile(r), r.Source, filterStatus(r.Status), r.MinQuantity, r.Interval, r.Cooldown)
 }
 func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 	load := i.bot.Store.Rules
@@ -144,9 +149,14 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 		if i.session.Item.Slug != "" {
 			back = button("返回商品", "item")
 		}
-		return i.view("没有可查看的监控历史。", "menu", []choice{back, button("主菜单", "cmd start")})
+		empty := "当前没有符合条件的监控规则。"
+		if mode == "history" || mode == "slug-history" || mode == "item-history" {
+			empty = "没有可查看的监控历史。"
+		}
+		return i.view(empty, "menu", []choice{back, button("主菜单", "cmd start")})
 	}
 	start, end, last := pageBounds(len(rules), page, i.bot.Config.Telegram.WatchPageSize)
+	page = min(max(page, 0), last)
 	rows := make([][]choice, 0, 12)
 	var lines []string
 	for _, r := range rules[start:end] {
@@ -229,7 +239,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 	if !r.CompletedAt.IsZero() {
 		text += "\n完成时间 " + i.time(ctx, r.CompletedAt)
 		if r.TradePrice != nil {
-			text += " · 实际成交价 " + priceValue(r.TradePrice)
+			text += " · 旧版成交价记录 " + priceValue(r.TradePrice)
 		}
 	}
 	edit := ruleChoice(r, "修改目标价", "target")
@@ -267,7 +277,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		}
 	}
 	rows := [][]choice{
-		{ruleChoice(r, "当前价格", "price"), ruleChoice(r, "历史行情", "history")},
+		{ruleChoice(r, "当前价格", "price"), ruleChoice(r, "历史行情", "history"), ruleChoice(r, "策略回测", "backtest")},
 	}
 	if r.WatchMode() == domain.RollingLow || r.WatchMode() == domain.SmartLow {
 		rows = append(rows, []choice{edit})
@@ -285,7 +295,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		if r.Side == "buy" {
 			complete = "已售出"
 		}
-		rows = append(rows, []choice{ruleChoice(r, complete, "complete"), ruleChoice(r, "记录成交价并完成", "trade")})
+		rows = append(rows, []choice{ruleChoice(r, complete, "complete"), ruleChoice(r, "记录实际交易并完成", "trade")})
 		rows = append(rows, []choice{ruleChoice(r, label, operation), ruleChoice(r, "删除", "unwatch")})
 	}
 	if r.SupportsRealtime() && r.CompletedAt.IsZero() {

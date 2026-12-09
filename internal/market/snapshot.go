@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -34,12 +35,15 @@ type Snapshot struct {
 	Version      string
 	At           time.Time
 	Cached       bool
+	noReuse      bool
 }
 type orderFlight struct {
 	done         chan struct{}
 	snapshot     Snapshot
 	err          error
 	leaderCtxErr error
+	early        bool
+	idle         bool
 }
 type snapshots struct {
 	sync.Mutex
@@ -66,6 +70,17 @@ func (c *Client) QuoteSnapshot(ctx context.Context, q domain.Query, fresh bool) 
 	return c.snapshot(ctx, q, fresh, Confirmation{Source: Manual})
 }
 
+var ErrIdleBudget = errors.New("market budget busy")
+
+type idleRequest struct{}
+
+// IdleSnapshot never queues for the global request slot or rate budget.
+func (c *Client) IdleSnapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return c.snapshot(context.WithValue(ctx, idleRequest{}, true), q, true, Confirmation{Source: Manual})
+}
+
 func (c *Client) Confirm(ctx context.Context, q domain.Query, trigger Confirmation) (Snapshot, error) {
 	return c.snapshot(ctx, q, false, trigger)
 }
@@ -78,8 +93,11 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 	}
 	for {
 		state.Lock()
-		if v, ok := state.cache[q]; ok && !fresh && !early && time.Since(v.At) < state.ttl {
+		if v, ok := state.cache[q]; ok && !v.noReuse && !fresh && !early && state.ttl > 0 && time.Since(v.At) < state.ttl {
 			v.Confirmation = trigger
+			if trigger.Source != "" {
+				v.Source = trigger.Source
+			}
 			state.Unlock()
 			v.Cached = true
 			return v, nil
@@ -90,7 +108,11 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 			case <-ctx.Done():
 				return Snapshot{}, ctx.Err()
 			case <-existing.done:
-				if existing.leaderCtxErr != nil && ctx.Err() == nil {
+				if existing.err != nil && ctx.Err() == nil &&
+					(existing.leaderCtxErr != nil ||
+						errors.Is(existing.err, errLimiterDeadline) ||
+						existing.early && !early ||
+						existing.idle && ctx.Value(idleRequest{}) == nil) {
 					continue
 				}
 				sample := existing.snapshot
@@ -98,20 +120,22 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 					continue
 				}
 				sample.Confirmation = trigger
+				if existing.err == nil && !early && trigger.Source != "" {
+					sample.Source = trigger.Source
+				}
 				return sample, existing.err
 			}
 		}
-		flight := &orderFlight{done: make(chan struct{})}
+		flight := &orderFlight{done: make(chan struct{}), early: early, idle: ctx.Value(idleRequest{}) != nil}
 		state.flights[q] = flight
 		state.Unlock()
 		flight.snapshot, flight.err = c.loadSnapshot(ctx, q, trigger)
 		flight.leaderCtxErr = ctx.Err()
 		state.Lock()
-		if flight.err == nil && early {
-			delete(state.cache, q)
-		}
-		if flight.err == nil && state.ttl > 0 && !early {
-			if len(state.cache) >= 128 {
+		if flight.err == nil {
+			cached := flight.snapshot
+			cached.noReuse = early
+			if _, exists := state.cache[q]; !exists && len(state.cache) >= 128 {
 				oldest, found := domain.Query{}, false
 				var at time.Time
 				for key, value := range state.cache {
@@ -121,7 +145,7 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 				}
 				delete(state.cache, oldest)
 			}
-			state.cache[q] = flight.snapshot
+			state.cache[q] = cached
 		}
 		delete(state.flights, q)
 		close(flight.done)

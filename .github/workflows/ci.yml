@@ -111,6 +111,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { baseline: v0.5.5, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
+          - { baseline: v0.5.5, arch: arm64, other_arch: amd64, runner: ubuntu-24.04-arm }
           - { baseline: v0.4.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
           - { baseline: v0.3.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
           - { baseline: fresh, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }

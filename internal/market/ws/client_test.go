@@ -499,3 +499,54 @@ func TestQuietSubscriptionSurvivesHeartbeat(t *testing.T) {
 		t.Fatalf("quiet server wrongly marked unavailable: %+v", status)
 	}
 }
+
+func TestProtectErrorImmediateCloseAndIDLessCmdError(t *testing.T) {
+	t.Run("protect error with immediate close", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			socket, err := acceptFixture(w, r)
+			if err != nil {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			req, err := expectCommand(ctx, socket, subscribe, pcOrders)
+			if err != nil {
+				return
+			}
+			_ = wsjson.Write(ctx, socket, envelope{Route: "@wfm|protect/error", ID: req.ID})
+			_ = socket.CloseNow()
+		}))
+		defer server.Close()
+		c := fixtureClient(server)
+		c.SetSubscriptions([]Subscription{pcOrders})
+		err := c.session(t.Context(), 1, func(Event) {}, nil)
+		var rejected *failure
+		if !errors.As(err, &rejected) || !rejected.blocked {
+			t.Fatalf("protect/error with immediate close lost blocked failure: %v", err)
+		}
+	})
+	t.Run("ws cmd error without id rejects immediately", func(t *testing.T) {
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			socket, err := acceptFixture(w, r)
+			if err != nil {
+				return
+			}
+			defer func() { _ = socket.CloseNow() }()
+			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+			defer cancel()
+			if _, err := expectCommand(ctx, socket, subscribe, pcOrders); err != nil {
+				return
+			}
+			_ = wsjson.Write(ctx, socket, envelope{Route: "@ws:error/cmd/invalid"})
+			_, _, _ = socket.Read(ctx)
+		}))
+		defer server.Close()
+		c := fixtureClient(server)
+		c.SetSubscriptions([]Subscription{pcOrders})
+		start := time.Now()
+		err := c.session(t.Context(), 1, func(Event) {}, nil)
+		if err == nil || !strings.Contains(err.Error(), "rejected") || time.Since(start) > time.Second {
+			t.Fatalf("id-less cmd error waited or failed wrongly: err=%v elapsed=%s", err, time.Since(start))
+		}
+	})
+}

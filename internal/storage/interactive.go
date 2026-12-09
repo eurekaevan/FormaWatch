@@ -14,11 +14,14 @@ type BotKey struct {
 	User, Chat int64
 }
 type BotAction struct {
+	Digest                                           *DigestPreference
 	RealtimeEnabled                                  *bool
 	Key                                              BotKey
 	Session, Preference, Reply, Conflict, LimitReply []byte
 	SaveSession                                      bool
 	Rule                                             *RuleChange
+	Trade                                            *TradeChange
+	ResolveTrade                                     func(error) ([]byte, []byte, error)
 	Expires                                          time.Time
 	Generation                                       string
 	Collections                                      []CollectionChange
@@ -73,6 +76,40 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 		if err != nil || count == 0 {
 			return err
 		}
+		key := action.Key
+		key.Bot = bot
+		if action.Digest != nil {
+			if err := saveDigestPreference(ctx, tx, key, *action.Digest, now); err != nil {
+				return err
+			}
+		}
+		if action.Trade != nil {
+			if _, err := tx.ExecContext(ctx, `SAVEPOINT telegram_trade`); err != nil {
+				return err
+			}
+			complete, tradeErr := saveTrade(ctx, tx, key, *action.Trade, now)
+			if tradeErr != nil {
+				conflict := errors.Is(tradeErr, domain.ErrTradeStock) || errors.Is(tradeErr, domain.ErrTradeChanged) ||
+					errors.Is(tradeErr, domain.ErrTradeInvalid) || errors.Is(tradeErr, ErrRuleChanged)
+				if action.ResolveTrade == nil || !conflict {
+					return tradeErr
+				}
+				if _, err := tx.ExecContext(ctx, `ROLLBACK TO telegram_trade`); err != nil {
+					return err
+				}
+				action.Session, action.Reply, err = action.ResolveTrade(tradeErr)
+				if err != nil {
+					return err
+				}
+				if len(action.Session) > 0 {
+					action.SaveSession = true
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `RELEASE telegram_trade`); err != nil {
+				return err
+			}
+			changed = complete
+		}
 		if action.Rule != nil {
 			var duplicate *EquivalentRule
 			switch err := changeRule(ctx, tx, *action.Rule, now); {
@@ -80,6 +117,9 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 				action.Session, action.Reply, err = action.ResolveRule(duplicate.Rule)
 				if err != nil {
 					return err
+				}
+				if len(action.Session) > 0 {
+					action.SaveSession = true
 				}
 			case errors.Is(err, ErrRuleChanged):
 				action.Reply, action.SaveSession = action.Conflict, false
@@ -110,10 +150,11 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 				if err != nil {
 					return err
 				}
+				if len(action.Session) > 0 {
+					action.SaveSession = true
+				}
 			}
 		}
-		key := action.Key
-		key.Bot = bot
 		for _, change := range action.Collections {
 			if err := updateCollection(ctx, tx, key, change, now); err != nil {
 				return err
@@ -132,7 +173,7 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 				_, err = tx.ExecContext(ctx, `DELETE FROM bot_sessions WHERE bot=? AND user_id=? AND chat_id=?`, bot, action.Key.User, action.Key.Chat)
 			} else {
 				_, err = tx.ExecContext(ctx, `INSERT INTO bot_sessions VALUES(?,?,?,?,?) ON CONFLICT(bot,user_id,chat_id) DO UPDATE SET
-    body=excluded.body,expires_at=excluded.expires_at`, bot, action.Key.User, action.Key.Chat, action.Session, action.Expires.UnixMilli())
+    body=excluded.body,expires_at=excluded.expires_at`, bot, action.Key.User, action.Key.Chat, string(action.Session), action.Expires.UnixMilli())
 			}
 			if err != nil {
 				return err
@@ -154,7 +195,7 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 		}
 		if len(action.Reply) > 0 {
 			_, err = tx.ExecContext(ctx, `INSERT INTO bot_replies VALUES(?,?,?,?)
-				ON CONFLICT(bot,update_id) DO UPDATE SET body=excluded.body,expires_at=excluded.expires_at`, bot, id, action.Reply, action.Expires.UnixMilli())
+				ON CONFLICT(bot,update_id) DO UPDATE SET body=excluded.body,expires_at=excluded.expires_at`, bot, id, string(action.Reply), action.Expires.UnixMilli())
 		}
 		return err
 	})
@@ -177,19 +218,26 @@ func (s *Store) CompleteReply(ctx context.Context, bot string, id int64) error {
 	return err
 }
 
-func (s *Store) SaveCallback(ctx context.Context, bot, token string, chat int64, id string, rev int64, expires time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO bot_callbacks VALUES(?,?,?,?,?,?)`, token, bot, chat, id, rev, expires.UnixMilli())
+type CallbackBinding struct {
+	RuleID    string
+	Revision  int64
+	EventID   *int64
+	EventKind string
+}
+
+func (s *Store) SaveCallback(ctx context.Context, bot, token string, chat int64, b CallbackBinding, expires time.Time) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO bot_callbacks(token,bot,chat_id,rule_id,revision,expires_at,event_id,event_kind) VALUES(?,?,?,?,?,?,?,?)`,
+		token, bot, chat, b.RuleID, b.Revision, expires.UnixMilli(), b.EventID, b.EventKind)
 	return err
 }
-func (s *Store) Callback(ctx context.Context, bot, token string, chat int64, now time.Time) (string, int64, error) {
-	var id string
-	var rev int64
-	err := s.db.QueryRowContext(ctx, `SELECT rule_id,revision FROM bot_callbacks
-  WHERE token=? AND bot=? AND chat_id=? AND expires_at>?`, token, bot, chat, now.UnixMilli()).Scan(&id, &rev)
+func (s *Store) Callback(ctx context.Context, bot, token string, chat int64, now time.Time) (CallbackBinding, error) {
+	var b CallbackBinding
+	err := s.db.QueryRowContext(ctx, `SELECT rule_id,revision,event_id,event_kind FROM bot_callbacks
+        WHERE token=? AND bot=? AND chat_id=? AND expires_at>?`, token, bot, chat, now.UnixMilli()).Scan(&b.RuleID, &b.Revision, &b.EventID, &b.EventKind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", 0, nil
+		err = nil
 	}
-	return id, rev, err
+	return b, err
 }
 
 func (s *Store) PruneBot(ctx context.Context, now time.Time) error {
@@ -199,6 +247,8 @@ func (s *Store) PruneBot(ctx context.Context, now time.Time) error {
 				return err
 			}
 		}
-		return nil
+		_, err := tx.ExecContext(ctx, `DELETE FROM digest_deliveries WHERE generated_at<? AND (state NOT IN ('queued','sending') OR expires_at<=?)`,
+			now.AddDate(0, 0, -180).UnixMilli(), now.UnixMilli())
+		return err
 	})
 }
