@@ -33,16 +33,24 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	  WHEN 'intelligent' THEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high')
 	  WHEN 'threshold' THEN COALESCE(json_extract(r.config,'$.Mode'),'threshold')='threshold'
 	  ELSE 1 END`
-	var total int
-	if err := s.db.QueryRowContext(ctx, "SELECT count(*) FROM rules r WHERE "+condition, id, id, filter).Scan(&total); err != nil {
+	limit, offset = max(0, limit), max(0, offset)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := s.db.QueryContext(ctx, `WITH dashboard AS (
+	defer func() { _ = tx.Rollback() }()
+	var total int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM rules r WHERE "+condition, id, id, filter).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	rows, err := tx.QueryContext(ctx, `WITH dashboard AS (
 	  SELECT r.id,r.config,r.revision,r.active,r.removed,r.completed_at,r.created_at,r.trade_price,c.item,
 	    COALESCE(l.initial_price,0) initial,COALESCE(l.current_price,0) current_price,COALESCE(l.lowest_price,0) lowest,
 	    COALESCE(l.break_count,0) breaks,l.broken_at,l.checked_at,
-	    COALESCE(i.current_price,CASE WHEN json_extract(r.config,'$.Side')='buy' THEN json_extract(s.quote_json,'$.buy.max') ELSE json_extract(s.quote_json,'$.sell.min') END) price,
-	    s.collected_at AS sample,COALESCE(t.finished_at,t.started_at) task,COALESCE(t.outcome,'') outcome,
+	    CASE WHEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high') THEN i.current_price
+	      ELSE CASE WHEN json_extract(r.config,'$.Side')='buy' THEN json_extract(s.quote_json,'$.buy.max') ELSE json_extract(s.quote_json,'$.sell.min') END END price,
+	    CASE WHEN json_extract(r.config,'$.Mode') IN ('rolling_low','smart_low','new_high') THEN i.collected_at ELSE s.collected_at END AS sample,
+	    COALESCE(t.finished_at,t.started_at) task,COALESCE(t.outcome,'') outcome,
 	    NULLIF(max(COALESCE(l.broken_at/1000000,0),
 	      COALESCE((SELECT n.created_at FROM notifications n WHERE n.rule_id=r.id ORDER BY n.created_at DESC,n.id DESC LIMIT 1),0),
 	      COALESCE((SELECT e.collected_at/1000000 FROM low_price_events e WHERE e.rule_id=r.id ORDER BY e.id DESC LIMIT 1),0),
@@ -55,7 +63,7 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	  CASE ? WHEN 'created' THEN created_at WHEN 'state' THEN CASE WHEN active THEN 3 WHEN completed_at IS NULL THEN 2 ELSE 1 END END DESC NULLS LAST,
 	  CASE WHEN ?='price' THEN price END ASC NULLS LAST,
 	  CASE WHEN ?='drop' AND initial>0 THEN (initial-lowest)*1.0/initial END DESC NULLS LAST,
-	  warning DESC NULLS LAST,created_at DESC NULLS LAST,id LIMIT ? OFFSET ?`, id, id, filter, sort, sort, sort, limit, max(0, offset))
+	  warning DESC NULLS LAST,created_at DESC NULLS LAST,id LIMIT ? OFFSET ?`, id, id, filter, sort, sort, sort, limit, offset)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -100,6 +108,10 @@ type Alert struct {
 }
 
 func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offset, limit int) ([]Alert, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	offset = max(0, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT * FROM (
 	  SELECT e.id,'new_low' kind,e.rule_id,e.slug,COALESCE(n.text,''),COALESCE(n.state,'none'),e.new_low,e.collected_at/1000000 AS at,COALESCE(n.attempts,0)
 	  FROM low_price_events e LEFT JOIN notifications n ON n.low_event_id=e.id

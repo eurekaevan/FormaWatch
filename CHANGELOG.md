@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.5.5 · Telegram Interaction, Reliability & Deployment Hardening
+
+- **Telegram 交互修复**：点击通知快捷按钮、发送图表/CSV 附件后，或在插入新消息后输入命令时自动在底部发送新导航消息，避免静默编辑历史旧消息；通知按钮按监控模式匹配（阈值改目标价、新低/新高重置纪录、滚动/智能低价调整设置），快捷操作附带 Toast 反馈。
+- **Bot 状态与容错加固**：修复从智能监控进入商品页后报价过滤报错、偏好设置中 `switch`/`离线` 缺少联动字段、`/history <slug> [period]` 对智能规则查错表、收藏页取消收藏空页、`/cancel` 残留草稿跳转、同步分析漏发附件等问题；新增 4096 UTF-16 消息安全截断、坏会话/坏回复防毒丸清理，以及过期 `answerCallbackQuery` 不污染健康状态。
+- **监控与实时加速修复**：定时巡检检测到智能规则尚未观测缓存样本时自动补拉新鲜快照，消除智能监控饿死；单条第三方异常挂单改为按条跳过避免致盲整件商品；修复实时事件合并未续期 `CandidateTTL`、重连校准挤掉实时事件、短 REST 429 踢断健康 WebSocket、`NewHigh` 漏判 `perTrade=0` 与 `CheckEarly` 名称被清空等问题。
+- **存储、HTTP、图表与部署加固**：`Retry-After` 上限统一钳制为 `1h`，永久 4xx 拒绝不再无限重排持久事件；`BootstrapRules` 更换目标时清理旧目标通知并为暂停规则重置 `handled`；`Prune` 定期清理 `low_price_events` 与软删规则状态；`RealtimeProfile` 显式转换 `REAL` 基准；图表画线改用 Bresenham 算法并钳制坐标；`deploy/install.sh` 关闭 `runuser` 继承锁 FD、收敛状态目录写操作到 `formawatch` 身份、兼容旧版 `coreutils` 的锁归属检测，并支持数据库损坏时的降级回滚与恢复。
+
 ## v0.5.0 · Real-time Market Monitoring & Hybrid Event Engine
 
 - 新单事件可提前触发 REST，支持阈值、新低及新高，保留原检查周期。

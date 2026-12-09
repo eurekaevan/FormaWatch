@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version = "0.5.0"
+	version = "0.5.5"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -93,7 +93,9 @@ func execute(args []string) int {
 		return 0
 	}
 	if command == "preflight" {
-		if err := preflight(cfg); err != nil {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := preflight(ctx, cfg); err != nil {
 			fmt.Fprintln(os.Stderr, "preflight:", err)
 			return 1
 		}
@@ -123,7 +125,7 @@ func execute(args []string) int {
 	return 0
 }
 
-func preflight(cfg config.Config) error {
+func preflight(ctx context.Context, cfg config.Config) error {
 	if cfg.Telegram.Enabled {
 		if _, _, err := config.Credentials(); err != nil {
 			return err
@@ -133,7 +135,6 @@ func preflight(cfg config.Config) error {
 	if strings.ContainsAny(path, "\r\n") {
 		return errors.New("database path contains a line break")
 	}
-	ctx := context.Background()
 	current, err := storage.CheckDatabase(ctx, path)
 	if err != nil {
 		return err
@@ -170,6 +171,9 @@ func databaseCommand(command string, args []string) int {
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return 0
 	} else if err != nil || flags.NArg() != 0 {
+		if err == nil {
+			flags.Usage()
+		}
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

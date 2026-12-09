@@ -108,10 +108,14 @@ func quantile(values []float64, p float64) float64 {
 }
 
 func PriceQuantile(points []PricePoint, percentile int) float64 {
+	if len(points) == 0 {
+		return 0
+	}
+	p := float64(min(max(percentile, 0), 100)) / 100
 	values := make([]float64, len(points))
 	for i, point := range points {
 		values[i] = float64(point.Price)
 	}
 	slices.Sort(values)
-	return quantile(values, float64(percentile)/100)
+	return quantile(values, p)
 }

@@ -346,3 +346,34 @@ func TestRealtimeFrameFloodStaysBounded(t *testing.T) {
 		t.Fatalf("bounded batch=%+v stats=%+v", batch, rt.Stats())
 	}
 }
+
+func TestRealtimeCoalesceExtendsExpiryEvictsReconciliationAndMatchesZeroPerTrade(t *testing.T) {
+	rt := NewRealtime(nil, nil, config.Realtime{
+		QueueCapacity: 1, RequestsPerSecond: 1,
+		Coalesce: config.Duration{Duration: time.Millisecond}, CandidateTTL: config.Duration{Duration: 30 * time.Second},
+	}, 4, func() time.Duration { return 0 }, nil)
+	r1 := domain.Rule{ID: "r1", Slug: "item-1", Side: "sell", Source: "all", Platform: "pc", Status: "any", Target: 50, Revision: 1}
+	r2 := domain.Rule{ID: "r2", Slug: "item-2", Side: "sell", Source: "all", Platform: "pc", Status: "any", Target: 50, Revision: 1}
+	t0 := time.Now()
+	rt.enqueue(r1, t0, "") // reconciliation fills QueueCapacity=1
+	rt.enqueue(r1, t0.Add(25*time.Second), "ord-1")
+	if got := rt.pending[r1.Query()].expires; !got.Equal(t0.Add(55 * time.Second)) {
+		t.Fatalf("coalesced realtime event did not extend expiry: %s", got.Sub(t0))
+	}
+	delete(rt.pending, r1.Query())
+	rt.enqueue(r1, t0, "") // reconciliation again
+	rt.enqueue(r2, t0.Add(time.Second), "ord-2")
+	if _, ok := rt.pending[r2.Query()]; !ok {
+		t.Fatal("live realtime event did not evict reconciliation entry")
+	}
+	zero := 0
+	high := watchProfile{
+		rule:     domain.Rule{ID: "h1", Mode: domain.NewHigh, Side: "buy", Platform: "pc", Status: "any", MinQuantity: 1},
+		baseline: 10,
+	}
+	ev := testEvent("ord-high", "buy", 20)
+	ev.PerTrade = &zero
+	if !high.matches(ev) {
+		t.Fatal("NewHigh rejected WS event with perTrade=0")
+	}
+}

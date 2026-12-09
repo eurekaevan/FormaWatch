@@ -335,6 +335,8 @@ func (i *interaction) history(ctx context.Context, r domain.Rule, period string)
 	back := ruleChoice(r, "返回规则", "detail")
 	if i.session.HistoryReturn != "" {
 		back = button("返回商品历史", i.session.HistoryReturn)
+	} else if r.Removed {
+		back = button("历史列表", "cmd history")
 	}
 	return i.view(text, "history", []choice{button("24 小时", "period 24h"), button("7 天", "period 7d"), button("30 天", "period 30d"), button("90 天", "period 90d")},
 		[]choice{back, button("监控列表", "cmd list")})

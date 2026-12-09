@@ -115,16 +115,19 @@ func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, st
 		return nil, "", fmt.Errorf("orders: %w", err)
 	}
 	seen := make(map[string]bool, len(orders))
+	valid := make([]domain.Order, 0, len(orders))
 	for _, o := range orders {
 		if o.ID == "" || seen[o.ID] || (o.Side != "buy" && o.Side != "sell") ||
-			o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 ||
-			o.PerTrade < 0 || o.PerTrade > o.Quantity || (o.Rank != nil && *o.Rank < 0) ||
-			o.UpdatedAt.IsZero() || o.User.Name == "" || o.User.Status == "" {
+			(o.Rank != nil && *o.Rank < 0) || o.UpdatedAt.IsZero() || o.User.Name == "" || o.User.Status == "" {
 			return nil, "", &httpx.Error{Kind: httpx.Protocol}
 		}
 		seen[o.ID] = true
+		if o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 || o.PerTrade < 0 || o.PerTrade > o.Quantity {
+			continue
+		}
+		valid = append(valid, o)
 	}
-	return orders, version, nil
+	return valid, version, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, q domain.Query, data any) error {

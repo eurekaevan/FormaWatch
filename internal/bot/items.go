@@ -67,6 +67,7 @@ func (i *interaction) openItem(ctx context.Context, item market.CatalogItem, bac
 	}
 	r.Slug, r.ID = item.Slug, ""
 	i.session.Item, i.session.ItemReturn, i.session.Quote = r, back, nil
+	i.session.Draft, i.session.Revision = domain.Rule{}, 0
 	i.session.ItemFilters = nil
 	i.session.RuleReturn = ""
 	return i.nextAttribute(ctx, item)
@@ -90,7 +91,7 @@ func (i *interaction) nextAttribute(ctx context.Context, item market.CatalogItem
 		} else if *a.value == nil || **a.value < 0 || **a.value > *a.max {
 			*a.value = nil
 			i.session.Quote = nil
-			return i.attributePage(item, a.key)
+			return i.attributePage(ctx, item, a.key)
 		}
 	}
 	if len(item.Subtypes) == 0 {
@@ -98,7 +99,7 @@ func (i *interaction) nextAttribute(ctx context.Context, item market.CatalogItem
 	} else if !slices.Contains(item.Subtypes, r.Subtype) {
 		r.Subtype = ""
 		i.session.Quote = nil
-		return i.attributePage(item, "subtype")
+		return i.attributePage(ctx, item, "subtype")
 	}
 	if r.HasExtraVariant() {
 		r.Source = "all"
@@ -107,8 +108,8 @@ func (i *interaction) nextAttribute(ctx context.Context, item market.CatalogItem
 	return i.quoteItem(ctx, false)
 }
 
-func (i *interaction) attributePage(item market.CatalogItem, field string) error {
-	title := trim(item.Name("zh-hans"), 120) + " · 选择" + attributeLabel(field)
+func (i *interaction) attributePage(ctx context.Context, item market.CatalogItem, field string) error {
+	title := displayName(item, i.locale(ctx)) + " · 选择" + attributeLabel(field)
 	var rows [][]choice
 	if field == "subtype" {
 		for _, v := range item.Subtypes {
@@ -435,6 +436,8 @@ func (i *interaction) orderRule() domain.Rule {
 	r := i.session.Item
 	if i.orderSource == "all" || r.HasExtraVariant() || r.Status == "offline" {
 		r.Source = "all"
+	} else if i.orderSource == "top" {
+		r.Source = "top"
 	}
 	return r
 }
@@ -493,13 +496,20 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	if len(orders) == 0 {
 		text += "\n没有符合筛选条件的订单。"
 	}
-	rows = append(rows, pager(page, last, "item-orders "+source+" "), []choice{button("完整可见订单", "item-orders all 0"), button("返回商品", "item")})
+	navRow := []choice{button("返回商品", "item")}
+	if r.Source != "all" {
+		navRow = append([]choice{button("完整可见订单", "item-orders all 0")}, navRow...)
+	} else if !r.HasExtraVariant() && r.Status != "offline" {
+		navRow = append([]choice{button("有限样本", "item-orders top 0")}, navRow...)
+	}
+	rows = append(rows, pager(page, last, "item-orders "+source+" "), navRow)
 	return i.view(text, "item-orders", rows...)
 }
 
 func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) error {
 	r := i.session.Item
 	r.ID, r.Mode, r.Side, r.Target = "quote", domain.Threshold, "sell", 1
+	r.PerTrade, r.Signal = 0, domain.SignalPolicy{}
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
 		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "source"}, key) {
@@ -559,7 +569,7 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 			return i.say(err.Error())
 		}
 		if arg != "" {
-			return i.attributePage(item, arg)
+			return i.attributePage(ctx, item, arg)
 		}
 		var rows [][]choice
 		for _, v := range variants(item, r) {

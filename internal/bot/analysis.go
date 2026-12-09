@@ -70,6 +70,9 @@ func (i *interaction) analysisPage(ctx context.Context, kind, period, notice str
 	i.analysisKind, i.analysisPeriod = kind, period
 	if i.bot.quotes == nil {
 		i.loadAnalysis(ctx)
+		if notice == "" {
+			i.sendAnalysisMedia(ctx)
+		}
 		return i.renderAnalysis(ctx, notice)
 	}
 	return i.renderAnalysis(ctx, "正在准备市场分析…")

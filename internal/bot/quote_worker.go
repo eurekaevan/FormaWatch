@@ -60,6 +60,9 @@ func (b *Bot) finishQuote(ctx context.Context, task quoteTask, notice string) er
 	oldToken, oldActions := i.session.Token, i.session.Actions
 	if i.analysisKind != "" {
 		if notice == "" {
+			if len(i.analysisMedia) > 0 {
+				i.result.NewMessage = true
+			}
 			i.sendAnalysisMedia(ctx)
 		}
 		err = i.renderAnalysis(ctx, notice)

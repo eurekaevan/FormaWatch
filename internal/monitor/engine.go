@@ -38,6 +38,9 @@ func (e *Engine) CheckEarly(ctx context.Context, rules []domain.Rule, trigger ma
 }
 
 func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.Confirmation, report *market.ConfirmationResult) error {
+	if len(rules) == 0 {
+		return nil
+	}
 	q := rules[0].Query()
 	finishBatch := e.finishBatch
 	finish := e.finish
@@ -113,6 +116,19 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 		sample, err = e.Market.QuoteSnapshot(ctx, q, false)
 	} else {
 		sample, err = e.Market.Snapshot(ctx, q)
+		if err == nil && sample.Cached {
+			for _, r := range valid {
+				if !r.WatchMode().Intelligent() {
+					continue
+				}
+				state, stateErr := e.Store.StrategyState(ctx, r.ID)
+				if stateErr == nil && (state.Collected.Before(sample.At.Truncate(time.Millisecond)) ||
+					r.Interval > 0 && !state.Collected.IsZero() && time.Since(state.Collected) >= r.Interval) {
+					sample, err = e.Market.FreshSnapshot(ctx, q)
+					break
+				}
+			}
+		}
 	}
 	orders, version := sample.Orders, sample.Version
 	if err != nil {
@@ -143,9 +159,30 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 		if r.WatchMode() == domain.NewLow {
 			if _, found := r.LowestSell(orders); found {
 				if trigger.IsEarly() {
-					if catalog, err := e.Store.CatalogItem(ctx, q.Slug); err == nil {
-						lowItem.EnglishName = catalog.Languages["en"].Name
-						lowItem.ChineseName = catalog.Languages["zh-hans"].Name
+					if catalog, err := e.Store.CatalogItem(ctx, q.Slug); err == nil && catalog.ID != "" {
+						if name := catalog.Languages["en"].Name; name != "" {
+							lowItem.EnglishName = name
+						}
+						if name := catalog.Languages["zh-hans"].Name; name != "" {
+							lowItem.ChineseName = name
+						}
+					}
+					for _, entry := range []struct {
+						lang string
+						name *string
+					}{{"en", &lowItem.EnglishName}, {"zh-hans", &lowItem.ChineseName}} {
+						if *entry.name != "" {
+							continue
+						}
+						if q.Language == entry.lang && item.Name != "" {
+							*entry.name = item.Name
+							continue
+						}
+						localized := q
+						localized.Language = entry.lang
+						if cached, _, exists, err := e.Store.Item(ctx, localized); err == nil && exists && cached.Name != "" {
+							*entry.name = cached.Name
+						}
 					}
 				} else {
 					lowItem = e.lowNames(ctx, q, item)
@@ -180,7 +217,7 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 }
 
 func ValidateRank(item domain.Item, rank *int) error {
-	if rank != nil && (item.MaxRank == nil || *rank > *item.MaxRank) {
+	if rank != nil && (item.MaxRank == nil || *rank < 0 || *rank > *item.MaxRank) {
 		return fmt.Errorf("rank %d is unsupported for %s", *rank, item.Slug)
 	}
 	return nil

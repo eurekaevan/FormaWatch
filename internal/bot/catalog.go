@@ -375,5 +375,8 @@ func (i *interaction) attributeBack(ctx context.Context) error {
 	if i.session.Search != "" {
 		return i.search(ctx, i.session.Search, i.session.Page)
 	}
+	if i.session.Item.Slug != "" {
+		return i.itemPage(ctx, "")
+	}
 	return i.searchInput()
 }

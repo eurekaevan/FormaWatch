@@ -77,19 +77,20 @@ get_version() {
 atomic_copy() {
     local tmp
     tmp=$(mktemp -- "$2.XXXXXXXX")
-    cp --preserve=mode,ownership,timestamps -- "$1" "$tmp"
-    sync -- "$tmp"
-    mv -fT -- "$tmp" "$2"
+    if ! { cp --preserve=mode,ownership,timestamps -- "$1" "$tmp" && sync -- "$tmp" && mv -fT -- "$tmp" "$2"; }; then
+        rm -f -- "$tmp"
+        return 1
+    fi
     sync -f -- "${2%/*}"
 }
 
 atomic_text() {
     local tmp
     tmp=$(mktemp -- "$1.XXXXXXXX")
-    printf '%s\n' "$2" > "$tmp"
-    chmod "${3:-0600}" -- "$tmp"
-    sync -- "$tmp"
-    mv -fT -- "$tmp" "$1"
+    if ! { printf '%s\n' "$2" > "$tmp" && chmod "${3:-0600}" -- "$tmp" && sync -- "$tmp" && mv -fT -- "$tmp" "$1"; }; then
+        rm -f -- "$tmp"
+        return 1
+    fi
     sync -f -- "${1%/*}"
 }
 
@@ -145,6 +146,8 @@ transaction_at() {
     printf '%s\n' "$backups/$id"
 }
 
+run_service() { runuser -u formawatch -- "$@" 8>&- 9>&-; }
+
 check_database_path() {
     local resolved
     [[ $db == /* && $db != *[[:cntrl:]]* ]] || fail 'Invalid database path.'
@@ -155,23 +158,40 @@ check_database_path() {
     check_optional "$db.lock" "$service_uid" 0077
     check_optional "$db-wal" "$service_uid" 0077
     check_optional "$db-shm" "$service_uid" 0077
-    runuser -u formawatch -- test -r "$conf"
-    runuser -u formawatch -- test -w "$db"
-    runuser -u formawatch -- test -w "${db%/*}"
+    run_service test -r "$conf"
+    run_service test -w "$db"
+    run_service test -w "${db%/*}"
+}
+
+check_database_dir() {
+    local resolved_dir
+    [[ $db == /* && $db != *[[:cntrl:]]* ]] || fail 'Invalid database path.'
+    resolved_dir=$(realpath -e -- "${db%/*}")
+    [[ $resolved_dir == "${db%/*}" ]] || fail "Database directory must be canonical and cannot contain symlinks: ${db%/*}"
+    safe_dir "${db%/*}" "$service_uid"
+    check_optional "$db" "$service_uid" 0077
+    check_optional "$db.lock" "$service_uid" 0077
+    check_optional "$db-wal" "$service_uid" 0077
+    check_optional "$db-shm" "$service_uid" 0077
+    run_service test -r "$conf"
+    run_service test -w "${db%/*}"
 }
 
 lock_owner() {
-    local dev major minor inode
+    local dev devno major minor inode
     [[ -f $db.lock ]] || return 0
-    read -r major minor inode < <(stat -c '%Hd %Ld %i' -- "$db.lock")
+    read -r devno inode < <(stat -c '%d %i' -- "$db.lock")
+    major=$(( ((devno & 0x00000000000fff00) >> 8) | ((devno & 0xfffff00000000000) >> 32) ))
+    minor=$(( (devno & 0x00000000000000ff) | ((devno & 0x00000ffffff00000) >> 12) ))
     printf -v dev '%02x:%02x:%s' "$major" "$minor" "$inode"
     awk -v file="$dev" '$2=="FLOCK" && $6==file {print $5}' /proc/locks
 }
 
 lock_writer() {
-    check_database_path
+    local allow_missing=${1:-0}
+    if (( allow_missing )); then check_database_dir; else check_database_path; fi
     if ! exists "$db.lock"; then
-        runuser -u formawatch -- bash -c 'set -o noclobber; umask 077; : > "$1"' bash "$db.lock"
+        run_service bash -c 'set -o noclobber; umask 077; : > "$1"' bash "$db.lock"
     fi
     safe_file "$db.lock" "$service_uid" 0077
     exec 8<"$db.lock"
@@ -441,13 +461,15 @@ check_backup() {
 # Keep a complete stopped image for diagnosis. The atomic directory rename is
 # also the restart checkpoint: retries cannot overwrite the original image.
 isolate_database() {
-    local failed="$1/failed-database" temp part
+    local failed="$1/failed-database" temp part dst
     if exists "$failed"; then safe_dir "$failed"; return 0; fi
     temp=$(mktemp -d -- "$1/.failed-db.XXXXXXXX")
     for part in "$db" "$db-wal" "$db-shm"; do
         if exists "$part"; then
             safe_file "$part" "$service_uid" 0077
-            install -m 0600 -- "$part" "$temp/database${part#"$db"}"
+            dst="$temp/database${part#"$db"}"
+            run_service cat -- "$part" > "$dst"
+            chmod 0600 -- "$dst"
         fi
     done
     sync -f -- "$temp"
@@ -458,12 +480,15 @@ isolate_database() {
 restore_backup() {
     local source=$1 tool=$2 restore_db
     check_backup "$source" "$tool"
-    restore_db=$(mktemp -- "$db.restore.XXXXXXXX")
-    install -o formawatch -g formawatch -m 0600 -- "$source/database" "$restore_db"
-    sync -- "$restore_db"
-    rm -f -- "$db-wal" "$db-shm"
-    mv -fT -- "$restore_db" "$db"
-    sync -f -- "${db%/*}"
+    restore_db=$(run_service mktemp -- "$db.restore.XXXXXXXX")
+    if ! { run_service bash -c 'umask 077; cat > "$1"' bash "$restore_db" < "$source/database" &&
+           run_service sync -- "$restore_db" &&
+           run_service rm -f -- "$db-wal" "$db-shm" &&
+           run_service mv -fT -- "$restore_db" "$db"; }; then
+        run_service rm -f -- "$restore_db" || true
+        return 1
+    fi
+    run_service sync -f -- "${db%/*}"
     atomic_copy "$source/binary" "$bin"
     atomic_copy "$source/config" "$conf"
     atomic_copy "$source/unit" "$unit_file"
@@ -505,16 +530,16 @@ recover_transaction() {
     wanted=$(field "$recovering/manifest" current_version)
     old_schema=$(field "$recovering/manifest" database_schema)
     db=$(field "$recovering/manifest" database_path)
-    check_database_path
+    check_database_dir
     if [[ $status == installing || $status == starting || $status == rolling-back ]]; then
         safe_file "$recovering/tool" 0 0077
         [[ $(sha "$recovering/tool") == "$(field "$recovering/manifest" tool_sha256)" ]] ||
             fail 'Recovery tool checksum mismatch.'
         hold_systemd_start
         stop_service
-        lock_writer
+        lock_writer 1
         phase "$recovering" rolling-back
-        journalctl -u "$unit" -n 100 --no-pager > "$recovering/failure-journal.txt"
+        journalctl -u "$unit" -n 100 --no-pager > "$recovering/failure-journal.txt" 2>&1 || true
         isolate_database "$recovering"
         restore_backup "$recovering" "$recovering/tool"
         unlock_writer
@@ -565,7 +590,7 @@ prune_backups() {
         [[ $dir != "$current" ]] || continue
         (( count += 1 ))
         (( count < keep )) && continue
-        for saved in "$dir"/* "$dir"/.[!.]*; do
+        for saved in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
             if ! exists "$saved"; then continue; fi
             case ${saved##*/} in manifest|binary|config|unit|sysusers|database) ;; *) continue 2 ;; esac
         done
@@ -595,6 +620,10 @@ install_first() {
     install -d -m 0750 -o root -g formawatch -- "$conf_dir"
     install -d -m 0700 -o root -g root -- "$credentials"
     if [[ $initial_config != "$conf" ]]; then install -m 0640 -o root -g formawatch -- "$initial_config" "$conf"; fi
+    if awk '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && /^[[:space:]]*path[[:space:]]*=/{found=1; if ($0 ~ /=[[:space:]]*["\x27]\//) abs=1} END{exit (found && !abs) ? 0 : 1}' "$conf" ||
+       ! awk '/^\[database\]/{in_db=1; next} /^\[/{in_db=0} in_db && /^[[:space:]]*path[[:space:]]*=/{found=1} END{exit found ? 0 : 1}' "$conf"; then
+        fail 'database.path must be an absolute writable path (for example /var/lib/formawatch/formawatch.db) under ProtectSystem=strict.'
+    fi
     ensure_credential telegram_token 'Telegram Bot Token'
     ensure_credential telegram_chat_id 'Telegram numeric Chat ID'
     safe_dir "${unit_file%/*}"
@@ -604,7 +633,7 @@ install_first() {
     install -m 0644 -- "$deploy_dir/$unit" "$stage/unit"
     atomic_copy "$stage/binary" "$bin"
     atomic_copy "$stage/unit" "$unit_file"
-    runuser -u formawatch -- "$bin" validate --config "$conf"
+    run_service "$bin" validate --config "$conf"
     systemctl daemon-reload
     systemctl start "$unit"
     systemctl is-active "$unit"
@@ -621,8 +650,10 @@ ensure_credential() (
     [[ -t 0 ]] || fail "Open an interactive terminal to supply $1."
     tmp=$(mktemp -- "$credentials/.credential.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
-    env -u CREDENTIALS_DIRECTORY systemd-ask-password "$2" > "$tmp"
-    [[ -s $tmp ]] || fail "Empty value for $1."
+    local raw_value
+    raw_value=$(env -u CREDENTIALS_DIRECTORY systemd-ask-password "$2" | tr -d '\r\n')
+    [[ -n $raw_value ]] || fail "Empty value for $1."
+    printf '%s\n' "$raw_value" > "$tmp"
     ln -T -- "$tmp" "$path"
 )
 
@@ -704,9 +735,16 @@ if [[ $action == rollback ]]; then
     [[ $(field "$old_manifest" status) == committed && $(field "$old_manifest" operation) == upgrade ]] ||
         fail 'The rollback pointer does not reference a committed upgrade.'
     credential_check
-    diagnose "$bin"
+    db_healthy=1
+    if ! diagnose "$bin"; then
+        [[ $(property ActiveState) == failed ]] || fail 'Database preflight failed on a non-failed service; inspect before rolling back.'
+        db_healthy=0
+        db=$(field "$old_manifest" database_path)
+        schema=$(field "$old_manifest" target_schema)
+        check_database_dir
+    fi
     check_installation
-    check_space
+    if (( db_healthy )); then check_space; fi
     [[ $old_version == "$(field "$old_manifest" target_version)" && $db == "$(field "$old_manifest" database_path)" &&
        $schema == "$(field "$old_manifest" target_schema)" ]] || fail 'Installation differs from the saved upgrade. Review backup paths and versions manually.'
     check_backup "$source" "$bin"
@@ -716,8 +754,19 @@ if [[ $action == rollback ]]; then
     if [[ $state == failed ]]; then restore_state=$(field "$old_manifest" service_state); fi
     create_transaction manual-rollback "$bin"
     stop_service
-    lock_writer
-    save_backup
+    lock_writer $((1 - db_healthy))
+    if (( db_healthy )); then
+        save_backup
+    else
+        phase "$txn" backing-up
+        cp --preserve=mode,ownership,timestamps -- "$bin" "$txn/binary"
+        cp --preserve=mode,ownership,timestamps -- "$conf" "$txn/config"
+        cp --preserve=mode,ownership,timestamps -- "$unit_file" "$txn/unit"
+        if exists "$sysusers"; then cp --preserve=mode,ownership,timestamps -- "$sysusers" "$txn/sysusers"; fi
+        isolate_database "$txn"
+        sync -f -- "$txn"
+        phase "$txn" backed-up
+    fi
     phase "$txn" installing
     restore_backup "$source" "$txn/tool"
     unlock_writer
@@ -767,7 +816,7 @@ release_systemd_start
 reset_service_failures
 systemctl start --no-block "$unit"
 verify_running "$target_version" "$target_schema"
-[[ $(runuser -u formawatch -- "$bin" db-check --database "$db") == "schema=$target_schema" ]] ||
+[[ $(run_service "$bin" db-check --database "$db") == "schema=$target_schema" ]] ||
     fail 'Live SQLite schema or integrity check failed after startup.'
 [[ $(property UnitFileState) == "$enabled" ]] || fail 'Enablement unexpectedly changed during upgrade.'
 if [[ $state == inactive ]]; then stop_service; fi

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
+	"path"
 	"syscall"
 	"time"
 
@@ -99,7 +99,7 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("unsupported schema version %d", current)
 		}
 		for i, entry := range entries[current:] {
-			migration, err := migrations.ReadFile(filepath.Join("migrations", entry.Name()))
+			migration, err := migrations.ReadFile(path.Join("migrations", entry.Name()))
 			if err != nil {
 				return err
 			}
@@ -185,6 +185,15 @@ func (s *Store) Prune(ctx context.Context, before, ordersBefore time.Time) error
 				WHERE e.series=p.series AND e.collected_at=p.collected_at AND n.state IN ('queued','sending'))`,
 		} {
 			if _, err := tx.ExecContext(ctx, query, cutoff); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM low_price_events WHERE collected_at < ? AND NOT EXISTS
+			(SELECT 1 FROM notifications WHERE low_event_id=low_price_events.id)`, before.UnixNano()); err != nil {
+			return err
+		}
+		for _, table := range []string{"low_watch_state", "strategy_state", "task_state", "rule_observations"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rule_id IN (SELECT id FROM rules WHERE removed=1)`); err != nil {
 				return err
 			}
 		}

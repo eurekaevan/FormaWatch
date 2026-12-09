@@ -55,6 +55,9 @@ func (r Rule) LowestSell(orders []Order) (Order, bool) {
 }
 
 func PriceDrop(from, to int) string {
+	if from <= 0 {
+		return "—"
+	}
 	return fmt.Sprintf("%d p（%.1f%%）", from-to, 100*float64(from-to)/float64(from))
 }
 
@@ -75,7 +78,11 @@ func NewLowNotification(item Item, o Order, initial, previous int, collected tim
 	if o.Rank != nil {
 		rank = fmt.Sprintf("\nRank：%d", *o.Rank)
 	}
-	return fmt.Sprintf("新低价 · %s / %s\n本轮最低挂牌价：%d p / 笔\n此前观测最低价：%d p\n初始监控价：%d p\n本次跌幅：%s\n累计跌幅：%s\n卖家：%s（%s）\n库存：%d%s\n采集时间：%s\nhttps://warframe.market/items/%s\n/w %s Hi! I'd like to buy %dx %s for %d platinum. (warframe.market)",
+	whisper := TradeCommand(en, o)
+	if whisper != "" {
+		whisper = "\n" + whisper
+	}
+	return fmt.Sprintf("新低价 · %s / %s\n本轮最低挂牌价：%d p / 笔\n此前观测最低价：%d p\n初始监控价：%d p\n本次跌幅：%s\n累计跌幅：%s\n卖家：%s（%s）\n库存：%d%s\n采集时间：%s\nhttps://warframe.market/items/%s%s",
 		zh, en, o.Platinum, previous, initial, PriceDrop(previous, o.Platinum), PriceDrop(initial, o.Platinum),
-		player, status, o.Quantity, rank, collected.UTC().Format(time.RFC3339), item.Slug, player, max(o.PerTrade, 1), en, o.Platinum)
+		player, status, o.Quantity, rank, collected.UTC().Format(time.RFC3339), item.Slug, whisper)
 }

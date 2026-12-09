@@ -339,6 +339,9 @@ func (i *interaction) batchAction(ctx context.Context, kind, arg string) error {
 				i.session.Selection[r.ID] = r.Revision
 			}
 		}
+		if len(i.session.Selection) == 0 {
+			return i.say("当前没有运行中的监控。")
+		}
 		return i.batchConfirm()
 	case "batch-confirm":
 		return i.batchConfirm()

@@ -1,14 +1,17 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pelletier/go-toml/v2"
@@ -127,7 +130,7 @@ func Load(path string) (Config, []domain.Rule, error) {
 	c.Realtime = Realtime{DefaultExecution: "polling", ConnectTimeout: Duration{10 * time.Second},
 		SubscriptionDebounce: Duration{500 * time.Millisecond}, QueueCapacity: 128, CandidateTTL: Duration{30 * time.Second},
 		Coalesce: Duration{500 * time.Millisecond}, MinimumInterval: Duration{5 * time.Second}, RequestsPerSecond: 0.25}
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return c, nil, fmt.Errorf("open config: %w", err)
 	}
@@ -139,7 +142,14 @@ func Load(path string) (Config, []domain.Rule, error) {
 	if !info.Mode().IsRegular() || info.Size() > 1<<20 {
 		return c, nil, errors.New("config must be a regular TOML file up to 1 MiB")
 	}
-	if err := toml.NewDecoder(file).DisallowUnknownFields().Decode(&c); err != nil {
+	data, err := io.ReadAll(io.LimitReader(file, 1<<20+1))
+	if err != nil {
+		return c, nil, fmt.Errorf("read config: %w", err)
+	}
+	if len(data) > 1<<20 {
+		return c, nil, errors.New("config must be a regular TOML file up to 1 MiB")
+	}
+	if err := toml.NewDecoder(bytes.NewReader(data)).DisallowUnknownFields().Decode(&c); err != nil {
 		// TOML parser diagnostics can include literal values, including mistyped credentials.
 		var strict *toml.StrictMissingError
 		if errors.As(err, &strict) {
@@ -206,7 +216,7 @@ func (c Config) validate() error {
 		return errors.New("monitoring.cooldown must be 0s–8760h")
 	case c.Monitoring.Workers < 1 || c.Monitoring.Workers > 32:
 		return errors.New("monitoring.workers must be 1–32")
-	case strings.TrimSpace(c.Database.Path) == "" || c.Database.Path == ":memory:" || strings.HasPrefix(c.Database.Path, "file:") || strings.ContainsRune(c.Database.Path, 0) || strings.HasSuffix(c.Database.Path, "/"):
+	case strings.TrimSpace(c.Database.Path) == "" || c.Database.Path == ":memory:" || strings.HasPrefix(c.Database.Path, "file:") || strings.ContainsAny(c.Database.Path, "\x00\r\n") || strings.HasSuffix(c.Database.Path, "/"):
 		return errors.New("database.path must be a filesystem filename")
 	case c.Database.RetentionDays < 1 || c.Database.RetentionDays > 3650:
 		return errors.New("database.retention_days must be 1–3650")

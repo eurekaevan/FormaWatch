@@ -13,7 +13,10 @@ import (
 	"formawatch/internal/httpx"
 )
 
-var ErrEditUnavailable = errors.New("message cannot be edited")
+var (
+	ErrEditUnavailable = errors.New("message cannot be edited")
+	ErrCallbackExpired = errors.New("callback query expired")
+)
 
 type Client struct {
 	base, token, recipient string
@@ -87,7 +90,7 @@ func (c *Client) request(ctx context.Context, method string, req *http.Request, 
 		}
 		if outcome == nil {
 			c.availability.Store(1)
-		} else if !errors.Is(outcome, ErrEditUnavailable) {
+		} else if !errors.Is(outcome, ErrEditUnavailable) && !errors.Is(outcome, ErrCallbackExpired) {
 			c.availability.Store(-1)
 		}
 	}()
@@ -125,13 +128,17 @@ func (c *Client) request(ctx context.Context, method string, req *http.Request, 
 			}
 		}
 	}
+	if method == "answerCallbackQuery" && (status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
+		return ErrCallbackExpired
+	}
 	if (method == "editMessageText" || method == "editMessageReplyMarkup") &&
 		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
 		description := strings.ToLower(strings.TrimPrefix(envelope.Description, "Bad Request: "))
 		switch {
 		case strings.HasPrefix(description, "message is not modified"):
 			return nil
-		case description == "message to edit not found", description == "message can't be edited", description == "message identifier is not specified":
+		case description == "message to edit not found", description == "message can't be edited",
+			description == "message identifier is not specified", description == "there is no text in the message to edit":
 			return ErrEditUnavailable
 		}
 	}

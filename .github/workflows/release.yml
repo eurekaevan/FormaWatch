@@ -77,6 +77,8 @@ jobs:
           version=${RELEASE_TAG#v}
           if [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.5.0 ]]; then
             RELEASE_TITLE='Real-time Market Monitoring & Hybrid Event Engine'
+          elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.5.5 ]]; then
+            RELEASE_TITLE='Telegram Interaction, Reliability & Deployment Hardening'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \

@@ -81,18 +81,33 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 }
 
 func (i *interaction) collectionPage(ctx context.Context, group string, page int) error {
-	size := i.bot.Config.Telegram.SearchPageSize
-	entries, more, err := i.bot.Store.Collection(ctx, i.key, group, page*size, size)
+	size := max(i.bot.Config.Telegram.SearchPageSize, 1)
+	page = max(page, 0)
+	removed := map[string]bool{}
+	for _, change := range i.collections {
+		if change.Remove && change.Kind == group {
+			removed[change.Entry] = true
+		}
+	}
+	entries, fetchedMore, err := i.bot.Store.Collection(ctx, i.key, group, page*size, size+len(removed))
 	if err != nil {
 		return err
 	}
-	for _, change := range i.collections {
-		for n, e := range entries {
-			if change.Remove && e.Entry == change.Entry && group == change.Kind {
-				entries = append(entries[:n], entries[n+1:]...)
-				break
+	if len(removed) > 0 {
+		filtered := entries[:0]
+		for _, e := range entries {
+			if !removed[e.Entry] {
+				filtered = append(filtered, e)
 			}
 		}
+		entries = filtered
+	}
+	more := fetchedMore || len(entries) > size
+	if len(entries) > size {
+		entries = entries[:size]
+	}
+	if len(entries) == 0 && page > 0 {
+		return i.collectionPage(ctx, group, page-1)
 	}
 	i.session.Page, i.session.Collection = page, entries
 	title := map[string]string{"favorite": "收藏商品", "search": "最近搜索", "visit": "最近访问"}[group]

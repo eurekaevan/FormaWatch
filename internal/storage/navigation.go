@@ -69,6 +69,10 @@ func updateCollection(ctx context.Context, tx *sql.Tx, key BotKey, change Collec
 }
 
 func (s *Store) Collection(ctx context.Context, key BotKey, kind string, offset, limit int) ([]CollectionEntry, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	offset = max(0, offset)
 	rows, err := s.db.QueryContext(ctx, `SELECT entry,body FROM bot_collections WHERE bot=? AND user_id=? AND kind=?
 	ORDER BY updated_at DESC,entry LIMIT ? OFFSET ?`, key.Bot, key.User, kind, limit+1, offset)
 	if err != nil {
@@ -100,6 +104,7 @@ func (s *Store) CollectionWatchCounts(ctx context.Context, entries []CollectionE
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT json_extract(e.value,'$.Entry'),count(*)
 	  FROM json_each(?) e JOIN rules r ON r.removed=0
+	  AND json_valid(json_extract(e.value,'$.Body'))
 	  AND json_extract(r.config,'$.Slug')=json_extract(json_extract(e.value,'$.Body'),'$.Slug')
 	  AND json_extract(r.config,'$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Subtype')=
 	      json_extract(json_extract(e.value,'$.Body'),'$.Rank','$.Charges','$.AmberStars','$.CyanStars','$.Subtype')

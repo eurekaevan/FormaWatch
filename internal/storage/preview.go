@@ -14,10 +14,14 @@ import (
 
 // PreviewRules reads the existing rules without bootstrapping or migrating.
 func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error) {
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, false, nil
 	} else if err != nil {
 		return nil, false, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, false, errors.New("database must be a regular file with no group or other permissions")
 	}
 	dsn := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", dsn.String())
@@ -36,7 +40,7 @@ func PreviewRules(ctx context.Context, path string) ([]domain.Rule, bool, error)
 	if err != nil {
 		return nil, false, err
 	}
-	if version > len(entries) {
+	if version < 0 || version > len(entries) {
 		return nil, false, fmt.Errorf("unsupported schema version %d", version)
 	}
 	var count int

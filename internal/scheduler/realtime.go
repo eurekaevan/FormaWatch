@@ -239,7 +239,7 @@ func (p watchProfile) matches(event ws.Event) bool {
 	if mismatch(r.Rank, event.Rank) || mismatch(r.Charges, event.Charges) ||
 		mismatch(r.AmberStars, event.AmberStars) || mismatch(r.CyanStars, event.CyanStars) ||
 		event.Subtype != "" && event.Subtype != r.Subtype && (r.Subtype != "" || exact) ||
-		exact && event.PerTrade != nil && *event.PerTrade != r.TradeUnit() {
+		exact && event.PerTrade != nil && max(*event.PerTrade, 1) != r.TradeUnit() {
 		return false
 	}
 	switch r.WatchMode() {
@@ -331,8 +331,29 @@ func (rt *Realtime) enqueue(rule domain.Rule, received time.Time, id string) {
 	batch := rt.pending[query]
 	if batch == nil {
 		if len(rt.pending) >= rt.settings.QueueCapacity {
-			rt.stats.Dropped++
-			return
+			evicted := false
+			if id != "" {
+				var victim domain.Query
+				var victimBatch *pendingRefresh
+				for q, candidate := range rt.pending {
+					if candidate.Source != market.Reconciliation {
+						continue
+					}
+					if victimBatch == nil || candidate.priority < victimBatch.priority ||
+						candidate.priority == victimBatch.priority && candidate.expires.Before(victimBatch.expires) {
+						victim, victimBatch = q, candidate
+					}
+				}
+				if victimBatch != nil {
+					delete(rt.pending, victim)
+					rt.stats.Dropped++
+					evicted = true
+				}
+			}
+			if !evicted {
+				rt.stats.Dropped++
+				return
+			}
 		}
 		batch = &pendingRefresh{Confirmation: market.Confirmation{Source: market.Reconciliation, Received: received, OrderIDs: make(map[string]struct{})},
 			rules: make(map[string]int64), due: received.Add(rt.settings.Coalesce.Duration), expires: received.Add(rt.settings.CandidateTTL.Duration)}
@@ -341,6 +362,9 @@ func (rt *Realtime) enqueue(rule domain.Rule, received time.Time, id string) {
 	if id != "" {
 		batch.Source = market.Realtime
 		batch.Received = received
+		if extended := received.Add(rt.settings.CandidateTTL.Duration); extended.After(batch.expires) {
+			batch.expires = extended
+		}
 		if len(batch.OrderIDs) < 16 {
 			batch.OrderIDs[id] = struct{}{}
 		} else if _, exists := batch.OrderIDs[id]; !exists {

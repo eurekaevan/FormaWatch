@@ -104,21 +104,25 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 					successes++
 				}
 			}
-			changed = successes > 0
-			action.Session, action.Reply, err = action.ResolveBatch(successes, conflicts)
-			if err != nil {
-				return err
+			changed = changed || successes > 0
+			if action.ResolveBatch != nil {
+				action.Session, action.Reply, err = action.ResolveBatch(successes, conflicts)
+				if err != nil {
+					return err
+				}
 			}
 		}
+		key := action.Key
+		key.Bot = bot
 		for _, change := range action.Collections {
-			if err := updateCollection(ctx, tx, action.Key, change, now); err != nil {
+			if err := updateCollection(ctx, tx, key, change, now); err != nil {
 				return err
 			}
 		}
 		if action.Generation != "" {
 			_, err = tx.ExecContext(ctx, `INSERT INTO bot_navigation(bot,user_id,chat_id,generation) VALUES(?,?,?,?)
 				ON CONFLICT(bot,user_id,chat_id) DO UPDATE SET generation=excluded.generation`,
-				action.Key.Bot, action.Key.User, action.Key.Chat, action.Generation)
+				bot, action.Key.User, action.Key.Chat, action.Generation)
 			if err != nil {
 				return err
 			}
@@ -149,7 +153,8 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 			}
 		}
 		if len(action.Reply) > 0 {
-			_, err = tx.ExecContext(ctx, `INSERT INTO bot_replies VALUES(?,?,?,?)`, bot, id, action.Reply, action.Expires.UnixMilli())
+			_, err = tx.ExecContext(ctx, `INSERT INTO bot_replies VALUES(?,?,?,?)
+				ON CONFLICT(bot,update_id) DO UPDATE SET body=excluded.body,expires_at=excluded.expires_at`, bot, id, action.Reply, action.Expires.UnixMilli())
 		}
 		return err
 	})

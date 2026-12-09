@@ -78,26 +78,30 @@ func Wait(ctx context.Context, delay time.Duration) error {
 }
 
 func Delay(c config.HTTP, attempt int) time.Duration {
-	delay := c.RetryBase.Duration
+	delay := max(c.RetryBase.Duration, 0)
 	for range attempt {
-		delay = min(delay*2, c.RetryMax.Duration)
+		delay = min(delay*2, max(c.RetryMax.Duration, delay))
 	}
 	return delay/2 + time.Duration(rand.Int64N(int64(delay/2)+1))
 }
+
+const maxRetryAfter = time.Hour
 
 func RetryAfter(h string, now time.Time) time.Duration {
 	h = strings.TrimSpace(h)
 	if seconds, err := strconv.ParseInt(h, 10, 64); err == nil {
 		return Seconds(seconds)
+	} else if errors.Is(err, strconv.ErrRange) && !strings.HasPrefix(h, "-") {
+		return maxRetryAfter
 	}
 	if date, err := http.ParseTime(h); err == nil {
-		return max(date.Sub(now), 0)
+		return min(max(date.Sub(now), 0), maxRetryAfter)
 	}
 	return 0
 }
 
 func Seconds(seconds int64) time.Duration {
-	const maxSeconds = int64((1<<63 - 1) / time.Second)
+	const maxSeconds = int64(maxRetryAfter / time.Second)
 	return time.Duration(min(max(seconds, 0), maxSeconds)) * time.Second
 }
 
@@ -139,10 +143,17 @@ func Do(client *http.Client, req *http.Request, maxBytes int64) (int, time.Durat
 	defer func() { _ = res.Body.Close() }()
 	delay := RetryAfter(res.Header.Get("Retry-After"), time.Now())
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		maxBytes = min(maxBytes, 4096)
+		maxBytes = min(maxBytes, 16384)
 	}
-	body, err := io.ReadAll(io.LimitReader(res.Body, maxBytes+1))
+	limit := maxBytes
+	if limit < 1<<62 {
+		limit++
+	}
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit))
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		if err != nil && req.Context().Err() != nil {
+			return 0, 0, nil, req.Context().Err()
+		}
 		if err != nil || int64(len(body)) > maxBytes {
 			body = nil
 		}
@@ -151,6 +162,10 @@ func Do(client *http.Client, req *http.Request, maxBytes int64) (int, time.Durat
 	if err != nil {
 		if req.Context().Err() != nil {
 			return 0, 0, nil, req.Context().Err()
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return 0, 0, nil, &Error{Kind: Network, Detail: "timeout", Cause: context.DeadlineExceeded}
 		}
 		return 0, 0, nil, &Error{Kind: Network}
 	}

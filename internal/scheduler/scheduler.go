@@ -159,7 +159,9 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 						go func() {
 							report, err := early(task, due, pending.Confirmation)
 							rt.checked(pending.Confirmation, report, err)
-							rt.updateProfiles(task, due)
+							profileCtx, stopProfile := context.WithTimeout(ctx, 5*time.Second)
+							rt.updateProfiles(profileCtx, due)
+							stopProfile()
 							results <- result{query, time.Now(), err}
 						}()
 					}

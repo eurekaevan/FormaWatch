@@ -72,7 +72,7 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		if saveErr != nil {
 			return saveErr
 		}
-		if realtime != nil && (n.Source == market.Realtime || n.Source == market.Reconciliation) {
+		if err == nil && realtime != nil && (n.Source == market.Realtime || n.Source == market.Reconciliation) {
 			realtime.Delivered(n.QueuedAt)
 		}
 		if once && final {
@@ -108,9 +108,10 @@ func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n s
 		case errors.As(err, &failure) && failure.Kind == httpx.Protocol:
 			state = "uncertain"
 		}
-		if n.NewLow || n.PriceEvent {
+		if (n.NewLow || n.PriceEvent) && (ctx.Err() != nil || !errors.As(err, &failure) || failure.Retryable() || failure.Kind == httpx.Protocol) {
 			// A price record survives an unavailable destination or an uncertain send.
-			// Keep retrying durable events after the regular notification retry budget.
+			// Keep retrying durable events after the regular notification retry budget,
+			// but stop on permanent 4xx rejections (e.g., invalid chat or blocked bot).
 			state = "queued"
 			if next.IsZero() {
 				next = now.Add(time.Hour)

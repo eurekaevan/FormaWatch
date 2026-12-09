@@ -85,7 +85,7 @@ func (r Rule) Lifecycle() string {
 func (r Rule) ComparableTo(other Rule) bool {
 	return r.Slug == other.Slug && r.Side == other.Side && r.Source == other.Source &&
 		r.Platform == other.Platform && r.Crossplay == other.Crossplay && r.Status == other.Status &&
-		r.MinQuantity == other.MinQuantity && r.Subtype == other.Subtype &&
+		r.MinQuantity == other.MinQuantity && r.Subtype == other.Subtype && r.TradeUnit() == other.TradeUnit() &&
 		sameAttribute(r.Rank, other.Rank) && sameAttribute(r.Charges, other.Charges) &&
 		sameAttribute(r.AmberStars, other.AmberStars) && sameAttribute(r.CyanStars, other.CyanStars)
 }
@@ -211,9 +211,9 @@ func TradeCommand(name string, o Order) string {
 func Notification(item Item, r Rule, o Order, collected time.Time) string {
 	name := singleLine(item.Name, 160)
 	player := singleLine(o.User.Name, 100)
-	verb, side := "buy", "卖单"
+	side := "卖单"
 	if o.Side == "buy" {
-		verb, side = "sell", "买单"
+		side = "买单"
 	}
 	rank := ""
 	if o.Rank != nil {
@@ -226,9 +226,17 @@ func Notification(item Item, r Rule, o Order, collected time.Time) string {
 	}
 	delta := o.Platinum - r.Target
 	percent := 100 * float64(delta) / math.Max(1, float64(r.Target))
-	return fmt.Sprintf("%s · %s\n挂牌价：%d p / 笔\n目标价：%d p / 笔\n价差：%+d p（%+.1f%%）\n玩家：%s（%s）\n库存：%d%s%s\nhttps://warframe.market/items/%s\n/w %s Hi! I'd like to %s %dx %s for %d platinum. (warframe.market)\n采集时间：%s",
+	whisperName := item.EnglishName
+	if whisperName == "" {
+		whisperName = item.Name
+	}
+	whisper := TradeCommand(whisperName, o)
+	if whisper != "" {
+		whisper = "\n" + whisper
+	}
+	return fmt.Sprintf("%s · %s\n挂牌价：%d p / 笔\n目标价：%d p / 笔\n价差：%+d p（%+.1f%%）\n玩家：%s（%s）\n库存：%d%s%s\nhttps://warframe.market/items/%s%s\n采集时间：%s",
 		name, side, o.Platinum, r.Target, delta, percent, player, singleLine(o.User.Status, 32),
-		o.Quantity, perTrade, rank, item.Slug, player, verb, quantity, name, o.Platinum, collected.UTC().Format(time.RFC3339))
+		o.Quantity, perTrade, rank, item.Slug, whisper, collected.UTC().Format(time.RFC3339))
 }
 
 func singleLine(s string, limit int) string {

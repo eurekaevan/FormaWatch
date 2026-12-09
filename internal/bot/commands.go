@@ -88,16 +88,16 @@ type interaction struct {
 }
 
 func (i *interaction) say(text string) error {
-	i.result.Text = text
+	i.result.Text = fitMessage(text)
 	if i.session.LastText != "" {
-		i.result.Text += "\n\n" + i.session.LastText
+		i.result.Text = fitMessage(text + "\n\n" + i.session.LastText)
 		i.result.Keys = i.session.LastKeys
 	}
 	return nil
 }
 func (i *interaction) clear() { i.session = navigatorSession(); i.save = true }
 func (i *interaction) view(text, step string, rows ...[]choice) error {
-	i.result.Text, i.result.Keys = text, nil
+	i.result.Text, i.result.Keys = fitMessage(text), nil
 	i.session.Version = sessionVersion
 	i.session.Step, i.session.Token, i.session.Actions = step, token(), nil
 	i.save = true
@@ -216,6 +216,12 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 	if cmd == "cancel" {
 		if i.session.Step == "item-attr-input" || i.session.Step == "item-attr" {
 			return i.itemAction(ctx, "item-back", "")
+		}
+		if i.session.Step == "item-filter-input" {
+			return i.itemAction(ctx, "item-filters", "")
+		}
+		if i.session.Step == "signal-input" {
+			return i.intelligenceSettings(ctx)
 		}
 		if i.session.Step == "pref-input" || i.session.Step == "pref-confirm" {
 			return i.preferenceView(ctx, "已取消当前操作。")
@@ -385,7 +391,7 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 	}
 	switch parts[0] {
 	case "n":
-		if !slices.Contains([]string{"price", "detail", "target", "pause", "reset-low", "complete"}, parts[2]) {
+		if !slices.Contains([]string{"price", "detail", "target", "edit", "pause", "reset-low", "reset-high", "complete"}, parts[2]) {
 			i.result.Toast = "按钮无效"
 			return nil
 		}
@@ -401,7 +407,21 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 			if r.ID != "" && (r.Revision == rev || parts[2] == "detail" || parts[2] == "price") {
 				// A notification may navigate, but mutations require the exact revision.
 				i.session.DetailReturn = ""
-				return i.ruleAction(ctx, r, parts[2], nil)
+				if i.callbackMessage != i.nav.Message {
+					i.result.NewMessage = true
+				}
+				err := i.ruleAction(ctx, r, parts[2], nil)
+				if err == nil && i.result.Toast == "" {
+					switch parts[2] {
+					case "pause":
+						i.result.Toast = "已暂停监控"
+					case "complete":
+						i.result.Toast = "已标记完成"
+					case "target":
+						i.result.Toast = "请在下方输入新目标价"
+					}
+				}
+				return err
 			}
 		}
 	case "s":
@@ -544,8 +564,8 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		if i.session.Step == kind && r.Revision > 0 {
 			reset := kind == "confirm-low-reset"
 			text := "已更新监控。"
-			if r.WatchMode() == domain.NewLow {
-				text += "下一次有效采样将建立新基准。"
+			if r.WatchMode() == domain.NewLow || r.WatchMode().Intelligent() {
+				text += "下一次有效采样将重新建立价格基准。"
 			}
 			if reset {
 				text = "已重置最低纪录。下一次有效采样将建立新基准。"
@@ -650,6 +670,13 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		return i.say("参数过多。使用 /help 查看用法。")
 	}
 	if period, ok := strings.CutPrefix(op, "history-"); ok {
+		if r.WatchMode().Intelligent() {
+			i.session.Item, i.session.AnalysisUnit = r, r.TradeUnit()
+			i.session.AnalysisSource = ""
+			i.session.AnalysisReturn = ruleChoice(r, "", "detail").action
+			i.session.ItemReturn = i.session.AnalysisReturn
+			return i.analysisPage(ctx, "history", period, "")
+		}
 		return i.history(ctx, r, period)
 	}
 	switch op {
@@ -676,6 +703,9 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		if op == "target" {
 			if r.WatchMode() == domain.NewLow {
 				return i.say("新低价监控会自动建立价格基准。")
+			}
+			if r.WatchMode().Intelligent() {
+				return i.say("该智能监控模式自动跟踪市场基准，不支持固定目标价。")
 			}
 			text = "请输入新的目标价格（白金）。"
 		}
@@ -712,6 +742,7 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			i.session.ItemReturn = ruleChoice(r, "", "detail").action
 		}
 		i.session.Item = r
+		i.session.Draft, i.session.Revision = domain.Rule{}, 0
 		i.session.AnalysisSource, i.session.AnalysisUnit, i.session.AnalysisReturn = "", 0, ""
 		i.session.Quote = nil
 		i.session.ItemFilters = nil
@@ -768,7 +799,7 @@ func (i *interaction) edit(ctx context.Context, r domain.Rule, args []string) er
 	}
 	if !candidate.ComparableTo(r) {
 		notice := "更改会影响价格的可比性。确认应用新交易条件？"
-		if candidate.ResetsLowComparedTo(r) {
+		if candidate.ResetsLowComparedTo(r) || candidate.WatchMode().Intelligent() || r.WatchMode().Intelligent() {
 			notice = "更改会影响价格的可比性。确认后，下一次有效采样将重新建立价格基准。"
 		}
 		return i.lowConfirmation(candidate, "confirm-low-edit", notice)

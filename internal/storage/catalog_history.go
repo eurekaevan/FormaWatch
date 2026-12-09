@@ -30,7 +30,7 @@ func (s *Store) ReplaceCatalog(ctx context.Context, items []market.CatalogItem, 
 			if err != nil {
 				return err
 			}
-			if _, err := stmt.ExecContext(ctx, i.Slug, data); err != nil {
+			if _, err := stmt.ExecContext(ctx, i.Slug, string(data)); err != nil {
 				return err
 			}
 		}

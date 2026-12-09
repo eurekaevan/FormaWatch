@@ -41,36 +41,50 @@ type Series struct {
 // Render draws representative observations. Lines and bands break when
 // consecutive observations are more than 90 minutes apart.
 func Render(ctx context.Context, title, attributes string, from, to time.Time, data Series) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !from.Before(to) || len(data.Sell)+len(data.Buy) == 0 {
 		return nil, fmt.Errorf("no prices in the chart interval")
 	}
 	const left, right, top, bottom = 72, width - 28, 78, height - 65
-	low, high := 900000, 0
+	var low, high int
+	have := false
 	for _, points := range [][]domain.PricePoint{data.Sell, data.Buy, data.Events} {
 		for _, p := range points {
-			low, high = min(low, p.Price), max(high, p.Price)
+			if !have {
+				low, high, have = p.Price, p.Price, true
+			} else {
+				low, high = min(low, p.Price), max(high, p.Price)
+			}
 		}
 	}
 	pad := max(2, (high-low)/12)
 	low, high = max(0, low-pad), high+pad
+	if high <= low {
+		high = low + 1
+	}
 	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
 	fill(canvas, canvas.Bounds(), color.RGBA{249, 251, 254, 255})
 	fill(canvas, image.Rect(left, top, right+1, bottom+1), color.White)
 	label(canvas, left, 27, title, ink)
 	label(canvas, left, 47, attributes, ink)
 	label(canvas, left, 65, "Listing price (p / trade)     Times shown in UTC", ink)
+	span := float64(to.Sub(from))
 	x := func(at time.Time) int {
-		return left + int(float64(right-left)*float64(at.Sub(from))/float64(to.Sub(from)))
+		pos := left + int(float64(right-left)*float64(at.Sub(from))/span)
+		return min(max(pos, left), right)
 	}
 	y := func(price float64) int {
-		return bottom - int(float64(bottom-top)*(price-float64(low))/float64(high-low))
+		pos := bottom - int(float64(bottom-top)*(price-float64(low))/float64(high-low))
+		return min(max(pos, top), bottom)
 	}
 	for i := 0; i <= 4; i++ {
 		price := low + (high-low)*i/4
 		h := y(float64(price))
 		fill(canvas, image.Rect(left, h, right+1, h+1), grid)
 		label(canvas, 14, h+4, fmt.Sprint(price), ink)
-		at := from.Add(to.Sub(from) * time.Duration(i) / 4)
+		at := from.Add(time.Duration(span * float64(i) / 4))
 		pos := x(at)
 		fill(canvas, image.Rect(pos, top, pos+1, bottom), grid)
 		label(canvas, min(pos-20, width-82), bottom+20, at.UTC().Format("01-02 15:04"), ink)
@@ -79,7 +93,10 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	if len(points) == 0 {
 		points = data.Buy
 	}
-	rolling := rollingPrices(points)
+	rolling, err := rollingPrices(ctx, points)
+	if err != nil {
+		return nil, err
+	}
 	for i, d := range rolling {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -133,10 +150,15 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	return output.Bytes(), ctx.Err()
 }
 
-func rollingPrices(points []domain.PricePoint) []domain.Distribution {
+func rollingPrices(ctx context.Context, points []domain.PricePoint) ([]domain.Distribution, error) {
 	result := make([]domain.Distribution, len(points))
 	start := 0
 	for i, p := range points {
+		if i&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if i != 0 && p.At.Sub(points[i-1].At) > maxGap {
 			start = i
 		}
@@ -145,7 +167,7 @@ func rollingPrices(points []domain.PricePoint) []domain.Distribution {
 		}
 		result[i] = domain.SummarizePrices(points[start : i+1])
 	}
-	return result
+	return result, nil
 }
 
 func label(dst draw.Image, x, y int, text string, c color.Color) {
@@ -158,12 +180,30 @@ func fill(dst draw.Image, r image.Rectangle, c color.Color) {
 }
 
 func line(dst *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
-	if x0 == x1 {
-		fill(dst, image.Rect(x0, min(y0, y1), x0+1, max(y0, y1)+1), c)
-		return
+	dx := x1 - x0
+	sx := 1
+	if dx < 0 {
+		dx, sx = -dx, -1
 	}
-	for x := x0; x <= x1; x++ {
-		y := y0 + (y1-y0)*(x-x0)/(x1-x0)
-		dst.SetRGBA(x, y, c)
+	dy := y1 - y0
+	sy := 1
+	if dy < 0 {
+		dy, sy = -dy, -1
+	}
+	err := dx - dy
+	for {
+		dst.SetRGBA(x0, y0, c)
+		if x0 == x1 && y0 == y1 {
+			return
+		}
+		e2 := 2 * err
+		if e2 > -dy {
+			err -= dy
+			x0 += sx
+		}
+		if e2 < dx {
+			err += dx
+			y0 += sy
+		}
 	}
 }

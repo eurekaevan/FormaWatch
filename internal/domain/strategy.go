@@ -81,6 +81,9 @@ func (p SignalPolicy) Validate(mode WatchMode, retention int) error {
 }
 
 func (p SignalPolicy) SmartSignal(price, anomaly int, median, cutoff float64) (next int, reason string) {
+	if median <= 0 {
+		return anomaly, ""
+	}
 	deviation := 100 * (median - float64(price)) / median
 	threshold := float64(p.Discount)
 	if anomaly != 0 && deviation <= threshold-min(5, threshold/2) {
@@ -107,10 +110,18 @@ func IntelligenceNotification(item Item, r Rule, order Order, at time.Time, base
 	detail := fmt.Sprintf("此前基准：%.2f p", baseline)
 	if r.WatchMode() != NewHigh {
 		p := r.SignalSettings()
-		detail += fmt.Sprintf("\n窗口：%d 天 · 有效样本：%d · 时间覆盖：%.1f%%", p.Days, count, 100*float64(coverage)/float64(p.Window()))
+		coveragePct := 0.0
+		if w := p.Window(); w > 0 {
+			coveragePct = 100 * float64(coverage) / float64(w)
+		}
+		detail += fmt.Sprintf("\n窗口：%d 天 · 有效样本：%d · 时间覆盖：%.1f%%", p.Days, count, coveragePct)
 	}
 	if r.WatchMode() == SmartLow {
-		detail += fmt.Sprintf("\n历史中位数：%.2f p · P10：%.2f p · 低于中位数 %.1f%%", stats.Median, stats.P10, 100*(stats.Median-float64(order.Platinum))/stats.Median)
+		dropPct := 0.0
+		if stats.Median > 0 {
+			dropPct = 100 * (stats.Median - float64(order.Platinum)) / stats.Median
+		}
+		detail += fmt.Sprintf("\n历史中位数：%.2f p · P10：%.2f p · 低于中位数 %.1f%%", stats.Median, stats.P10, dropPct)
 		if p := r.SignalSettings(); p.Percentile != 10 {
 			detail += fmt.Sprintf("\n配置触发分位 P%d：%.2f p", p.Percentile, cutoff)
 		}

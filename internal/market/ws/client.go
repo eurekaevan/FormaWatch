@@ -226,10 +226,17 @@ func (c *Client) Run(ctx context.Context, accept func(Event), marketPause func()
 		backoff = min(2*backoff, 120*time.Second)
 		state := Degraded
 		var rejected *failure
-		if errors.As(err, &rejected) && rejected.blocked {
-			state = Blocked
-			wait = max(wait, rejected.retry, 2*time.Minute)
-			blockedUntil = time.Now().Add(wait)
+		if errors.As(err, &rejected) {
+			if rejected.blocked {
+				state = Blocked
+				wait = max(wait, rejected.retry, 2*time.Minute)
+				blockedUntil = time.Now().Add(wait)
+			} else {
+				wait = max(wait, rejected.retry)
+				if attempts > 1 {
+					state = Reconnecting
+				}
+			}
 		} else if attempts > 1 {
 			state = Reconnecting
 		}
@@ -339,8 +346,19 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 				env.Route == "@wfm|protect/error" || strings.HasPrefix(env.Route, "@ws:error/cmd/"):
 				c.mu.Lock()
 				switch {
+				case env.Route == "@wfm|protect/error":
+					if pending.ID != "" {
+						pending = envelope{}
+						responses <- &failure{message: "WebSocket public subscription refused", blocked: true}
+						c.mu.Unlock()
+					} else {
+						c.mu.Unlock()
+						readErr = &failure{message: "WebSocket public subscription refused", blocked: true}
+						return
+					}
 				case pending.ID == "" || env.ID != pending.ID:
 					c.status.Unknown++
+					c.mu.Unlock()
 				case env.Route == pending.Route+":ok":
 					if pending.Route == subscribe {
 						c.confirmed[pendingScope] = true
@@ -351,16 +369,15 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 					c.status.Subscriptions = len(c.confirmed)
 					pending = envelope{}
 					responses <- nil
-				case env.Route == "@wfm|protect/error":
-					pending = envelope{}
-					responses <- &failure{message: "WebSocket public subscription refused", blocked: true}
+					c.mu.Unlock()
 				case env.Route == pending.Route+":error" || strings.HasPrefix(env.Route, "@ws:error/cmd/"):
 					pending = envelope{}
 					responses <- errors.New("WebSocket subscription command rejected")
+					c.mu.Unlock()
 				default:
 					c.status.Unknown++
+					c.mu.Unlock()
 				}
-				c.mu.Unlock()
 			default:
 				c.mu.Lock()
 				c.status.Unknown++
@@ -387,8 +404,10 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 			_ = socket.Close(websocket.StatusNormalClosure, "")
 			return ctx.Err()
 		}
-		if marketPause != nil && marketPause() > 0 {
-			return &failure{message: "REST market access paused", blocked: true}
+		if marketPause != nil {
+			if pause := marketPause(); pause >= 30*time.Second {
+				return &failure{message: "REST market access paused", retry: pause, blocked: true}
+			}
 		}
 		if syncNeeded {
 			desired := c.snapshot()
@@ -454,6 +473,10 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 		select {
 		case <-ctx.Done():
 		case <-readerDone:
+			var rejected *failure
+			if errors.As(readErr, &rejected) {
+				return rejected
+			}
 			return fmt.Errorf("WebSocket read ended (close code %d)", websocket.CloseStatus(readErr))
 		case <-c.changed:
 			timer.Reset(c.Debounce)

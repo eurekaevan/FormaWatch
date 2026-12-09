@@ -118,7 +118,16 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 			list = &p.Quote
 		}
 		updated := slices.DeleteFunc(slices.Clone(*list), func(s string) bool { return strings.HasPrefix(s, field+"=") })
-		*list = append(updated, field+"="+value)
+		updated = append(updated, field+"="+value)
+		if field == "platform" && value == "switch" {
+			updated = slices.DeleteFunc(updated, func(s string) bool { return strings.HasPrefix(s, "crossplay=") })
+			updated = append(updated, "crossplay=false")
+		}
+		if field == "status" && value == "offline" {
+			updated = slices.DeleteFunc(updated, func(s string) bool { return strings.HasPrefix(s, "source=") })
+			updated = append(updated, "source=all")
+		}
+		*list = updated
 		if _, err := i.defaults(p, group == "quote"); err != nil {
 			return i.say("偏好未保存。" + err.Error())
 		}
@@ -193,7 +202,7 @@ func (i *interaction) preferenceGroup(ctx context.Context, group string) error {
 		return err
 	}
 	return i.view("默认过滤\n"+filterDescription(r), "settings",
-		preferenceRow(group, "platform", "平台", "pc", "xbox", "ps4", "switch"),
+		preferenceRow(group, "platform", "平台", "pc", "xbox", "ps4", "switch", "mobile"),
 		[]choice{button("开启跨平台", "pref-set "+group+"/crossplay true"), button("关闭跨平台", "pref-set "+group+"/crossplay false")},
 		[]choice{button("游戏内", "pref-set "+group+"/status ingame"), button("在线", "pref-set "+group+"/status online"), button("不限状态", "pref-set "+group+"/status any"), button("离线", "pref-set "+group+"/status offline")},
 		[]choice{button("最低库存", "pref-input "+group+"/min_quantity"), button("完整可见订单", "pref-set "+group+"/source all"), button("有限样本", "pref-set "+group+"/source top")},

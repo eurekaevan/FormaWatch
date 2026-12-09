@@ -2,7 +2,6 @@ package market
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -37,9 +36,10 @@ type Snapshot struct {
 	Cached       bool
 }
 type orderFlight struct {
-	done     chan struct{}
-	snapshot Snapshot
-	err      error
+	done         chan struct{}
+	snapshot     Snapshot
+	err          error
+	leaderCtxErr error
 }
 type snapshots struct {
 	sync.Mutex
@@ -56,6 +56,10 @@ func (c *Client) EnableCache(ttl time.Duration) {
 
 func (c *Client) Snapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
 	return c.snapshot(ctx, q, false, Confirmation{Source: Scheduled})
+}
+
+func (c *Client) FreshSnapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
+	return c.snapshot(ctx, q, true, Confirmation{Source: Scheduled})
 }
 
 func (c *Client) QuoteSnapshot(ctx context.Context, q domain.Query, fresh bool) (Snapshot, error) {
@@ -86,11 +90,11 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 			case <-ctx.Done():
 				return Snapshot{}, ctx.Err()
 			case <-existing.done:
-				if errors.Is(existing.err, context.Canceled) && ctx.Err() == nil {
+				if existing.leaderCtxErr != nil && ctx.Err() == nil {
 					continue
 				}
 				sample := existing.snapshot
-				if early && sample.Started.Before(trigger.Received) || !early && sample.Confirmation.IsEarly() {
+				if existing.err == nil && (early && sample.Started.Before(trigger.Received) || !early && sample.Confirmation.IsEarly()) {
 					continue
 				}
 				sample.Confirmation = trigger
@@ -101,6 +105,7 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 		state.flights[q] = flight
 		state.Unlock()
 		flight.snapshot, flight.err = c.loadSnapshot(ctx, q, trigger)
+		flight.leaderCtxErr = ctx.Err()
 		state.Lock()
 		if flight.err == nil && early {
 			delete(state.cache, q)

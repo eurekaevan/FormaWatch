@@ -52,6 +52,7 @@ type reply struct {
 	Toast      string
 	Keys       telegram.Keyboard
 	Generation string
+	NewMessage bool `json:",omitempty"`
 }
 
 func (b *Bot) state(polling, recent string) {
@@ -122,12 +123,12 @@ func (b *Bot) Run(ctx context.Context) {
 				checked = time.Now()
 			}
 			if !registered && time.Since(registration) >= time.Minute {
-				registration = time.Now()
 				name, err := b.Out.Identity(ctx)
 				if err != nil {
 					return err
 				}
 				b.username = name
+				registration = time.Now()
 				if err = b.Out.SetCommands(ctx, registry); err == nil {
 					registered = true
 				} else if ctx.Err() == nil {
@@ -220,7 +221,11 @@ func (b *Bot) deliver(ctx context.Context) error {
 		}
 		var result reply
 		if err := json.Unmarshal(raw, &result); err != nil {
-			return err
+			b.Log.Warn("telegram_corrupt_reply_discarded", "update_id", id, "error", err)
+			if delErr := b.Store.CompleteReply(ctx, b.Out.BotID(), id); delErr != nil {
+				return delErr
+			}
+			continue
 		}
 		if result.Callback != "" {
 			// Callback answers are best effort. A callback can expire before a durable
@@ -230,6 +235,7 @@ func (b *Bot) deliver(ctx context.Context) error {
 		key := storage.BotKey{Bot: b.Out.BotID(), User: result.Chat, Chat: result.Chat}
 		var sent int64
 		if result.Text != "" {
+			text := fitMessage(result.Text)
 			message := result.Message
 			if result.Generation != "" {
 				nav, err := b.Store.Navigation(ctx, key)
@@ -242,15 +248,20 @@ func (b *Bot) deliver(ctx context.Context) error {
 					}
 					continue
 				}
-				message = nav.Message
+				if !result.NewMessage {
+					message = nav.Message
+				}
+			}
+			if result.NewMessage {
+				message = 0
 			}
 			if message > 0 {
-				err = b.Out.EditText(ctx, result.Chat, message, result.Text, result.Keys)
+				err = b.Out.EditText(ctx, result.Chat, message, text, result.Keys)
 				if errors.Is(err, telegram.ErrEditUnavailable) {
-					sent, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
+					sent, err = b.Out.SendKeyboard(ctx, result.Chat, text, result.Keys)
 				}
 			} else {
-				sent, err = b.Out.SendKeyboard(ctx, result.Chat, result.Text, result.Keys)
+				sent, err = b.Out.SendKeyboard(ctx, result.Chat, text, result.Keys)
 			}
 			if err != nil {
 				if ctx.Err() != nil {
@@ -322,13 +333,17 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 				var last session
 				if len(raw) > 0 {
 					if err = json.Unmarshal(raw, &last); err != nil {
-						return err
+						b.Log.Warn("telegram_corrupt_session_reset", "user", key.User, "error", err)
+						last = navigatorSession()
 					}
 				}
 				response.Generation = nav.Generation
+				if msg.ID > 0 && nav.Message > 0 && msg.ID > nav.Message+1 {
+					response.NewMessage = true
+				}
 				response.Text = "操作太快，请稍候再试。"
 				if last.LastText != "" {
-					response.Text += "\n\n" + last.LastText
+					response.Text = fitMessage(response.Text + "\n\n" + last.LastText)
 					response.Keys = last.LastKeys
 				}
 			}
@@ -338,9 +353,12 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 				return err
 			}
 			var session session
+			corrupt := false
 			if len(raw) > 0 {
 				if err := json.Unmarshal(raw, &session); err != nil {
-					return err
+					b.Log.Warn("telegram_corrupt_session_reset", "user", key.User, "error", err)
+					session = navigatorSession()
+					corrupt = true
 				}
 			}
 			nav, err := b.Store.Navigation(ctx, key)
@@ -348,14 +366,18 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 				return err
 			}
 			oldKeys = session.LastKeys
-			i := interaction{bot: b, key: key, now: now, session: session, result: response, nav: nav}
+			i := interaction{bot: b, key: key, now: now, session: session, result: response, nav: nav, save: corrupt}
 			if raw != nil && session.Version != sessionVersion {
 				i.session = navigatorSession()
+				i.save = true
 			}
 			if callback != "" {
 				i.callbackMessage = msg.ID
 				err = i.callback(ctx, data)
 			} else {
+				if msg.ID > 0 && nav.Message > 0 && msg.ID > nav.Message+1 {
+					i.result.NewMessage = true
+				}
 				err = i.input(ctx, msg.Text)
 			}
 			if err != nil {
@@ -386,7 +408,7 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 					return err
 				}
 			}
-			if i.quoteRequested || i.orderRequested || i.analysisKind != "" && b.quotes != nil {
+			if (i.quoteRequested || i.orderRequested || i.analysisKind != "") && b.quotes != nil {
 				quote = &quoteTask{page: i, update: u.ID}
 			}
 			response = i.result
@@ -462,12 +484,18 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev i
 		return nil
 	}
 	prefix := "n:" + key + ":"
+	r, ruleErr := b.Store.Rule(ctx, id, false)
 	edit := telegram.Button{Text: "修改目标价", Data: prefix + "target"}
-	if newLow {
-		edit = telegram.Button{Text: "查看最低纪录", Data: prefix + "detail"}
+	switch {
+	case newLow || ruleErr == nil && r.WatchMode() == domain.NewLow:
+		edit = telegram.Button{Text: "重置最低纪录", Data: prefix + "reset-low"}
+	case ruleErr == nil && r.WatchMode() == domain.NewHigh:
+		edit = telegram.Button{Text: "重置最高纪录", Data: prefix + "reset-high"}
+	case ruleErr == nil && r.WatchMode().Intelligent():
+		edit = telegram.Button{Text: "调整设置", Data: prefix + "edit"}
 	}
 	label := "已购入"
-	if r, err := b.Store.Rule(ctx, id, false); err == nil && r.Side == "buy" {
+	if ruleErr == nil && r.Side == "buy" {
 		label = "已售出"
 	}
 	keys := telegram.Keyboard{
@@ -485,3 +513,44 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, id string, rev i
 }
 
 func parseInt(raw string) (int, bool) { n, err := strconv.Atoi(raw); return n, err == nil }
+
+// fitMessage caps outgoing text within Telegram's 4096 UTF-16 code unit limit.
+func fitMessage(text string) string {
+	const limit = 4096
+	const suffix = "\n…（内容过长已截断）"
+	units := 0
+	for _, r := range text {
+		if r > 0xFFFF {
+			units += 2
+		} else {
+			units++
+		}
+	}
+	if units <= limit {
+		return text
+	}
+	suffixUnits := 0
+	for _, r := range suffix {
+		if r > 0xFFFF {
+			suffixUnits += 2
+		} else {
+			suffixUnits++
+		}
+	}
+	budget := limit - suffixUnits
+	var b strings.Builder
+	used := 0
+	for _, r := range text {
+		w := 1
+		if r > 0xFFFF {
+			w = 2
+		}
+		if used+w > budget {
+			break
+		}
+		b.WriteRune(r)
+		used += w
+	}
+	b.WriteString(suffix)
+	return b.String()
+}

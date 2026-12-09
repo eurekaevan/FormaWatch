@@ -20,7 +20,7 @@ func (s *Store) RealtimeProfile(ctx context.Context, r domain.Rule) (itemID stri
 		(SELECT NULLIF(COALESCE(json_extract(item,'$.ID'),json_extract(item,'$.id')),'') FROM catalog_items WHERE slug=?1),
 		(SELECT item_id FROM items WHERE slug=?1 ORDER BY fetched_at DESC LIMIT 1),''),
 		CASE ?2 WHEN 'new_low' THEN COALESCE((SELECT lowest_price FROM low_watch_state WHERE rule_id=?3),0)
-		WHEN 'new_high' THEN COALESCE((SELECT baseline FROM strategy_state WHERE rule_id=?3),0) ELSE 0 END`,
+		WHEN 'new_high' THEN CAST(COALESCE((SELECT baseline FROM strategy_state WHERE rule_id=?3),0) AS INTEGER) ELSE 0 END`,
 		r.Slug, r.WatchMode(), r.ID).Scan(&itemID, &baseline)
 	return
 }

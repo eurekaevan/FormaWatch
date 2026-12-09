@@ -57,10 +57,9 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 		return err
 	}
 	series := r.SeriesKey(r.Side)
-	var outOfOrder, conflicting bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM price_samples WHERE series=?1 AND collected_at>?2),
-		EXISTS(SELECT 1 FROM price_samples WHERE series=?1 AND collected_at=?2 AND price IS NOT NULLIF(?3,0))`,
-		series, at, best.Order.Platinum).Scan(&outOfOrder, &conflicting); err != nil || outOfOrder || conflicting {
+	var conflicting bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM price_samples WHERE series=?1 AND collected_at=?2 AND price IS NOT NULLIF(?3,0))`,
+		series, at, best.Order.Platinum).Scan(&conflicting); err != nil || conflicting {
 		return err
 	}
 	var distribution domain.Distribution
@@ -162,10 +161,12 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 	}
 	var id int64
 	message := sample.Notice(domain.IntelligenceNotification(item, r, order, collected, baseline, state.Count, state.Coverage, distribution, cutoff, reason), order.ID)
-	if sample.Confirmation.IsEarly() {
-		if trade := domain.TradeCommand(item.Name, order); trade != "" {
-			message += "\n" + trade
-		}
+	whisperName := item.EnglishName
+	if whisperName == "" {
+		whisperName = item.Name
+	}
+	if trade := domain.TradeCommand(whisperName, order); trade != "" {
+		message += "\n" + trade
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO price_events(rule_id,rule_revision,strategy,slug,series,collected_at,price,baseline,statistics,
 		sample_count,covered_ms,reason,summary,delivery_status,observation_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,

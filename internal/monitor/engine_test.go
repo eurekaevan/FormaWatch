@@ -83,3 +83,40 @@ func TestSchedulerSharesRequestsAndDoesNotStoreFailedSamples(t *testing.T) {
 		})
 	}
 }
+
+func TestIntelligentRuleNotStarvedByCachedThresholdPoll(t *testing.T) {
+	ctx := t.Context()
+	var requests atomic.Int32
+	client := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[{"id":"b1","type":"buy","platinum":50,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Buyer","status":"ingame"}}],"error":null}`)
+	})
+	m := market.New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: 100}, client)
+	m.EnableCache(time.Minute)
+	store, err := storage.Open(ctx, filepath.Join(t.TempDir(), "starve.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+	start := time.Now().Add(-time.Second)
+	if err := store.SaveItem(ctx, domain.Item{ID: "i1", Slug: "item"}, "en", start); err != nil {
+		t.Fatal(err)
+	}
+	threshold := domain.Rule{ID: "t1", Slug: "item", Mode: domain.Threshold, Side: "sell", Target: 10, Source: "all", Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Enabled: true, Interval: time.Minute, Revision: 1}
+	high := domain.Rule{ID: "h1", Slug: "item", Mode: domain.NewHigh, Side: "buy", Source: "all", Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Enabled: true, Interval: time.Minute, Revision: 1}
+	if err := store.BootstrapRules(ctx, []domain.Rule{threshold, high}, "", start); err != nil {
+		t.Fatal(err)
+	}
+	e := Engine{Market: m, Store: store, Log: slog.New(slog.NewTextHandler(io.Discard, nil)), MetadataTTL: time.Hour}
+	if err := e.Check(ctx, []domain.Rule{threshold}); err != nil {
+		t.Fatal(err)
+	}
+	// Polling high within QueryTTL after threshold must not starve high.
+	if err := e.Check(ctx, []domain.Rule{high}); err != nil {
+		t.Fatal(err)
+	}
+	state, err := store.StrategyState(ctx, high.ID)
+	if err != nil || state.Baseline != 50 || requests.Load() != 2 {
+		t.Fatalf("intelligent rule starved: state=%+v requests=%d err=%v", state, requests.Load(), err)
+	}
+}

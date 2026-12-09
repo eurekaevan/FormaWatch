@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"formawatch/internal/market/ws"
@@ -17,6 +19,10 @@ func main() {
 	crossplay := flag.Bool("crossplay", true, "request crossplay")
 	window := flag.Duration("wait", 30*time.Second, "total probe window")
 	flag.Parse()
+	if flag.NArg() != 0 || *window <= 0 {
+		fmt.Fprintln(os.Stderr, "invalid arguments: --wait must be positive and no positional arguments are accepted")
+		os.Exit(2)
+	}
 	switch *platform {
 	case "pc", "ps4", "xbox", "mobile":
 	case "switch":
@@ -25,9 +31,14 @@ func main() {
 		fmt.Fprintln(os.Stderr, "invalid platform")
 		os.Exit(2)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), *window)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(sigCtx, *window)
 	defer cancel()
-	client := ws.New("FormaWatch/0.5.0 (public protocol probe)", http.DefaultClient, 10*time.Second, time.Second)
+	httpClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	client := ws.New("FormaWatch/0.5.5 (public protocol probe)", httpClient, 10*time.Second, time.Second)
 	client.SetSubscriptions([]ws.Subscription{{Platform: *platform, Crossplay: *crossplay}})
 	done := make(chan struct{})
 	events := make(chan ws.Event, 1)
@@ -58,6 +69,7 @@ func main() {
 				previous = s.State
 			}
 			if s.Error != "" {
+				fmt.Fprintln(os.Stderr, "probe error:", s.Error)
 				cancel()
 				<-done
 				os.Exit(1)

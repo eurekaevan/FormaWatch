@@ -10,9 +10,11 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -24,7 +26,8 @@ func main() {
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	marketErr := market(ctx, client)
 	telegramErr := telegram(ctx, client)
 	if marketErr != nil {
@@ -48,7 +51,7 @@ func market(ctx context.Context, client *http.Client) error {
 	req.Header.Set("Platform", "pc")
 	req.Header.Set("Crossplay", "true")
 	req.Header.Set("Language", "en")
-	req.Header.Set("User-Agent", "FormaWatch/0.5.0")
+	req.Header.Set("User-Agent", "FormaWatch/0.5.5")
 	var result struct {
 		Version string          `json:"apiVersion"`
 		Error   json.RawMessage `json:"error"`
@@ -66,19 +69,28 @@ func market(ctx context.Context, client *http.Client) error {
 
 func telegram(ctx context.Context, client *http.Client) error {
 	path := os.Getenv("FORMAWATCH_TELEGRAM_TOKEN_FILE")
+	managed := false
 	if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
 		path = filepath.Join(dir, "telegram_token")
+		managed = true
 	}
 	if path == "" {
 		return errors.New("pending (no token file supplied)")
 	}
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return errors.New("credential file unavailable")
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New("credential file must be regular and private")
+	}
+	mode := info.Mode().Perm()
+	stat, hasStat := info.Sys().(*syscall.Stat_t)
+	trustedOwner := hasStat && (stat.Uid == 0 || int(stat.Uid) == os.Geteuid())
+	private := mode&0077 == 0 || managed && trustedOwner && mode == 0440
+	if !private {
 		return errors.New("credential file must be regular and private")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 513))

@@ -310,3 +310,59 @@ func TestRawSamplePagesKeepBothDirectionsAndEmptyResponse(t *testing.T) {
 		t.Fatalf("second page: %+v next=%s %v", older, last, err)
 	}
 }
+
+func TestStorageAuditFixesDestinationChangePruneSignalResetAndLargeBaseline(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Millisecond)
+	r := marketRule(domain.NewHigh)
+	s, _ := priceFixture(t, r, now)
+	checkPrice(t, s, r, now, 100, false)
+	checkPrice(t, s, r, now.Add(time.Minute), 120, true)
+
+	// Changing destination cancels queued price_event notifications so they are not orphaned.
+	if err := s.BootstrapRules(ctx, nil, "new-chat", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := s.Claim(ctx, "chat", now.Add(3*time.Minute)); err != nil || n.ID != 0 {
+		t.Fatalf("old destination notification survived destination change: %+v %v", n, err)
+	}
+
+	// RealtimeProfile handles REAL baseline >= 1e6 without strconv ParseInt scientific-notation error.
+	if _, err := s.db.ExecContext(ctx, `UPDATE strategy_state SET baseline=1500000.0 WHERE rule_id=?`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, baseline, err := s.RealtimeProfile(ctx, r); err != nil || baseline != 1500000 {
+		t.Fatalf("RealtimeProfile failed on >=1e6 baseline: baseline=%d err=%v", baseline, err)
+	}
+
+	// Editing SmartLow signal parameters resets strategy_state.
+	smart := marketRule(domain.SmartLow)
+	smart.ID, smart.Revision = "smart-reset", 0
+	smart.Signal = domain.SignalPolicy{Days: 7, MinSamples: 2, CoverageHours: 1, Discount: 15, MinChange: 1, Percentile: 10}
+	if err := s.ChangeRule(ctx, RuleChange{Rule: smart}, now); err != nil {
+		t.Fatal(err)
+	}
+	smart.Revision = 1
+	checkPrice(t, s, smart, now.Add(3*time.Minute), 100, false)
+	updated := smart
+	updated.Signal.Discount = 25
+	if err := s.ChangeRule(ctx, RuleChange{Rule: updated}, now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := s.StrategyState(ctx, smart.ID); err != nil || !state.Collected.IsZero() {
+		t.Fatalf("strategy_state not reset on signal edit: %+v %v", state, err)
+	}
+
+	// Prune cleans aged low_price_events without pending notifications.
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO low_price_events(rule_id,rule_revision,slug,order_id,initial_price,previous_low,new_low,collected_at)
+		VALUES(?,1,'item','o1',100,90,80,?)`, r.ID, now.Add(-100*24*time.Hour).UnixNano()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prune(ctx, now.Add(-90*24*time.Hour), now.Add(-90*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM low_price_events`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("aged low_price_events not pruned: count=%d err=%v", count, err)
+	}
+}

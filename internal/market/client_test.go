@@ -127,6 +127,20 @@ func TestMarketLimiterAppliesAcrossItems(t *testing.T) {
 	}
 }
 
+func TestOrdersSkipsThirdPartyOutliersWithoutBlindingItem(t *testing.T) {
+	httpClient := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"apiVersion":"0.25.0","data":[`+order+`,
+			{"id":"troll-price","type":"sell","platinum":999999,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Troll","status":"offline"}},
+			{"id":"huge-qty","type":"sell","platinum":15,"quantity":50000,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Hoarder","status":"online"}}
+		],"error":null}`)
+	})
+	client := newTestClient(httpClient, 0, 1000)
+	orders, _, err := client.Orders(t.Context(), domain.Query{Slug: "rolling_guard", Source: "all"})
+	if err != nil || len(orders) != 1 || orders[0].ID != "o1" {
+		t.Fatalf("orders=%+v err=%v", orders, err)
+	}
+}
+
 func assertKind(t *testing.T, err error, want httpx.Kind) {
 	t.Helper()
 	var failure *httpx.Error

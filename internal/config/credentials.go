@@ -58,7 +58,9 @@ func readCredential(path, name string, managed bool) (string, error) {
 		return "", fmt.Errorf("%s credential file must be a private regular file", name)
 	}
 	mode := info.Mode().Perm()
-	private := mode&0077 == 0 || managed && mode == 0440 && credentialACL(file)
+	stat, hasStat := info.Sys().(*syscall.Stat_t)
+	trustedOwner := hasStat && (stat.Uid == 0 || int(stat.Uid) == os.Geteuid())
+	private := mode&0077 == 0 || managed && trustedOwner && mode == 0440 && credentialACL(file)
 	if !private {
 		return "", fmt.Errorf("%s credential file must be a private regular file", name)
 	}

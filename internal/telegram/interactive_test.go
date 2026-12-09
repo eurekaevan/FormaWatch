@@ -54,3 +54,33 @@ func TestTelegramInteractiveTransportConflictAndRetryAfter(t *testing.T) {
 		t.Fatalf("gate requests=%d err=%v", requests, err)
 	}
 }
+
+func TestCallbackExpiredDoesNotDegradeAvailabilityAndRetryAfterCapped(t *testing.T) {
+	h := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bot1:secret/getMe":
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"is_bot":true}}`)
+		case "/bot1:secret/answerCallbackQuery":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: query is too old"}`)
+		case "/bot1:secret/sendMessage":
+			w.Header().Set("Retry-After", "999999999999")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = fmt.Fprint(w, `{"ok":false,"error_code":429,"parameters":{"retry_after":999999999}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	c := New(testhttp.URL, "1:secret", "1", h)
+	if err := c.GetMe(t.Context()); err != nil || c.Availability() != "ok" {
+		t.Fatalf("getMe err=%v avail=%s", err, c.Availability())
+	}
+	if err := c.Answer(t.Context(), "stale", "ok"); !errors.Is(err, ErrCallbackExpired) || c.Availability() != "ok" {
+		t.Fatalf("expired callback degraded availability: err=%v avail=%s", err, c.Availability())
+	}
+	_, err := c.Send(t.Context(), "hi")
+	var failure *httpx.Error
+	if !errors.As(err, &failure) || failure.Kind != httpx.Throttled || failure.RetryAfter > time.Hour {
+		t.Fatalf("retry_after was not capped: %v", err)
+	}
+}

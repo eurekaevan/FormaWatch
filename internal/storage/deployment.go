@@ -100,6 +100,10 @@ func BackupDatabase(ctx context.Context, source, output string) (int, error) {
 	if err := file.Sync(); err != nil {
 		return 0, err
 	}
+	if dir, err := os.Open(filepath.Dir(output)); err == nil {
+		_ = dir.Sync()
+		_ = dir.Close()
+	}
 	keep = true
 	return version, nil
 }

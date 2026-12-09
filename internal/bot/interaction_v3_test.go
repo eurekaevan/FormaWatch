@@ -635,5 +635,82 @@ func TestRealtimePreferenceToggleAndRuleExecution(t *testing.T) {
 	if enabled, err := b.Store.RealtimeEnabled(t.Context()); err != nil || !enabled {
 		t.Fatal(enabled, err)
 	}
+}
 
+func TestTelegramInteractionAuditFixes(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+
+	// 1. Preferences: switch and offline auto-adjust coupled crossplay/source fields.
+	prefs := d.press(d.text("/settings"), "监控过滤")
+	if got := d.press(prefs, "switch"); !strings.Contains(got.Text, "偏好已保存") || !strings.Contains(got.Text, "SWITCH · 关闭跨平台") {
+		t.Fatalf("switch preference failed: %s", got.Text)
+	}
+	prefs = d.press(d.text("/settings"), "监控过滤")
+	if got := d.press(prefs, "离线"); !strings.Contains(got.Text, "偏好已保存") || !strings.Contains(got.Text, "离线") {
+		t.Fatalf("offline preference failed: %s", got.Text)
+	}
+	d.press(d.press(d.text("/settings"), "恢复默认值"), "确认恢复")
+
+	// 2. Intelligent rule: notification buttons do not offer target edit, and item quote filters work.
+	item := d.text("burston_prime_set")
+	d.press(d.press(item, "智能监控"), "智能低价")
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("rules=%+v err=%v", rules, err)
+	}
+	r := rules[0]
+	keys := b.NotificationKeys(ctx, owner, r.ID, r.Revision, r.Slug, "alert\n/w Seller Hi!", false)
+	if strings.Contains(keys[1][0].Text, "目标价") || !strings.HasSuffix(keys[1][0].Data, ":edit") {
+		t.Fatalf("unexpected intelligent alert button: %+v", keys[1][0])
+	}
+	// Clicking notification button from another message sends a fresh nav message with toast.
+	b.limits = nil
+	res := d.step(telegram.Update{Callback: &telegram.Callback{
+		ID: "cb-alert", Data: keys[1][1].Data, From: telegram.User{ID: owner},
+		Message: &telegram.Message{ID: 500, Chat: telegram.Chat{ID: owner, Type: "private"}},
+	}})
+	if !res.NewMessage || res.Toast != "已暂停监控" || !strings.Contains(res.Text, "已暂停") {
+		t.Fatalf("notification pause UX: %+v", res)
+	}
+	// Navigating from intelligent rule -> current price -> quote filter does not fail on Signal/PerTrade.
+	price := d.press(res, "当前价格")
+	filters := d.press(price, "报价过滤")
+	if filtered := d.press(filters, "在线"); strings.Contains(filtered.Text, "statistical") || strings.Contains(filtered.Text, "per_trade") {
+		t.Fatalf("quote filter broken from intelligent rule: %s", filtered.Text)
+	}
+
+	// 3. /history <slug> 7d routes intelligent rule to analysis (price_samples), not listing_snapshots.
+	now := time.Now().Truncate(time.Millisecond)
+	if err := b.Store.RecordPriceSample(ctx, r, market.Snapshot{
+		At: now.Add(-time.Hour), Version: "test",
+		Orders: []domain.Order{{ID: "s1", Side: "sell", Platinum: 42, Quantity: 2, User: domain.User{Name: "Seller", Status: "ingame"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	histList := d.text("/history burston_prime_set 7d")
+	hist := d.press(histList, "伯斯顿")
+	if !strings.Contains(hist.Text, "实测最低 42 p") {
+		t.Fatalf("slug-history did not read price_samples for intelligent rule: %s", hist.Text)
+	}
+
+	// 4. fitMessage caps >4096 UTF-16 messages cleanly.
+	oversized := fitMessage(strings.Repeat("价", 5000))
+	if len([]rune(oversized)) > 4096 || !strings.Contains(oversized, "已截断") {
+		t.Fatalf("fitMessage failed: len=%d", len([]rune(oversized)))
+	}
+
+	// 5. Corrupt bot_replies row is discarded instead of poisoning deliver().
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	if _, err := b.Store.CommitUpdate(ctx, key.Bot, 9999, storage.BotAction{
+		Key: key, Reply: []byte("{corrupt"), Expires: time.Now().Add(time.Hour),
+	}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.deliver(ctx); err != nil {
+		t.Fatalf("deliver stalled on corrupt reply: %v", err)
+	}
+	if _, raw, err := b.Store.PendingReply(ctx, key.Bot, time.Now()); err != nil || len(raw) != 0 {
+		t.Fatalf("corrupt reply was not cleared: raw=%q err=%v", raw, err)
+	}
 }

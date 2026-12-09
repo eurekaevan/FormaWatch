@@ -123,3 +123,16 @@ go test -mod=readonly -race -count=1 -timeout=3m ./...
 ### 发行验收矩阵
 
 `tests/deploy/baselines.tsv` 固定 v0.4.0 与 v0.3.0 的提交、资产、Schema 和 SHA256。CI 用同一批归档验证 AMD64 和 ARM64，并在真实 systemd VM 运行升级、备份回退和中断恢复。首次安装和重复安装运行独立用例。维护门控及 HTTP 503 使用 VM 内本地 TLS 提供方，不接触生产市场或 Telegram。 [升级指南](upgrade.md)
+
+## v0.5.5 交互、稳定性与部署加固验证
+
+核验日期为 2026-12-09，环境为 Linux x86_64、Go 1.27.4。
+
+| 项目 | 验证方式与结果 |
+|---|---|
+| 静态检查与构建 | `go vet ./...`、`go build ./...` 全部通过；`./cmd/formawatch version` 输出 `0.5.5` |
+| 全量竞态测试 | `go test -race -count=1 ./...` 全部 12 个测试包通过 |
+| Telegram 交互回归 | 新增回归用例覆盖：通知按钮触发底部新消息与 Toast、智能监控通知按钮与商品页报价过滤、偏好设置 `switch`/`离线` 自动联动、`/history <slug> 7d` 路由至 `price_samples`、4096 UTF-16 截断、坏 `bot_replies` 毒丸自动丢弃、以及 `answerCallbackQuery` 400 不降级健康状态与 `Retry-After` 1 小时上限 |
+| 引擎、实时与存储回归 | 新增回归用例覆盖：第三方极端异常挂单单条跳过、智能规则不被缓存巡检饿死、实时合并续期 `CandidateTTL`、队列满优先淘汰 `Reconciliation`、`NewHigh` 兼容 `perTrade=0`、更换目标清理孤儿通知、`Prune` 清理过期 `low_price_events`、`Signal` 参数修改重置 `strategy_state`、`RealtimeProfile` 兼容 `>= 1e6` 浮点基准 |
+| 部署脚本检查 | `bash -n deploy/install.sh` 通过；实测验证便携 `major:minor` 设备号解析、FD 8/9 关闭语法以及 `install_first` 拒绝相对 `database.path` |
+| 未覆盖边界 | 本次本地验证未在真实 root + systemd 虚拟机执行 `deploy/install.sh` 端到端安装/升级/回滚，亦未对接真实外部 API/Telegram 端点（交由 CI 虚拟机矩阵与发布流程验收） |

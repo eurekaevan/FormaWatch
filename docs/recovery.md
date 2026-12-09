@@ -18,7 +18,7 @@ sudo ./formawatch db-check --database '/var/backups/formawatch/<backup-id>/datab
 sudo bash deploy/install.sh recover
 ```
 
-安装器检查持久化事务。旧版本恢复前，新版数据库与 WAL/SHM 会隔离保留供诊断。保持安装器报告的活动事务目录与文件权限；跨文件拷贝恢复中途断电时可重复执行 `recover`。
+安装器检查持久化事务。旧版本恢复前，新版数据库与 WAL/SHM 会以 `formawatch` 服务用户身份隔离保留供诊断，状态目录内的写回与替换均在 `formawatch` 权限下完成且不向子进程暴露安装器锁文件描述符。即使现网数据库已损坏或缺失、或 `journalctl` 诊断失败，`recover` 仍可继续从已校验备份还原。保持安装器报告的活动事务目录与文件权限；跨文件拷贝恢复中途断电时可重复执行 `recover`。
 
 如安装器报告无法判断状态，先检查它给出的备份路径及 `journalctl -u formawatch.service` 输出。保留原数据库、WAL/SHM 与事务元数据，核对 Manifest 及备份完整性后恢复。恢复动作必须停掉所有写入者，恢复经过校验的整套备份并复查 Schema，避免旧二进制接触新版数据库。手动替换主数据库前，将旧主文件和同名 WAL/SHM 一并移到安全位置。保持数据库原本的所有者及私有权限。
 
@@ -28,7 +28,7 @@ sudo bash deploy/install.sh recover
 sudo bash deploy/install.sh rollback --yes
 ```
 
-此命令恢复最近一次有效升级前的匹配版本。它先隔离保存当前状态。备份点之后新增的规则、价格或通知可能无法合并回较旧 Schema，已发出的 Telegram 消息也无法从数据库恢复操作撤回。
+此命令恢复最近一次有效升级前的匹配版本。它先保存当前状态（若服务已失败且现网数据库损坏，则跳过在线快照并直接隔离现网文件，确保不阻碍回滚）。备份点之后新增的规则、价格或通知可能无法合并回较旧 Schema，已发出的 Telegram 消息也无法从数据库恢复操作撤回。
 
 手动回滚尚未提交就中断时，`recover` 会恢复发起该回滚前的版本和数据库，再次回到较旧版本需要重新执行 `rollback --yes`。v0.3.0 在旧服务启动验证期间即可恢复采样和投递；如果这段时间再次发生回滚或中断，外部已投递的消息仍会保留。
 
