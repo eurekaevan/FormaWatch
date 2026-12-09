@@ -9,6 +9,8 @@ import (
 )
 
 type Notification struct {
+	Source       string
+	QueuedAt     time.Time
 	ID           int64
 	Text         string
 	Attempts     int
@@ -45,13 +47,13 @@ func (s *Store) Claim(ctx context.Context, destination string, now time.Time) (N
 			WHERE state='queued' AND low_event_id IS NULL AND price_event_id IS NULL AND expires_at<=?`, at, at); err != nil {
 			return err
 		}
-		var due, blocked int64
+		var due, blocked, queuedAt int64
 		key := "telegram_until:" + destination
 		err := tx.QueryRowContext(ctx, `SELECT n.id,n.text,n.attempts,n.next_attempt,COALESCE((SELECT value FROM service_state WHERE key=?),0)
-			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,n.item_slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL,n.price_event_id IS NOT NULL
+			 ,COALESCE(n.rule_id,''),n.rule_revision,COALESCE(e.slug,n.item_slug,json_extract(r.config,'$.Slug'),''),n.low_event_id IS NOT NULL,n.price_event_id IS NOT NULL,n.observation_source,n.created_at
    FROM notifications n LEFT JOIN rules r ON n.rule_id=r.id LEFT JOIN low_price_events e ON n.low_event_id=e.id
    WHERE n.destination=? AND n.state='queued' ORDER BY n.next_attempt,n.id LIMIT 1`, key, destination).
-			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow, &n.PriceEvent)
+			Scan(&n.ID, &n.Text, &n.Attempts, &due, &blocked, &n.RuleID, &n.Revision, &n.Slug, &n.NewLow, &n.PriceEvent, &n.Source, &queuedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -69,6 +71,7 @@ func (s *Store) Claim(ctx context.Context, destination string, now time.Time) (N
 		_, err = tx.ExecContext(ctx, `UPDATE order_state SET last_attempt=? WHERE (rule_id,order_id)=
 			(SELECT rule_id,order_id FROM notifications WHERE id=?)`, at, n.ID)
 		n.Attempts++
+		n.QueuedAt = time.UnixMilli(queuedAt)
 		return err
 	})
 	return n, next, err
@@ -106,6 +109,6 @@ func (s *Store) CurrentNotification(ctx context.Context, n Notification) (bool, 
 	var current bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules r JOIN notifications n ON n.rule_id=r.id
 	    WHERE r.id=? AND n.id=? AND n.suppress_retry=0 AND r.removed=0 AND r.completed_at IS NULL
-	    AND (? OR (r.revision=? AND r.active=1)))`, n.RuleID, n.ID, n.NewLow || n.PriceEvent, n.Revision).Scan(&current)
+	    AND (? OR (r.revision=n.rule_revision AND r.active=1)))`, n.RuleID, n.ID, n.NewLow || n.PriceEvent).Scan(&current)
 	return current, err
 }

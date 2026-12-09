@@ -263,7 +263,7 @@ func BenchmarkReadSeries90Days(b *testing.B) {
 	from := now.Add(-90 * 24 * time.Hour)
 	series := marketRule(domain.Threshold).SeriesKey("sell")
 	_, err = s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n+1<129600)
-	INSERT INTO price_samples SELECT ?,?+n*60000,80+(n%41),4,'v2' FROM minutes`, series, from.UnixMilli())
+	INSERT INTO price_samples(series,collected_at,price,listings,api_version) SELECT ?,?+n*60000,80+(n%41),4,'v2' FROM minutes`, series, from.UnixMilli())
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -295,7 +295,7 @@ func TestRawSamplePagesKeepBothDirectionsAndEmptyResponse(t *testing.T) {
 	ctx := t.Context()
 	for _, side := range []string{"buy", "sell"} {
 		_, err := s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n<1502)
-		INSERT INTO price_samples SELECT ?,?+n*60000,CASE WHEN n=0 THEN NULL ELSE 50 END,CASE WHEN n=0 THEN 0 ELSE 4 END,'v2' FROM minutes`,
+		INSERT INTO price_samples(series,collected_at,price,listings,api_version) SELECT ?,?+n*60000,CASE WHEN n=0 THEN NULL ELSE 50 END,CASE WHEN n=0 THEN 0 ELSE 4 END,'v2' FROM minutes`,
 			r.SeriesKey(side), now.UnixMilli())
 		if err != nil {
 			t.Fatal(err)

@@ -18,10 +18,12 @@ archives:
       - README.md
       - LICENSE
       - licenses/golang.org-x-image.txt
+      - licenses/github.com-coder-websocket.txt
       - CHANGELOG.md
       - docs/telegram.md
       - docs/new-low.md
       - docs/market-intelligence.md
+      - docs/realtime.md
       - docs/upgrade.md
       - docs/recovery.md
       - docs/verification.md
@@ -32,6 +34,8 @@ archives:
       - deploy/formawatch.sysusers.conf
       - tests/deploy/*.sh
       - tests/deploy/schema4-fixture.sql
+      - tests/deploy/schema5-fixture.sql
+      - tests/deploy/baselines.tsv
       - tests/deploy/providers.py
 checksum:
   name_template: checksums.txt

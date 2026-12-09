@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 )
 
 type scheduled struct {
@@ -19,6 +20,7 @@ type running struct {
 	cancel context.CancelFunc
 	jobs   []*scheduled
 	ctx    context.Context
+	early  bool
 }
 type result struct {
 	query    domain.Query
@@ -28,16 +30,22 @@ type result struct {
 type Check func(context.Context, []domain.Rule) error
 
 func Run(ctx context.Context, rules []domain.Rule, workers int, once bool, work Check) error {
-	return run(ctx, rules, workers, once, nil, nil, work, nil)
+	return run(ctx, rules, workers, once, nil, nil, work, nil, nil, nil)
 }
 
 // RunDynamic reloads committed rules on a coalesced signal. Invalidated batches
 // are cancelled and retain their slot until they have exited.
 func RunDynamic(ctx context.Context, rules []domain.Rule, workers int, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error) error {
-	return run(ctx, rules, workers, false, changed, load, work, ready)
+	return run(ctx, rules, workers, false, changed, load, work, ready, nil, nil)
 }
 
-func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error) error {
+type EarlyCheck func(context.Context, []domain.Rule, market.Confirmation) (market.ConfirmationResult, error)
+
+func RunHybrid(ctx context.Context, rules []domain.Rule, workers int, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error, rt *Realtime, early EarlyCheck) error {
+	return run(ctx, rules, workers, false, changed, load, work, ready, rt, early)
+}
+
+func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error, rt *Realtime, early EarlyCheck) error {
 	jobs := update(nil, rules)
 	active := make(map[domain.Query]running)
 	results := make(chan result, workers)
@@ -50,6 +58,14 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 	}
 	var runErr error
 	var retryAt time.Time
+	var wake <-chan struct{}
+	if rt != nil {
+		wake = rt.wake
+		if err := rt.reload(ctx, rules); err != nil {
+			rt.log.Warn("realtime_index_reload_failed", "error", err)
+			retryAt = time.Now().Add(time.Second)
+		}
+	}
 	reload := func() {
 		current, err := load(ctx)
 		if err != nil {
@@ -58,9 +74,13 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 		}
 		retryAt = time.Time{}
 		jobs = update(jobs, current)
+		if err := rt.reload(ctx, current); err != nil {
+			rt.log.Warn("realtime_index_reload_failed", "error", err)
+			retryAt = time.Now().Add(time.Second)
+		}
 		for _, batch := range active {
 			for _, job := range batch.jobs {
-				if jobs[job.rule.ID] != job {
+				if jobs[job.rule.ID] != job || batch.early && rt != nil && !rt.enabled {
 					batch.cancel()
 					break
 				}
@@ -101,13 +121,52 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 			}
 			slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
 			active[query] = batch
-			go func() { err := work(task, due); results <- result{query, time.Now(), err} }()
+			go func() {
+				err := work(task, due)
+				rt.updateProfiles(task, due)
+				results <- result{query, time.Now(), err}
+			}()
 			continue
 		}
 		if first == nil && len(active) == 0 && once {
 			return runErr
 		}
 		deadline := retryAt
+		if rt != nil && len(active) < workers {
+			earlyRunning := false
+			for _, batch := range active {
+				earlyRunning = earlyRunning || batch.early
+			}
+			if !earlyRunning {
+				query, pending, next := rt.next(now, active)
+				if !next.IsZero() && (deadline.IsZero() || next.Before(deadline)) {
+					deadline = next
+				}
+				if pending != nil {
+					batch := running{early: true}
+					var due []domain.Rule
+					for id, revision := range pending.rules {
+						if job := jobs[id]; job != nil && job.rule.Revision == revision {
+							batch.jobs = append(batch.jobs, job)
+							due = append(due, job.rule)
+						}
+					}
+					if len(due) > 0 {
+						slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
+						task, cancel := context.WithDeadline(ctx, pending.expires)
+						batch.ctx, batch.cancel = task, cancel
+						active[query] = batch
+						go func() {
+							report, err := early(task, due, pending.Confirmation)
+							rt.checked(pending.Confirmation, report, err)
+							rt.updateProfiles(task, due)
+							results <- result{query, time.Now(), err}
+						}()
+					}
+					continue
+				}
+			}
+		}
 		if first != nil && len(active) < workers && (deadline.IsZero() || first.next.Before(deadline)) {
 			deadline = first.next
 		}
@@ -119,6 +178,7 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 		select {
 		case <-ctx.Done():
 		case <-tick:
+		case <-wake:
 		case <-changed:
 			reload()
 		case finish := <-results:
@@ -126,6 +186,9 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 			delete(active, finish.query)
 			canceled := batch.ctx.Err() != nil
 			batch.cancel()
+			if batch.early {
+				break
+			}
 			for _, job := range batch.jobs {
 				job.busy = false
 				job.done = once

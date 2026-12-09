@@ -47,7 +47,21 @@ type Market struct {
 	MetadataTTL            Duration `toml:"metadata_ttl"`
 }
 
+type Realtime struct {
+	Enabled              bool     `toml:"enabled"`
+	DefaultExecution     string   `toml:"default_execution"`
+	ConnectTimeout       Duration `toml:"connect_timeout"`
+	SubscriptionDebounce Duration `toml:"subscription_debounce"`
+	QueueCapacity        int      `toml:"queue_capacity"`
+	CandidateTTL         Duration `toml:"candidate_ttl"`
+	Coalesce             Duration `toml:"coalesce_window"`
+	MinimumInterval      Duration `toml:"minimum_refresh_interval"`
+	RequestsPerSecond    float64  `toml:"requests_per_second"`
+}
+
 type Watch struct {
+	Execution       string           `toml:"execution"`
+	Priority        int              `toml:"priority"`
 	Mode            domain.WatchMode `toml:"mode"`
 	ID              string           `toml:"id"`
 	Slug            string           `toml:"slug"`
@@ -78,8 +92,9 @@ type Watch struct {
 }
 
 type Config struct {
-	HTTP       HTTP   `toml:"http"`
-	Market     Market `toml:"market"`
+	Realtime   Realtime `toml:"realtime"`
+	HTTP       HTTP     `toml:"http"`
+	Market     Market   `toml:"market"`
 	Monitoring struct {
 		Interval Duration `toml:"interval"`
 		Cooldown Duration `toml:"cooldown"`
@@ -109,6 +124,9 @@ func Load(path string) (Config, []domain.Rule, error) {
 	c.Database.RetentionDays = 90
 	c.Log.Level = "info"
 	c.Telegram = telegramDefaults()
+	c.Realtime = Realtime{DefaultExecution: "polling", ConnectTimeout: Duration{10 * time.Second},
+		SubscriptionDebounce: Duration{500 * time.Millisecond}, QueueCapacity: 128, CandidateTTL: Duration{30 * time.Second},
+		Coalesce: Duration{500 * time.Millisecond}, MinimumInterval: Duration{5 * time.Second}, RequestsPerSecond: 0.25}
 	file, err := os.Open(path)
 	if err != nil {
 		return c, nil, fmt.Errorf("open config: %w", err)
@@ -156,6 +174,9 @@ func Load(path string) (Config, []domain.Rule, error) {
 		if err != nil {
 			return c, nil, fmt.Errorf("watch #%d: %w", i+1, err)
 		}
+		if rule.Execution == "" && c.Realtime.DefaultExecution == "hybrid" && rule.SupportsRealtime() {
+			rule.Execution = "hybrid"
+		}
 		if seen[rule.ID] {
 			return c, nil, fmt.Errorf("watch #%d: duplicate id %q", i+1, rule.ID)
 		}
@@ -194,6 +215,17 @@ func (c Config) validate() error {
 	case len(c.Watches) > 256:
 		return errors.New("configure at most 256 [[watch]] rules")
 	}
+	r := c.Realtime
+	if (r.DefaultExecution != "polling" && r.DefaultExecution != "hybrid") ||
+		r.ConnectTimeout.Duration < time.Millisecond || r.ConnectTimeout.Duration > time.Minute ||
+		r.SubscriptionDebounce.Duration < 0 || r.SubscriptionDebounce.Duration > 10*time.Second ||
+		r.QueueCapacity < 1 || r.QueueCapacity > 1024 ||
+		r.Coalesce.Duration < time.Millisecond || r.Coalesce.Duration >= r.CandidateTTL.Duration ||
+		r.CandidateTTL.Duration > 2*time.Minute ||
+		r.MinimumInterval.Duration < time.Second || r.MinimumInterval.Duration > time.Minute ||
+		math.IsNaN(r.RequestsPerSecond) || r.RequestsPerSecond < 0.01 || r.RequestsPerSecond > 1 {
+		return errors.New("invalid realtime settings: check execution mode, timeouts, queue capacity and 0.01–1 request/s budget")
+	}
 	if err := c.Telegram.validate(); err != nil {
 		return err
 	}
@@ -209,7 +241,7 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		Crossplay: value(w.Crossplay, c.Market.Crossplay), Enabled: value(w.Enabled, true),
 		MinQuantity: value(w.MinQuantity, 1), Interval: value(w.Interval, c.Monitoring.Interval).Duration,
 		Cooldown: value(w.Cooldown, c.Monitoring.Cooldown).Duration,
-		PerTrade: w.PerTrade,
+		PerTrade: w.PerTrade, Execution: w.Execution, Priority: w.Priority,
 		Signal: domain.SignalPolicy{Days: w.WindowDays, MinSamples: w.MinSamples,
 			CoveragePercent: w.CoveragePercent, CoverageHours: w.CoverageHours,
 			Discount: w.DiscountPercent, MinChange: w.MinChange, Percentile: w.Percentile},
@@ -237,6 +269,12 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		}
 	}
 	switch {
+	case r.Execution != "" && r.Execution != "polling" && r.Execution != "hybrid":
+		return r, errors.New("execution must be polling or hybrid")
+	case r.Priority < 0 || r.Priority > 2:
+		return r, errors.New("priority must be 0–2")
+	case r.Execution == "hybrid" && !r.SupportsRealtime():
+		return r, errors.New("hybrid requires threshold, new_low or new_high and a non-offline status filter")
 	case len(r.Subtype) > 64:
 		return r, errors.New("subtype must be at most 64 bytes")
 	case r.Source == "top" && r.HasExtraVariant():

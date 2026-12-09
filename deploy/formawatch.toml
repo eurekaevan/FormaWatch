@@ -18,3 +18,7 @@ side = "sell"
 rank = 0
 seller_status = "ingame"
 target_platinum = 15
+
+[realtime]
+enabled = false
+default_execution = "polling"

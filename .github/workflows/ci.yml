@@ -28,18 +28,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
-      - run: go mod verify
-      - run: go vet -mod=readonly ./...
-      - run: go test -mod=readonly -race -count=1 -timeout=3m ./...
-      - name: Check shell syntax
-        run: |
-          for script in deploy/*.sh tests/deploy/*.sh; do
-            bash -n "$script"
-          done
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
-        with:
-          version: v2.14.0
-          args: --modules-download-mode=readonly
       - name: Resolve source version
         id: version
         env:
@@ -57,6 +45,18 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - run: go mod verify
+      - run: go vet -mod=readonly ./...
+      - run: go test -mod=readonly -race -count=1 -timeout=3m ./...
+      - name: Check shell syntax
+        run: |
+          for script in deploy/*.sh tests/deploy/*.sh; do
+            bash -n "$script"
+          done
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.14.0
+          args: --modules-download-mode=readonly
       - name: Install GoReleaser
         uses: goreleaser/goreleaser-action@f06c13b6b1a9625abc9e6e439d9c05a8f2190e94 # v7.2.3
         with:
@@ -107,7 +107,15 @@ jobs:
 
   systemd-upgrade:
     needs: verify
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { baseline: v0.4.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
+          - { baseline: v0.3.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
+          - { baseline: fresh, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
+          - { baseline: v0.4.0, arch: arm64, other_arch: amd64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -117,18 +125,28 @@ jobs:
         with:
           name: formawatch-release-packages
           path: dist
-      - name: Fetch verified v0.3.0 baseline
+      - name: Fetch verified historical baseline
+        if: matrix.baseline != 'fresh'
+        id: baseline
         env:
           GH_TOKEN: ${{ github.token }}
+          BASELINE: ${{ matrix.baseline }}
+          ARCH: ${{ matrix.arch }}
         run: |
+          column=5
+          if [[ $ARCH == arm64 ]]; then column=7; fi
+          fields=$(awk -F '\t' -v version="$BASELINE" -v col="$column" \
+            '$1 == version { print $col, $4, $(col+1) }' tests/deploy/baselines.tsv)
+          read -r asset checksums_digest asset_digest <<< "$fields"
+          [[ $asset =~ ^formawatch_[0-9.]+_linux_${ARCH}\.tar\.gz$ &&
+            $checksums_digest =~ ^[a-f0-9]{64}$ && $asset_digest =~ ^[a-f0-9]{64}$ ]]
           mkdir "$RUNNER_TEMP/baseline"
           cd "$RUNNER_TEMP/baseline"
-          gh release download v0.3.0 --repo eurekaevan/FormaWatch \
-            --pattern checksums.txt --pattern formawatch_0.3.0_linux_amd64.tar.gz
-          printf '%s\n' \
-            '6887f4a11a536505fbac085de63597ab74b9379cad7e9b5e7c82f900722c8abd  checksums.txt' \
-            'd879f5c523ff11fd23a9f1c8c87729f34ac8b0b4d4033a05fbc83dd3695c4a34  formawatch_0.3.0_linux_amd64.tar.gz' \
+          gh release download "$BASELINE" --repo eurekaevan/FormaWatch \
+            --pattern checksums.txt --pattern "$asset"
+          printf '%s  %s\n' "$checksums_digest" checksums.txt "$asset_digest" "$asset" \
             | sha256sum --strict --check
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Install SQLite CLI when absent
         run: |
           if ! command -v sqlite3 >/dev/null; then
@@ -138,6 +156,10 @@ jobs:
       - name: Upgrade and roll back in the disposable systemd VM
         env:
           RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          BASELINE: ${{ matrix.baseline }}
+          BASELINE_ASSET: ${{ steps.baseline.outputs.asset }}
+          ARCH: ${{ matrix.arch }}
+          OTHER_ARCH: ${{ matrix.other_arch }}
         run: |
           # The hosted image makes /usr/local/bin and its contents writable for npm.
           # Use a clean directory on the VM disk for the production install path.
@@ -148,7 +170,10 @@ jobs:
           # Detach even when a failed test leaves a service using the mount.
           trap 'sudo /usr/bin/umount --lazy /usr/local/bin' EXIT
           printf '%s\n' formawatch-systemd-acceptance | sudo tee /etc/formawatch-disposable-test >/dev/null
-          sudo bash tests/deploy/systemd-upgrade.sh \
-            "$RUNNER_TEMP/baseline/formawatch_0.3.0_linux_amd64.tar.gz" "$RUNNER_TEMP/baseline/checksums.txt" \
-            "$PWD/dist/formawatch_${RELEASE_VERSION}_linux_amd64.tar.gz" "$PWD/dist/checksums.txt" \
-            "$PWD/dist/formawatch_${RELEASE_VERSION}_linux_arm64.tar.gz"
+          previous=(--fresh)
+          if [[ $BASELINE != fresh ]]; then
+            previous=("$RUNNER_TEMP/baseline/$BASELINE_ASSET" "$RUNNER_TEMP/baseline/checksums.txt")
+          fi
+          sudo bash tests/deploy/systemd-upgrade.sh "${previous[@]}" \
+            "$PWD/dist/formawatch_${RELEASE_VERSION}_linux_${ARCH}.tar.gz" "$PWD/dist/checksums.txt" \
+            "$PWD/dist/formawatch_${RELEASE_VERSION}_linux_${OTHER_ARCH}.tar.gz"

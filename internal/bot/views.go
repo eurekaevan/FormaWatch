@@ -11,6 +11,7 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
+	"formawatch/internal/market/ws"
 	"formawatch/internal/storage"
 )
 
@@ -202,6 +203,25 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		text += "\n" + attr
 	}
 	text += "\n" + filterDescription(r) + " · 周期 " + r.Interval.String()
+	scheduled, event, source, err := i.bot.Store.ObservationTimes(ctx, r.ID)
+	if err != nil {
+		return err
+	}
+	sourceLabel := map[string]string{"scheduled": "周期检查", "realtime": "实时触发 REST", "reconciliation": "连接恢复校准", "manual": "手动检查"}[source]
+	if sourceLabel == "" {
+		sourceLabel = "暂无来源记录"
+	}
+	text += fmt.Sprintf("\n执行 %s · %s\n最近有效周期采样 %s\n最近提前确认 %s · 最近价格事件 %s",
+		r.ExecutionMode(), i.bot.Realtime.RuleStatus(r), i.time(ctx, scheduled), i.time(ctx, event), sourceLabel)
+	if i.bot.Realtime != nil {
+		p, err := i.preferences(ctx)
+		if err != nil {
+			return err
+		}
+		if o, ok := i.bot.Realtime.Preview(r); p.RealtimePreview && ok {
+			text += fmt.Sprintf("\n候选机会 %d p / 笔 · 尚未确认", o.Price)
+		}
+	}
 	status := map[string]string{"ok": "成功", "error": "失败", "paused": "等待市场恢复", "running": "采样中", "interrupted": "已中断"}[outcome]
 	if status != "" {
 		text += "\n最近检查 " + status + " · " + i.time(ctx, at)
@@ -268,6 +288,14 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		rows = append(rows, []choice{ruleChoice(r, complete, "complete"), ruleChoice(r, "记录成交价并完成", "trade")})
 		rows = append(rows, []choice{ruleChoice(r, label, operation), ruleChoice(r, "删除", "unwatch")})
 	}
+	if r.SupportsRealtime() && r.CompletedAt.IsZero() {
+		next := "hybrid"
+		if r.ExecutionMode() == "hybrid" {
+			next = "polling"
+		}
+		rows = append(rows, []choice{ruleChoice(r, "切换至 "+next, "execution-"+next),
+			ruleChoice(r, fmt.Sprintf("实时优先级 %d", r.Priority), "priority")})
+	}
 	back := i.session.DetailReturn
 	if back == "" {
 		back = "watch-page " + strconv.Itoa(i.session.ListPage)
@@ -331,10 +359,27 @@ func (i *interaction) status(ctx context.Context) error {
 	if last == "" {
 		last = "暂无请求"
 	}
-	return i.view(fmt.Sprintf("FormaWatch v%s · 进程运行\n启动 %s · 已运行 %s\n规则 %d 启用 / %d 暂停\n市场 %s · 最近请求 %s\n最近有效响应 %s · 市场失败 %d\nTelegram %s %s\n通知 %d 成功 / %d 失败或送达不确定（保留周期内）\n目录 %s\n数据库 %s",
+	text := fmt.Sprintf("FormaWatch v%s · 进程运行\n启动 %s · 已运行 %s\n规则 %d 启用 / %d 暂停\n市场 %s · 最近请求 %s\n最近有效响应 %s · 市场失败 %d\nTelegram %s %s\n通知 %d 成功 / %d 失败或送达不确定（保留周期内）\n目录 %s\n数据库 %s",
 		i.bot.Version, i.time(ctx, i.bot.Started), time.Since(i.bot.Started).Truncate(time.Second), h.Active, h.Paused, last,
-		i.time(ctx, market.LastRequest), i.time(ctx, market.LastData), market.Failures, polling, recent, h.Sent, h.Failed, i.time(ctx, at), db), "menu",
-		[]choice{button("刷新", "cmd status"), button("主菜单", "cmd start")})
+		i.time(ctx, market.LastRequest), i.time(ctx, market.LastData), market.Failures, polling, recent, h.Sent, h.Failed, i.time(ctx, at), db)
+	state := ws.Status{State: ws.Disabled}
+	if rt := i.bot.Realtime; rt != nil {
+		state = rt.Socket.Status()
+		c := rt.Stats()
+		text += fmt.Sprintf("\n实时 %s · 订阅 %d · 重连 %d\n握手 %s · 确认订阅 %s · 有效事件 %s\n接收 %d · 匹配 %d · 去重 %d · 合并 %d · REST 确认候选 %d\n过期 %d · 丢弃 %d · 畸形 %d · 未知路线 %d · 待确认 %d\n提前检查 %d · 失败 %d · 排队通知 %d · 投递结果 %d\n最近本地耗时（调度 / 确认 / 通知入队 / 投递结果）%s / %s / %s / %s",
+			state.State, state.Subscriptions, state.Reconnects, i.time(ctx, state.LastHandshake), i.time(ctx, state.LastConnected), i.time(ctx, state.LastEvent),
+			state.Received, c.Matched, c.Duplicate, c.Coalesced, c.Confirmed, c.Expired, c.Dropped, state.Invalid, state.Unknown, c.QueueDepth, c.Requests, c.Failed, c.Queued, c.DeliveryResults,
+			c.ScheduleDelay.Round(time.Millisecond), c.ConfirmDelay.Round(time.Millisecond), c.OutboxDelay.Round(time.Millisecond), c.DeliveryDelay.Round(time.Millisecond))
+		if state.Error != "" {
+			text += "\n实时故障 " + state.Error
+		}
+		if state.Subscriptions == 0 {
+			text += "\n监控由 REST 周期执行"
+		}
+	} else {
+		text += "\n实时 Disabled · REST 周期监控"
+	}
+	return i.view(text, "menu", []choice{button("刷新", "cmd status"), button("主菜单", "cmd start")})
 }
 
 func (i *interaction) settings(ctx context.Context, args []string) error {

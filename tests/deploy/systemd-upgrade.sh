@@ -9,10 +9,21 @@ expect_failure() { if "$@"; then fail 'command unexpectedly succeeded'; fi; }
 if [[ ${1:-} == --help ]]; then
     printf '%s\n' 'Run as root inside a newly provisioned, disposable Linux VM with systemd:' \
         '  bash tests/deploy/systemd-upgrade.sh OLD.tar.gz OLD_CHECKSUMS CANDIDATE.tar.gz CANDIDATE_CHECKSUMS OTHER_ARCH_CANDIDATE.tar.gz' \
+        '  bash tests/deploy/systemd-upgrade.sh --fresh CANDIDATE.tar.gz CANDIDATE_CHECKSUMS OTHER_ARCH_CANDIDATE.tar.gz' \
         'Set /etc/formawatch-disposable-test to formawatch-systemd-acceptance in that VM before running.'
     exit
 fi
-(( $# == 5 )) || fail 'use --help for arguments'
+fresh=false
+if [[ ${1:-} == --fresh ]]; then
+    fresh=true
+    shift
+    (( $# == 3 )) || fail 'use --help for arguments'
+else
+    (( $# == 5 )) || fail 'use --help for arguments'
+    old_archive=$(realpath -e -- "$1")
+    old_checksums=$(realpath -e -- "$2")
+    shift 2
+fi
 (( EUID == 0 )) || fail 'run as root in a disposable VM'
 assert_eq systemd "$(< /proc/1/comm)"
 systemd-detect-virt --vm --quiet || fail 'a disposable virtual machine is required'
@@ -37,41 +48,63 @@ done
 if systemctl cat "$unit" >/dev/null 2>&1 || getent passwd formawatch >/dev/null; then
     fail 'VM already contains a FormaWatch installation'
 fi
-if grep -Eq '(^|[[:space:]])(api\.telegram\.org|api\.warframe\.market)([[:space:]]|$)' /etc/hosts; then
+if grep -Eq '(^|[[:space:]])(api\.telegram\.org|api\.warframe\.market|ws\.warframe\.market)([[:space:]]|$)' /etc/hosts; then
     fail '/etc/hosts already contains provider names'
 fi
 
 fixture_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-old_archive=$(realpath -e -- "$1")
-old_checksums=$(realpath -e -- "$2")
-archive=$(realpath -e -- "$3")
-checksums=$(realpath -e -- "$4")
-wrong_arch=$(realpath -e -- "$5")
+archive=$(realpath -e -- "$1")
+checksums=$(realpath -e -- "$2")
+wrong_arch=$(realpath -e -- "$3")
+
+verify_digest() {
+    local result
+    [[ $2 =~ ^[0-9a-fA-F]{64}$ ]] || fail "no unique checksum for $1"
+    result=$(sha256sum -- "$1")
+    assert_eq "${2,,}" "${result%% *}"
+}
 
 verify_archive() {
-    local archive_file=$1 sums=$2 filename expected result
-    filename=$(basename -- "$archive_file")
-    expected=$(awk -v file="$filename" '$2 == file || $2 == "*" file { print $1 }' "$sums")
-    [[ $expected =~ ^[0-9a-fA-F]{64}$ ]] || fail "no unique checksum for $filename"
-    result=$(sha256sum -- "$archive_file")
-    assert_eq "${expected,,}" "${result%% *}"
+    local filename expected
+    filename=$(basename -- "$1")
+    expected=$(awk -v file="$filename" '$2 == file || $2 == "*" file { print $1 }' "$2")
+    verify_digest "$1" "$expected"
 }
-verify_archive "$old_archive" "$old_checksums"
 verify_archive "$archive" "$checksums"
 verify_archive "$wrong_arch" "$checksums"
+if ! $fresh; then
+    case $(uname -m) in
+        x86_64) asset_column=5 ;;
+        aarch64) asset_column=7 ;;
+        *) fail 'unsupported test architecture' ;;
+    esac
+    baseline=$(awk -F '\t' -v col="$asset_column" -v file="${old_archive##*/}" '$col == file {print $1,$2,$3,$4,$(col+1)}' "$fixture_dir/baselines.tsv")
+    read -r baseline_tag baseline_commit old_schema checksums_digest archive_digest <<< "$baseline"
+    [[ -n $baseline_tag && $old_schema =~ ^[0-9]+$ && $baseline_commit =~ ^[0-9a-f]{40}$ ]] ||
+        fail 'no supported pinned baseline for this archive'
+    verify_digest "$old_checksums" "$checksums_digest"
+    verify_digest "$old_archive" "$archive_digest"
+    verify_archive "$old_archive" "$old_checksums"
+fi
 
 install -d -m 0755 -- "$work"
-install -d -- "$work/old" "$work/target" "$work/corrupt"
-tar -xzf "$old_archive" --no-same-owner -C "$work/old"
+install -d -- "$work/target" "$work/corrupt"
 tar -xzf "$archive" --no-same-owner -C "$work/target"
 candidate="$work/target"
-old_version=$("$work/old/formawatch" version)
 new_version=$("$candidate/formawatch" version)
-[[ $old_version == 'FormaWatch 0.3.0 '* ]] || fail 'old package must contain v0.3.0'
 read -r program target_version _ <<< "$new_version"
 [[ $program == FormaWatch && $target_version =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]] ||
     fail 'target did not identify a valid release version'
-[[ $target_version != 0.3.0 ]] || fail 'target release must be newer than v0.3.0'
+initial=$candidate
+if ! $fresh; then
+    initial="$work/old"
+    install -d -- "$initial"
+    tar -xzf "$old_archive" --no-same-owner -C "$initial"
+    old_version=$("$initial/formawatch" version)
+    [[ $old_version == "FormaWatch ${baseline_tag#v} commit=$baseline_commit "* ]] ||
+        fail 'baseline binary version or embedded commit differs from manifest'
+    [[ $target_version != "${baseline_tag#v}" ]] || fail 'target must be newer than baseline'
+fi
 preflight=(bash "$candidate/deploy/install.sh" preflight --archive "$archive" --checksums "$checksums")
 upgrade=(bash "$candidate/deploy/install.sh" upgrade --archive "$archive" --checksums "$checksums")
 
@@ -109,10 +142,10 @@ printf 'Host %s, VM %s, %s, %s\n' "$(uname -srmo)" "$(systemd-detect-virt --vm)"
     "${systemd_version%%$'\n'*}" "$(sqlite3 --version)"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=formawatch-acceptance \
-    -addext 'subjectAltName=DNS:api.warframe.market,DNS:api.telegram.org' \
+    -addext 'subjectAltName=DNS:api.warframe.market,DNS:api.telegram.org,DNS:ws.warframe.market' \
     -keyout "$work/fixture.key" -out "$work/fixture.crt" >/dev/null 2>&1
 chmod 0644 -- "$work/fixture.crt"
-printf '\n127.0.0.1 api.warframe.market api.telegram.org\n' >> /etc/hosts
+printf '\n127.0.0.1 api.warframe.market api.telegram.org ws.warframe.market\n' >> /etc/hosts
 python3 "$fixture_dir/providers.py" "$work" &
 mock_pid=$!
 
@@ -130,7 +163,7 @@ wait_for() {
 wait_for 15 test -f "$work/providers-ready"
 curl -fsS --max-time 5 --noproxy '*' --cacert "$work/fixture.crt" https://api.warframe.market/v2/items >/dev/null
 
-systemd-sysusers "$work/old/deploy/formawatch.sysusers.conf"
+systemd-sysusers "$initial/deploy/formawatch.sysusers.conf"
 install -d -m 0750 -o root -g formawatch -- "$conf"
 install -d -m 0700 -- "$conf/credentials"
 printf '%s\n' '987654321:offline_acceptance_fixture' > "$conf/credentials/telegram_token"
@@ -141,9 +174,12 @@ install -d -m 0755 -- "$dropin"
 # The original v0.3.0 binary rejects the ACL mask used by newer systemd
 # credential mounts. Cases that start v0.3.0 use private fixture copies.
 legacy_dropin="$dropin/legacy-test-credentials.conf"
-credential_mode=$(systemd-run --quiet --pipe --wait --collect -p User=formawatch -p Group=formawatch \
-    -p PrivateNetwork=yes -p "LoadCredential=probe:$conf/credentials/telegram_token" \
-    /bin/sh -c 'stat -c %a "$CREDENTIALS_DIRECTORY/probe"')
+credential_mode=400
+if [[ ${baseline_tag:-} == v0.3.0 ]]; then
+    credential_mode=$(systemd-run --quiet --pipe --wait --collect -p User=formawatch -p Group=formawatch \
+        -p PrivateNetwork=yes -p "LoadCredential=probe:$conf/credentials/telegram_token" \
+        /bin/sh -c 'stat -c %a "$CREDENTIALS_DIRECTORY/probe"')
+fi
 case $credential_mode in
     400) ;;
     440)
@@ -163,19 +199,40 @@ cat > "$dropin/acceptance.conf" <<EOF
 [Service]
 ReadWritePaths=$control
 Environment=SSL_CERT_FILE=$work/fixture.crt
-Environment=NO_PROXY=api.warframe.market,api.telegram.org
+Environment=NO_PROXY=api.warframe.market,api.telegram.org,ws.warframe.market
 ExecStopPost=/bin/bash $work/phase-hook stop $target_version
+ExecStartPre=+/bin/bash $work/realtime-hook $target_version
 ExecStartPre=/bin/bash $work/phase-hook pre $target_version
 ExecStartPost=/bin/bash $work/phase-hook post $target_version
 EOF
 chmod 0644 -- "$dropin/acceptance.conf"
+# Fixture-only root hook. Enable realtime after the legacy config backup so the
+# newly started process reaches READY with realtime requested during the gate.
+cat > "$work/realtime-hook" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+cd /var/lib/formawatch-acceptance
+if [[ -f enable-realtime && $(/usr/local/bin/formawatch version) == "FormaWatch $1 "* ]]; then
+    rm -- enable-realtime
+    printf '\n[realtime]\nenabled = true\n' >> /etc/formawatch/formawatch.toml
+    sqlite3 -bail prices.db "UPDATE rules SET config=json_set(config,'$.Execution','hybrid') WHERE id='threshold'"
+    if [[ -f hold-post ]]; then
+        sqlite3 -bail prices.db "UPDATE notifications SET next_attempt=0 WHERE text='fixture-pending'"
+    fi
+fi
+EOF
+chmod 0755 -- "$work/realtime-hook"
 cat > "$work/phase-hook" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 cd /var/lib/formawatch-acceptance
 if [[ $1 == stop && -f break-migration ]]; then
+    collision=$(< break-migration)
     rm -- break-migration
-    sqlite3 -bail prices.db 'CREATE TABLE price_samples(fixture_reason TEXT)'
+    case $collision in
+        price_samples|rule_observations) sqlite3 -bail prices.db "CREATE TABLE $collision(fixture_reason TEXT)" ;;
+        *) exit 1 ;;
+    esac
 fi
 if [[ $(/usr/local/bin/formawatch version) == "FormaWatch $2 "* ]]; then
     if [[ ( $1 == pre || $1 == post ) && -f hold-$1 ]]; then
@@ -258,23 +315,47 @@ chmod 0640 -- "$conf/formawatch.toml"
 
 sql() { sqlite3 -bail -cmd '.timeout 5000' "$db" "$@"; }
 old_schema_ready() {
-    [[ -f $db ]] && [[ $(sql -readonly 'PRAGMA user_version') == 4 ]] &&
+    [[ -f $db ]] && [[ $(sql -readonly 'PRAGMA user_version') == "$old_schema" ]] &&
         [[ $(sql -readonly "SELECT count(*) FROM rules WHERE id='deleted'") == 1 ]]
 }
 old_healthy() {
     systemctl is-active --quiet "$unit"
     assert_eq "$old_version" "$("$installed" version)"
-    assert_eq 4 "$(sql -readonly 'PRAGMA user_version')"
+    assert_eq "$old_schema" "$(sql -readonly 'PRAGMA user_version')"
     assert_eq enabled "$(systemctl is-enabled "$unit")"
     [[ ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]]
 }
 
-printf '\nPrepare the actual v0.3.0 installation and its Schema 4 fixture\n'
-bash "$work/old/deploy/install.sh"
+printf '\nInstall verified %s with the custom configuration\n' "${baseline_tag:-v$target_version}"
+bash "$initial/deploy/install.sh"
+if $fresh; then
+    fresh_state=$(systemctl show "$unit" -p StatusText --value)
+    target_schema=$(sql -readonly 'PRAGMA user_version')
+    [[ $target_schema =~ ^[0-9]+$ && $target_schema -ge 6 ]] || fail 'missing realtime schema'
+    [[ $fresh_state == *"local=ready version=$target_version schema=$target_schema "* ]] || fail 'fresh install did not become ready'
+    assert_eq "$new_version" "$("$installed" version)"
+    assert_eq disabled "$(systemctl is-enabled "$unit" || true)"
+    assert_eq active "$(systemctl is-active "$unit")"
+    assert_eq 5 "$(sql -readonly 'SELECT count(*) FROM rules')"
+    fresh_pid=$(systemctl show "$unit" -p MainPID --value)
+    "${upgrade[@]}"
+    assert_eq "$fresh_pid" "$(systemctl show "$unit" -p MainPID --value)"
+    assert_eq ok "$(sql -readonly 'PRAGMA integrity_check')"
+    [[ ! -e $backup/latest && ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]] ||
+        fail 'same-version install left a transaction'
+    [[ ! -e $work/websocket-requests ]] || fail 'fresh install enabled realtime by default'
+    printf '\nPASS first installation and repeated install on %s.\n' "$(uname -m)"
+    exit 0
+fi
+
+printf '\nPrepare pinned %s Schema %s rollback state\n' "$baseline_tag" "$old_schema"
 systemctl enable "$unit"
 wait_for 20 old_schema_ready
 destination=$(printf '%s' '987654321:42' | sha256sum)
 sed "s/DESTINATION_HASH/${destination%% *}/" "$fixture_dir/schema4-fixture.sql" | sqlite3 -bail "$db"
+if (( old_schema >= 5 )); then
+    sed "s/DESTINATION_HASH/${destination%% *}/" "$fixture_dir/schema5-fixture.sql" | sqlite3 -bail "$db"
+fi
 sql -readonly 'PRAGMA journal_mode' | grep -Fxq wal
 sha256sum -- "$conf/formawatch.toml" "$conf/credentials/telegram_token" "$conf/credentials/telegram_chat_id" \
     "$dropin/acceptance.conf" > "$work/config.sha256"
@@ -294,6 +375,26 @@ check_fixture() {
     assert_eq 'Asia/Taipei|interval=23s' "$(sql -readonly "SELECT json_extract(body,'$.Zone'),json_extract(body,'$.Watch[0]') FROM bot_preferences WHERE user_id=42")"
     assert_eq '1234|fixture-nav-generation' "$(sql -readonly 'SELECT message_id,generation FROM bot_navigation WHERE user_id=42 AND chat_id=42')"
     assert_eq rolling_guard "$(sql -readonly "SELECT entry FROM bot_collections WHERE user_id=42 AND kind='favorite'")"
+    if (( old_schema >= 5 )); then
+        assert_eq 3 "$(sql -readonly "SELECT count(*) FROM rules WHERE active=0 AND
+            ((id='new-high' AND revision=7 AND json_extract(config,'$.Mode')='new_high')
+            OR (id='rolling-low' AND revision=8 AND json_extract(config,'$.Mode')='rolling_low')
+            OR (id='smart-low' AND revision=9 AND json_extract(config,'$.Mode')='smart_low'))")"
+        assert_eq '70|85.0' "$(sql -readonly "SELECT current_price,baseline FROM strategy_state WHERE rule_id='new-high'")"
+        assert_eq '37|41.0|38|43200000|1' "$(sql -readonly "SELECT current_price,baseline,sample_count,covered_ms,sufficient FROM strategy_state WHERE rule_id='rolling-low'")"
+        assert_eq '35|50.0|35|52|86400000|1' "$(sql -readonly "SELECT current_price,baseline,anomaly_price,sample_count,covered_ms,sufficient FROM strategy_state WHERE rule_id='smart-low'")"
+        assert_eq '4|206|11' "$(sql -readonly "SELECT count(*),sum(price),sum(listings) FROM price_samples WHERE api_version='fixture-v040'")"
+        assert_eq '85|80.0|higher_bid|sent|sent|1|19001' "$(sql -readonly "SELECT e.price,e.baseline,e.reason,e.delivery_status,n.state,n.attempts,n.message_id
+            FROM price_events e JOIN notifications n ON n.price_event_id=e.id WHERE e.summary='fixture-high-event'")"
+        assert_eq '35|50.0|41|queued|queued|1' "$(sql -readonly "SELECT e.price,e.baseline,json_extract(e.statistics,'$.P10'),e.delivery_status,n.state,n.attempts
+            FROM price_events e JOIN notifications n ON n.price_event_id=e.id WHERE e.summary='fixture-smart-event'")"
+        assert_eq '7242' "$(sql -readonly "SELECT next_id FROM bot_offsets WHERE bot='987654321'")"
+        assert_eq 'rolling guard|Rolling Guard' "$(sql -readonly "SELECT entry,body FROM bot_collections WHERE user_id=42 AND kind='search'")"
+        if (( $(sql -readonly 'PRAGMA user_version') >= 6 )); then
+            assert_eq 4 "$(sql -readonly "SELECT count(*) FROM price_samples WHERE api_version='fixture-v040' AND observation_source='legacy'")"
+        fi
+    fi
+    assert_eq 1 "$(sql -readonly "SELECT value FROM service_state WHERE key='rules_bootstrapped'")"
     assert_eq ok "$(sql -readonly 'PRAGMA integrity_check')"
     assert_eq '' "$(sql -readonly 'PRAGMA foreign_key_check')"
     [[ ! -s $work/sent ]] || fail 'unexpected Telegram send'
@@ -304,7 +405,7 @@ target_info=$(env -u CREDENTIALS_DIRECTORY \
     FORMAWATCH_TELEGRAM_CHAT_ID_FILE="$conf/credentials/telegram_chat_id" \
     "$candidate/formawatch" preflight --config "$conf/formawatch.toml")
 target_schema=$(awk -F= '$1 == "target_schema" { print $2 }' <<< "$target_info")
-[[ $target_schema =~ ^[0-9]+$ && $target_schema -gt 4 ]] || fail 'target must support a schema newer than 4'
+[[ $target_schema =~ ^[0-9]+$ && $target_schema -gt $old_schema ]] || fail 'target must support a schema newer than the baseline'
 
 printf '\nB. Failed preflight protects the running installation\n'
 old_main_pid=$(systemctl show "$unit" -p MainPID --value)
@@ -325,14 +426,17 @@ old_healthy
 "${preflight[@]}"
 assert_eq "$old_main_pid" "$(systemctl show "$unit" -p MainPID --value)"
 
-printf '\nC. A post-preflight migration failure rolls back to Schema 4\n'
-touch "$control/break-migration"
+printf '\nC. A post-preflight migration failure rolls back to Schema %s\n' "$old_schema"
+collision=price_samples
+if (( old_schema >= 5 )); then collision=rule_observations; fi
+printf '%s\n' "$collision" > "$control/break-migration"
+chmod 0644 -- "$control/break-migration"
 expect_failure "${upgrade[@]}"
 old_healthy
-assert_eq price_samples "$(sql -readonly "SELECT name FROM sqlite_schema WHERE name='price_samples'")"
+assert_eq "$collision" "$(sql -readonly "SELECT name FROM sqlite_schema WHERE name='$collision'")"
 journalctl -u "$unit" --no-pager -o cat > "$work/migration-journal.log"
-grep -Eq 'price_samples already exists' "$work/migration-journal.log" || fail 'the new daemon did not reach the injected migration collision'
-sql 'DROP TABLE price_samples'
+grep -Fq "$collision already exists" "$work/migration-journal.log" || fail 'the new daemon did not reach the injected migration collision'
+sql "DROP TABLE $collision"
 check_fixture
 
 printf '\nD. A start failure after migration and READY restores the old release\n'
@@ -348,6 +452,7 @@ interrupt_upgrade() {
     local point=$1 schema=$2
     systemctl reset-failed "$unit"
     touch "$control/hold-$point"
+    if [[ $point == post ]]; then touch "$control/enable-realtime"; fi
     setsid "${upgrade[@]}" >> "$work/interruption.log" 2>&1 &
     upgrade_pid=$!
     wait_for 70 test -f "$control/held-$point"
@@ -357,7 +462,12 @@ interrupt_upgrade() {
     if [[ $point == post ]]; then
         assert_eq "local=ready version=$target_version schema=$target_schema external=pending" \
             "$(systemctl show "$unit" -p StatusText --value)"
+        grep -Fxq '[realtime]' "$conf/formawatch.toml" || fail 'realtime was disabled during gate test'
+        assert_eq hybrid "$(sql -readonly "SELECT json_extract(config,'$.Execution') FROM rules WHERE id='threshold'")"
         sleep 2
+        [[ ! -e $work/websocket-requests ]] || fail 'WebSocket handshake escaped the maintenance gate'
+        assert_eq 'queued|0|1' "$(sql -readonly "SELECT state,next_attempt,attempts FROM notifications WHERE text='fixture-pending'")"
+        [[ ! -s $work/sent ]] || fail 'Telegram notification escaped the maintenance gate'
         assert_eq "$(< "$control/held-post-requests")" "$(stat -c %s "$work/requests")"
     fi
     kill -KILL -- "-$upgrade_pid"
@@ -367,14 +477,15 @@ interrupt_upgrade() {
     bash "$candidate/deploy/install.sh" recover
     old_healthy
     check_fixture
+    sha256sum -c -- "$work/config.sha256"
 }
 
 printf '\nE. SIGKILL after replacing the binary, before migration\n'
-interrupt_upgrade pre 4
+interrupt_upgrade pre "$old_schema"
 printf '\nE. SIGKILL after migration and READY, before committing the upgrade\n'
 interrupt_upgrade post "$target_schema"
 
-printf '\nA/F/G/I. Upgrade actual v0.3.0 with uncheckpointed WAL, custom configuration and offline APIs\n'
+printf '\nA/F/G/I. Upgrade actual %s with uncheckpointed WAL, custom configuration and offline APIs\n' "$baseline_tag"
 systemctl reset-failed "$unit"
 if [[ -f $legacy_dropin ]]; then
     # The running legacy process keeps its mount namespace. The new process
@@ -426,7 +537,7 @@ assert_eq 1 "$(getent passwd formawatch | wc -l | tr -d ' ')"
 committed_manifest=$(grep -l -x 'status=committed' "$backup"/*/manifest)
 [[ $committed_manifest == "$backup/"* && -f $committed_manifest ]] || fail 'expected one committed upgrade backup'
 upgrade_backup=${committed_manifest%/manifest}/database
-assert_eq 4 "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA user_version')"
+assert_eq "$old_schema" "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA user_version')"
 assert_eq 804 "$(sqlite3 -readonly -bail "$upgrade_backup" "SELECT value FROM service_state WHERE key='fixture-final-wal-commit'")"
 assert_eq ok "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA integrity_check')"
 assert_eq '' "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA foreign_key_check')"
@@ -450,6 +561,8 @@ has_health() {
 wait_for 45 has_health 'database=ok market=unavailable telegram=unavailable runtime=degraded'
 rm -- "$work/providers-down"
 wait_for 80 has_health 'database=ok market=ok telegram=ok runtime=healthy'
+wait_for 15 has_health 'websocket=Disabled'
+[[ ! -e $work/websocket-requests ]] || fail 'legacy TOML opened a WebSocket connection'
 
 new_main_pid=$(systemctl show "$unit" -p MainPID --value)
 rss_kib=$(awk '$1 == "VmRSS:" { print $2 }' "/proc/$new_main_pid/status")
@@ -490,6 +603,40 @@ assert_eq 940 "$(sqlite3 -readonly -bail "$manual_backup" "SELECT value FROM ser
 check_fixture
 sha256sum -c -- "$work/config.sha256"
 
+printf '\nC. An unavailable WebSocket during upgrade does not roll back the target\n'
+if [[ -f $legacy_dropin ]]; then
+    mv -- "$legacy_dropin" "$work/"
+    systemctl daemon-reload
+fi
+touch "$control/enable-realtime"
+systemctl reset-failed "$unit"
+"${upgrade[@]}"
+wait_for 30 grep -Fxq 'wfm handshake' "$work/websocket-requests"
+if grep -Fxq 'invalid handshake' "$work/websocket-requests"; then fail 'unexpected WebSocket handshake'; fi
+realtime_pid=$(systemctl show "$unit" -p MainPID --value)
+orders_before=$(wc -l < "$work/order-requests")
+realtime_degraded() {
+    local status
+    status=$(systemctl show "$unit" -p StatusText --value)
+    [[ $status == *"database=ok market=ok telegram=ok"* &&
+        $status =~ websocket=(Degraded|Reconnecting|Blocked) ]]
+}
+rest_continues() { (( $(wc -l < "$work/order-requests") > orders_before )); }
+wait_for 45 realtime_degraded
+wait_for 60 rest_continues
+assert_eq "$realtime_pid" "$(systemctl show "$unit" -p MainPID --value)"
+assert_eq "$new_version" "$("$installed" version)"
+assert_eq "$target_schema" "$(sql -readonly 'PRAGMA user_version')"
+[[ ! -e $backup/active && ! -e $conf/.upgrade-maintenance ]] || fail 'WebSocket failure reopened upgrade transaction'
+if [[ -f $work/${legacy_dropin##*/} ]]; then
+    mv -- "$work/${legacy_dropin##*/}" "$legacy_dropin"
+    systemctl daemon-reload
+fi
+bash "$candidate/deploy/install.sh" rollback --yes
+old_healthy
+check_fixture
+sha256sum -c -- "$work/config.sha256"
+
 printf '\nPreserve a deliberately stopped and disabled installation\n'
 systemctl disable --now "$unit"
 "${upgrade[@]}"
@@ -499,7 +646,7 @@ assert_eq inactive "$(systemctl show "$unit" -p ActiveState --value)"
 assert_eq disabled "$(systemctl show "$unit" -p UnitFileState --value)"
 bash "$candidate/deploy/install.sh" rollback --yes
 assert_eq "$old_version" "$("$installed" version)"
-assert_eq 4 "$(sql -readonly 'PRAGMA user_version')"
+assert_eq "$old_schema" "$(sql -readonly 'PRAGMA user_version')"
 assert_eq inactive "$(systemctl show "$unit" -p ActiveState --value)"
 assert_eq disabled "$(systemctl show "$unit" -p UnitFileState --value)"
 check_fixture

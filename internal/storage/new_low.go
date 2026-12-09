@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 )
 
 type LowState struct {
@@ -41,9 +42,10 @@ func (s *Store) LowState(ctx context.Context, ruleID string) (LowState, error) {
 	return scanLowState(s.db.QueryRowContext(ctx, lowStateSQL, ruleID))
 }
 
-func observeNewLow(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, orders []domain.Order,
-	collected time.Time, since int64, destination string, dry bool, result *Observation) error {
-	order, found := r.LowestSell(orders)
+func observeNewLow(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,
+	since int64, destination string, dry bool, result *Observation) error {
+	collected := sample.At
+	order, found := r.LowestSell(sample.Orders)
 	at := collected.UnixNano()
 	if !found || (since != 0 && at < since) {
 		return nil
@@ -53,6 +55,9 @@ func observeNewLow(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.I
 		return err
 	}
 	if state.Initial == 0 {
+		if sample.Confirmation.IsEarly() {
+			return nil
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO low_watch_state(rule_id,initial_price,current_price,lowest_price,initialized_at,checked_at)
    VALUES(?,?,?,?,?,?)`, r.ID, order.Platinum, order.Platinum, order.Platinum, at, at)
 		return err
@@ -68,14 +73,15 @@ func observeNewLow(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.I
    break_count=break_count+1,checked_at=? WHERE rule_id=?`, order.Platinum, order.Platinum, state.Lowest, at, at, r.ID); err != nil {
 		return err
 	}
-	inserted, err := tx.ExecContext(ctx, `INSERT INTO low_price_events(rule_id,rule_revision,slug,order_id,initial_price,previous_low,new_low,collected_at)
-   VALUES(?,?,?,?,?,?,?,?)`, r.ID, max(r.Revision, 1), r.Slug, order.ID, state.Initial, state.Lowest, order.Platinum, at)
+	inserted, err := tx.ExecContext(ctx, `INSERT INTO low_price_events(rule_id,rule_revision,slug,order_id,initial_price,previous_low,new_low,collected_at,observation_source)
+   VALUES(?,?,?,?,?,?,?,?,?)`, r.ID, max(r.Revision, 1), r.Slug, order.ID, state.Initial, state.Lowest, order.Platinum, at, sample.ObservationSource())
 	if err != nil {
 		return err
 	}
 	result.NewLow = true
+	message := sample.Notice(domain.NewLowNotification(item, order, state.Initial, state.Lowest, collected), order.ID)
 	if dry {
-		result.Preview = []string{domain.NewLowNotification(item, order, state.Initial, state.Lowest, collected)}
+		result.Preview = []string{message}
 	} else if destination != "" {
 		event, err := inserted.LastInsertId()
 		if err != nil {
@@ -83,8 +89,8 @@ func observeNewLow(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.I
 		}
 		ms := collected.UnixMilli()
 		_, err = tx.ExecContext(ctx, `INSERT INTO notifications(rule_id,order_id,text,destination,state,created_at,updated_at,
-    next_attempt,expires_at,rule_revision,low_event_id) VALUES(?,NULL,?,?,'queued',?,?,?,0,?,?)`,
-			r.ID, domain.NewLowNotification(item, order, state.Initial, state.Lowest, collected), destination, ms, ms, ms, max(r.Revision, 1), event)
+    next_attempt,expires_at,rule_revision,low_event_id,observation_source) VALUES(?,NULL,?,?,'queued',?,?,?,0,?,?,?)`,
+			r.ID, message, destination, queuedAt(sample), ms, ms, max(r.Revision, 1), event, sample.ObservationSource())
 		if err != nil {
 			return err
 		}

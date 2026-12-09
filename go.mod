@@ -3,6 +3,7 @@ module formawatch
 go 1.27.4
 
 require (
+	github.com/coder/websocket v1.8.16
 	github.com/pelletier/go-toml/v2 v2.4.3
 	golang.org/x/image v0.48.0
 	golang.org/x/sys v0.50.0

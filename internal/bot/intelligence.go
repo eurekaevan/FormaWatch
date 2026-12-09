@@ -132,6 +132,7 @@ func (i *interaction) saveSignal(ctx context.Context) error {
 	if _, err := i.patch(ctx, r, []string{"per_trade=" + strconv.Itoa(r.PerTrade)}); err != nil {
 		return i.say(err.Error())
 	}
+	r = i.withDefaultExecution(ctx, r)
 	i.change = &storage.RuleChange{Rule: r, Unique: true, Limit: i.bot.Config.Telegram.MaxRules}
 	fresh := r
 	fresh.Revision = 1

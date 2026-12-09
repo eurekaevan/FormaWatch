@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"time"
 
 	"formawatch/internal/domain"
@@ -224,6 +225,21 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 
 	if resetStrategy {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM strategy_state WHERE rule_id=?`, r.ID); err != nil {
+			return err
+		}
+	}
+
+	// Execution policy is not a change to order qualification. Carry pending
+	// threshold alerts into its new revision along with the existing records.
+	if !change.Delete && !change.Complete && !change.Reactivate && !change.ResetLow && (r.Execution != previous.Execution || r.Priority != previous.Priority) {
+		same := r
+		same.Execution, same.Priority = previous.Execution, previous.Priority
+		if reflect.DeepEqual(same, previous) {
+			if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE rule_id=? AND rule_revision=?
+				AND state IN ('queued','sending')`, r.Revision+1, r.ID, r.Revision); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE task_state SET outcome='interrupted',finished_at=? WHERE rule_id=? AND outcome='running'`, now.UnixMilli(), r.ID)
 			return err
 		}
 	}

@@ -14,10 +14,12 @@ import (
 )
 
 type preferences struct {
-	Version       int
-	Locale, Zone  string
-	SmartDiscount int `json:"SmartDiscount,omitempty"`
-	Watch, Quote  []string
+	Version         int
+	Locale, Zone    string
+	Execution       string `json:"Execution,omitempty"`
+	RealtimePreview bool   `json:"RealtimePreview,omitempty"`
+	SmartDiscount   int    `json:"SmartDiscount,omitempty"`
+	Watch, Quote    []string
 }
 
 func (i *interaction) preferences(ctx context.Context) (preferences, error) {
@@ -88,6 +90,13 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 			return i.say("请选择简体中文或 English。")
 		}
 		p.Locale = value
+	case "execution":
+		if value != "polling" && value != "hybrid" {
+			return i.say("请选择周期或混合。")
+		}
+		p.Execution = value
+	case "realtime-preview":
+		p.RealtimePreview = value == "on"
 	case "smart-discount":
 		n, _ := parseInt(value)
 		if n != 10 && n != 15 && n != 25 {
@@ -117,6 +126,9 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 	i.pref, err = json.Marshal(p)
 	if err != nil {
 		return err
+	}
+	if kind == "execution" || kind == "realtime-preview" {
+		return i.realtimeSettings(ctx)
 	}
 	return i.preferenceView(ctx, "偏好已保存。")
 }
@@ -165,6 +177,7 @@ func (i *interaction) preferenceView(ctx context.Context, notice string) error {
 		preferenceRow("watch", "interval", "自定义周期", "30s", "60s", "2m"),
 		[]choice{button("监控过滤", "pref-group watch"), button("报价过滤", "pref-group quote")},
 		[]choice{button("通知冷却", "pref-input watch/cooldown"), button("刷新目录", "refresh")},
+		[]choice{button("实时监控", "realtime-settings")},
 		[]choice{button("Conservative", "pref-set smart-discount 25"), button("Balanced", "pref-set smart-discount 15"),
 			button("Sensitive", "pref-set smart-discount 10")},
 		[]choice{button("恢复默认值", "pref-confirm"), button("主菜单", "cmd start")})
@@ -185,4 +198,60 @@ func (i *interaction) preferenceGroup(ctx context.Context, group string) error {
 		[]choice{button("游戏内", "pref-set "+group+"/status ingame"), button("在线", "pref-set "+group+"/status online"), button("不限状态", "pref-set "+group+"/status any"), button("离线", "pref-set "+group+"/status offline")},
 		[]choice{button("最低库存", "pref-input "+group+"/min_quantity"), button("完整可见订单", "pref-set "+group+"/source all"), button("有限样本", "pref-set "+group+"/source top")},
 		[]choice{button("返回", "cmd settings"), button("主菜单", "cmd start")})
+}
+
+func (i *interaction) withDefaultExecution(ctx context.Context, r domain.Rule) domain.Rule {
+	if r.Execution == "" && r.SupportsRealtime() {
+		p, err := i.preferences(ctx)
+		if err != nil {
+			i.bot.Log.Warn("read realtime preference", "error", err)
+			return r
+		}
+		if p.Execution == "hybrid" || p.Execution == "" && i.bot.Config.Realtime.DefaultExecution == "hybrid" {
+			r.Execution = "hybrid"
+		}
+	}
+	return r
+}
+
+func (i *interaction) realtimeSettings(ctx context.Context) error {
+	p, err := i.preferences(ctx)
+	if err != nil {
+		return err
+	}
+	execution := p.Execution
+	if execution == "" {
+		execution = i.bot.Config.Realtime.DefaultExecution
+	}
+	if execution == "" {
+		execution = "polling"
+	}
+	state := "Disabled"
+	rows := [][]choice{
+		{button("默认周期", "pref-set execution polling"), button("默认混合", "pref-set execution hybrid")},
+	}
+	if i.bot.Realtime != nil {
+		enabled, err := i.bot.Store.RealtimeEnabled(ctx)
+		if err != nil {
+			return err
+		}
+		if i.realtimeEnabled != nil {
+			enabled = *i.realtimeEnabled
+		}
+		if enabled {
+			state = string(i.bot.Realtime.Socket.Status().State)
+			rows = append(rows, []choice{button("关闭实时连接", "realtime-toggle off")})
+		} else {
+			rows = append(rows, []choice{button("启用实时连接", "realtime-toggle on")})
+		}
+	}
+	preview := "关闭"
+	if p.RealtimePreview {
+		preview = "开启"
+		rows = append(rows, []choice{button("关闭机会预览", "pref-set realtime-preview off")})
+	} else {
+		rows = append(rows, []choice{button("开启机会预览", "pref-set realtime-preview on")})
+	}
+	rows = append(rows, []choice{button("返回偏好设置", "cmd settings")})
+	return i.view(fmt.Sprintf("实时监控 · %s\n新规则默认 %s · 机会预览 %s\n混合模式加速阈值、新低和新高。滚动低价、智能低价与离线订单采用周期检查。\n总开关影响本服务所有规则，需要 TOML 允许连接。", state, execution, preview), "settings", rows...)
 }

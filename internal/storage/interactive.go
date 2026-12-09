@@ -14,6 +14,7 @@ type BotKey struct {
 	User, Chat int64
 }
 type BotAction struct {
+	RealtimeEnabled                                  *bool
 	Key                                              BotKey
 	Session, Preference, Reply, Conflict, LimitReply []byte
 	SaveSession                                      bool
@@ -132,6 +133,13 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 			if err != nil {
 				return err
 			}
+		}
+		if action.RealtimeEnabled != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO service_state VALUES('realtime_enabled',?)
+				ON CONFLICT(key) DO UPDATE SET value=excluded.value`, *action.RealtimeEnabled); err != nil {
+				return err
+			}
+			changed = true
 		}
 		if len(action.Preference) > 0 {
 			_, err = tx.ExecContext(ctx, `INSERT INTO bot_preferences VALUES(?,?,?) ON CONFLICT(bot,user_id) DO UPDATE SET body=excluded.body`,

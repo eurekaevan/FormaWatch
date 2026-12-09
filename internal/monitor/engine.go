@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"formawatch/internal/domain"
@@ -23,11 +24,44 @@ type Engine struct {
 }
 
 func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
+	return e.check(ctx, rules, market.Confirmation{}, nil)
+}
+
+func (e *Engine) CheckManual(ctx context.Context, rules []domain.Rule) error {
+	return e.check(ctx, rules, market.Confirmation{Source: market.Manual}, nil)
+}
+
+func (e *Engine) CheckEarly(ctx context.Context, rules []domain.Rule, trigger market.Confirmation) (market.ConfirmationResult, error) {
+	var report market.ConfirmationResult
+	err := e.check(ctx, rules, trigger, &report)
+	return report, err
+}
+
+func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.Confirmation, report *market.ConfirmationResult) error {
 	q := rules[0].Query()
+	finishBatch := e.finishBatch
+	finish := e.finish
+	if trigger.IsEarly() {
+		finishBatch = func(ctx context.Context, _ []domain.Rule, cause error) error {
+			_ = e.finishBatch(ctx, nil, cause)
+			return cause
+		}
+		finish = func(_ context.Context, r domain.Rule, cause error) error {
+			if cause != nil && !errors.Is(cause, storage.ErrRuleChanged) {
+				e.Log.Warn("realtime_check_failed", "rule", r.ID, "error", cause)
+				return cause
+			}
+			return nil
+		}
+	}
 	started := time.Now()
 	var runnable []domain.Rule
 	var runErr error
 	for _, r := range rules {
+		if trigger.IsEarly() {
+			runnable = append(runnable, r)
+			continue
+		}
 		if err := e.Store.StartRule(ctx, r, started); err != nil {
 			if errors.Is(err, storage.ErrRuleChanged) {
 				continue
@@ -41,14 +75,30 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 	if len(runnable) == 0 {
 		return runErr
 	}
-	item, err := e.item(ctx, q)
+	var item domain.Item
+	var err error
+	if trigger.IsEarly() {
+		var exists bool
+		item, _, exists, err = e.Store.Item(ctx, q)
+		if err == nil && !exists {
+			var local market.CatalogItem
+			local, err = e.Store.CatalogItem(ctx, q.Slug)
+			if err == nil && local.ID == "" {
+				return nil
+			}
+			item = domain.Item{ID: local.ID, Slug: local.Slug, Name: local.Name(q.Language), MaxRank: local.MaxRank,
+				EnglishName: local.Languages["en"].Name, ChineseName: local.Languages["zh-hans"].Name}
+		}
+	} else {
+		item, err = e.item(ctx, q)
+	}
 	if err != nil {
-		return errors.Join(runErr, e.finishBatch(ctx, runnable, err))
+		return errors.Join(runErr, finishBatch(ctx, runnable, err))
 	}
 	var valid []domain.Rule
 	for _, r := range runnable {
 		if err := ValidateRank(item, r.Rank); err != nil {
-			runErr = errors.Join(runErr, e.finish(ctx, r, err))
+			runErr = errors.Join(runErr, finish(ctx, r, err))
 		} else {
 			valid = append(valid, r)
 		}
@@ -56,16 +106,50 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 	if len(valid) == 0 {
 		return runErr
 	}
-	sample, err := e.Market.Snapshot(ctx, q)
+	var sample market.Snapshot
+	if trigger.IsEarly() {
+		sample, err = e.Market.Confirm(ctx, q, trigger)
+	} else if trigger.Source == market.Manual {
+		sample, err = e.Market.QuoteSnapshot(ctx, q, false)
+	} else {
+		sample, err = e.Market.Snapshot(ctx, q)
+	}
 	orders, version := sample.Orders, sample.Version
 	if err != nil {
-		return errors.Join(runErr, e.finishBatch(ctx, valid, err))
+		return errors.Join(runErr, finishBatch(ctx, valid, err))
+	}
+	if report != nil {
+		report.ConfirmedAt = sample.At
+		for _, order := range orders {
+			if _, candidate := trigger.OrderIDs[order.ID]; candidate && slices.ContainsFunc(valid, func(rule domain.Rule) bool {
+				if order.Side != rule.Side {
+					return false
+				}
+				switch rule.WatchMode() {
+				case domain.Threshold:
+					return rule.Matches(order)
+				case domain.NewHigh:
+					return rule.SeriesOrder(order)
+				default:
+					return rule.Eligible(order)
+				}
+			}) {
+				report.Confirmed++
+			}
+		}
 	}
 	lowItem := item
 	for _, r := range valid {
 		if r.WatchMode() == domain.NewLow {
 			if _, found := r.LowestSell(orders); found {
-				lowItem = e.lowNames(ctx, q, item)
+				if trigger.IsEarly() {
+					if catalog, err := e.Store.CatalogItem(ctx, q.Slug); err == nil {
+						lowItem.EnglishName = catalog.Languages["en"].Name
+						lowItem.ChineseName = catalog.Languages["zh-hans"].Name
+					}
+				} else {
+					lowItem = e.lowNames(ctx, q, item)
+				}
 				break
 			}
 		}
@@ -77,8 +161,12 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 		}
 		result, err := e.Store.ObserveSnapshot(ctx, r, noticeItem, sample, e.Destination, e.DryRun)
 		if err == nil {
+			if report != nil && result.Queued > 0 {
+				report.Queued += result.Queued
+				report.QueuedAt = time.Now()
+			}
 			e.Log.Info("listing_snapshot", "rule", r.ID, "slug", r.Slug, "source", r.Source,
-				"platform", r.Platform, "crossplay", r.Crossplay, "api_version", version,
+				"observation_source", sample.ObservationSource(), "platform", r.Platform, "crossplay", r.Crossplay, "api_version", version,
 				"lowest_ask", result.Quote.Sell.Min, "highest_bid", result.Quote.Buy.Max,
 				"listings", result.Quote, "new_orders", result.NewOrders,
 				"price_changes", result.PriceChanges, "threshold_entries", result.ThresholdEntries, "new_low", result.NewLow, "price_event", result.Event, "queued", result.Queued)
@@ -86,7 +174,7 @@ func (e *Engine) Check(ctx context.Context, rules []domain.Rule) error {
 				e.Log.Info("dry_run_match", "rule", r.ID, "message", message)
 			}
 		}
-		runErr = errors.Join(runErr, e.finish(ctx, r, err))
+		runErr = errors.Join(runErr, finish(ctx, r, err))
 	}
 	return runErr
 }

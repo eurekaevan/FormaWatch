@@ -67,7 +67,7 @@ func (c Config) ValidateRule(r domain.Rule) error {
 	_, err := c.rule(Watch{Mode: r.Mode, ID: r.ID, Slug: r.Slug, Side: r.Side, Target: r.Target, Enabled: &r.Enabled, Rank: r.Rank,
 		Charges: r.Charges, AmberStars: r.AmberStars, CyanStars: r.CyanStars, Subtype: r.Subtype, MinQuantity: &r.MinQuantity, Status: r.Status, Platform: r.Platform, Language: r.Language, Crossplay: &r.Crossplay,
 		Source: r.Source, Interval: &Duration{r.Interval}, Cooldown: &Duration{r.Cooldown},
-		PerTrade: r.PerTrade, WindowDays: r.Signal.Days, MinSamples: r.Signal.MinSamples,
+		PerTrade: r.PerTrade, Execution: r.Execution, Priority: r.Priority, WindowDays: r.Signal.Days, MinSamples: r.Signal.MinSamples,
 		CoveragePercent: r.Signal.CoveragePercent, CoverageHours: r.Signal.CoverageHours,
 		DiscountPercent: r.Signal.Discount, MinChange: r.Signal.MinChange, Percentile: r.Signal.Percentile})
 	return err

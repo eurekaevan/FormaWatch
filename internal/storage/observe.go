@@ -27,6 +27,7 @@ func (s *Store) SyncRules(ctx context.Context, rules []domain.Rule, destination 
 			}
 			policy := r
 			policy.Enabled, policy.Interval, policy.Cooldown = false, 0, 0
+			policy.Execution, policy.Priority = "", 0
 			policyRaw, err := json.Marshal(policy)
 			if err != nil {
 				return err
@@ -97,6 +98,30 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 				return err
 			}
 		}
+		early := sample.Confirmation.IsEarly()
+		if early {
+			var enabled bool
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM service_state WHERE key='realtime_enabled'),1)`).Scan(&enabled); err != nil {
+				return err
+			}
+			if !enabled || r.ExecutionMode() != "hybrid" || !r.SupportsRealtime() {
+				return ErrRuleChanged
+			}
+		}
+		if early || !sample.Cached && sample.ObservationSource() == market.Scheduled {
+			var scheduledAt, eventAt any
+			if early {
+				eventAt = collected.UnixMilli()
+			} else {
+				scheduledAt = collected.UnixMilli()
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO rule_observations(rule_id,scheduled_at,event_at)
+				VALUES(?,?,?) ON CONFLICT(rule_id) DO UPDATE SET
+				scheduled_at=COALESCE(excluded.scheduled_at,scheduled_at),event_at=COALESCE(excluded.event_at,event_at)`,
+				r.ID, scheduledAt, eventAt); err != nil {
+				return err
+			}
+		}
 		if r.WatchMode().Intelligent() {
 			if sample.Cached {
 				return nil
@@ -105,8 +130,13 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 			if r.Side == "buy" {
 				best = buy
 			}
-			if err := observeStrategy(ctx, tx, r, item, sample.At, best, strategySince, destination, dry, &result); err != nil {
+			if err := observeStrategy(ctx, tx, r, item, sample, best, strategySince, destination, dry, &result); err != nil {
 				return err
+			}
+			if result.Event {
+				if err := saveEventSource(ctx, tx, r.ID, sample); err != nil {
+					return err
+				}
 			}
 			return savePriceSample(ctx, tx, r, sample, buy, sell)
 		}
@@ -123,11 +153,19 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 			return err
 		}
 		if r.WatchMode() == domain.NewLow {
-			if err := observeNewLow(ctx, tx, r, item, orders, collected, since, destination, dry, &result); err != nil {
+			if err := observeNewLow(ctx, tx, r, item, sample, since, destination, dry, &result); err != nil {
 				return err
 			}
-		} else if err := observeThreshold(ctx, tx, r, item, orders, collected, destination, dry, &result); err != nil {
+		} else if err := observeThreshold(ctx, tx, r, item, sample, destination, dry, &result); err != nil {
 			return err
+		}
+		if result.NewLow || result.Queued > 0 || len(result.Preview) > 0 {
+			if err := saveEventSource(ctx, tx, r.ID, sample); err != nil {
+				return err
+			}
+		}
+		if early {
+			return nil
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO listing_snapshots
 			(rule_id,collected_at,market_source,rule_config,api_version,quote_json,new_orders,price_changes,threshold_entries)
@@ -139,8 +177,9 @@ func (s *Store) ObserveSnapshot(ctx context.Context, r domain.Rule, item domain.
 	return result, err
 }
 
-func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, orders []domain.Order,
-	collected time.Time, destination string, dry bool, result *Observation) error {
+func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,
+	destination string, dry bool, result *Observation) error {
+	collected, orders := sample.At, sample.Orders
 	at := collected.UnixMilli()
 	expires := collected.Add(min(2*r.Interval, 30*time.Minute)).UnixMilli()
 	available := 0
@@ -163,7 +202,7 @@ func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domai
 		if o.Side != r.Side {
 			continue
 		}
-		change, err := observeOrder(ctx, tx, r, item, o, collected, expires, destination, available, dry && len(result.Preview) < 20)
+		change, err := observeOrder(ctx, tx, r, item, o, sample, expires, destination, available, dry && len(result.Preview) < 20)
 		if err != nil {
 			return err
 		}
@@ -190,9 +229,10 @@ func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domai
 	return nil
 }
 
-func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, o domain.Order, collected time.Time, expires int64, destination string, available int, dry bool) (Observation, error) {
+func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, o domain.Order, sample market.Snapshot, expires int64, destination string, available int, dry bool) (Observation, error) {
 	var result Observation
 	var previous orderState
+	collected := sample.At
 	at := collected.UnixMilli()
 	err := tx.QueryRowContext(ctx, `SELECT price,qualifying,handled,last_attempt FROM order_state WHERE rule_id=? AND order_id=?`,
 		r.ID, o.ID).Scan(&previous.price, &previous.qualifying, &previous.handled, &previous.lastAttempt)
@@ -219,19 +259,19 @@ func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.It
 		}
 	}
 	if matches && handled {
-		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET expires_at=?,text=?
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET expires_at=?,text=CASE WHEN observation_source IN ('realtime','reconciliation') THEN text ELSE ? END
 			WHERE rule_id=? AND order_id=? AND state='queued'`, expires, domain.Notification(item, r, o, collected), r.ID, o.ID); err != nil {
 			return result, err
 		}
 	}
 	if matches && !handled && (previous.lastAttempt == 0 || at-previous.lastAttempt >= r.Cooldown.Milliseconds()) {
 		if dry {
-			result.Preview = []string{domain.Notification(item, r, o, collected)}
+			result.Preview = []string{sample.Notice(domain.Notification(item, r, o, collected), o.ID)}
 			handled = true
 		} else if available > 0 {
-			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at,rule_revision,price,item_slug)
-				VALUES (?,?,?,?,'queued',?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
-				r.ID, o.ID, domain.Notification(item, r, o, collected), destination, at, at, at, expires, max(r.Revision, 1), o.Platinum, r.Slug)
+			insert, err := tx.ExecContext(ctx, `INSERT INTO notifications (rule_id,order_id,text,destination,state,created_at,updated_at,next_attempt,expires_at,rule_revision,price,item_slug,observation_source)
+				VALUES (?,?,?,?,'queued',?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
+				r.ID, o.ID, sample.Notice(domain.Notification(item, r, o, collected), o.ID), destination, queuedAt(sample), at, at, expires, max(r.Revision, 1), o.Platinum, r.Slug, sample.ObservationSource())
 			if err != nil {
 				return result, err
 			}

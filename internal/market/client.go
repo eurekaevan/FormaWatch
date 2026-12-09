@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -28,7 +29,7 @@ type Client struct {
 	snapshots     snapshots
 	healthMu      sync.Mutex
 	health        Health
-	blockedUntil  time.Time // Protected by slot, including during in-flight requests.
+	blockedUntil  atomic.Int64
 }
 
 func New(base, version string, h config.HTTP, m config.Market, client *http.Client) *Client {
@@ -41,8 +42,14 @@ func New(base, version string, h config.HTTP, m config.Market, client *http.Clie
 
 // RestorePause is called before the scheduler starts.
 func (c *Client) RestorePause(until time.Time) {
-	c.blockedUntil = until
+	c.blockedUntil.Store(until.UnixNano())
 }
+
+func (c *Client) PauseRemaining() time.Duration {
+	return max(0, time.Until(time.Unix(0, c.blockedUntil.Load())))
+}
+
+type earlyRequest struct{}
 
 func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) {
 	var data struct {
@@ -129,7 +136,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 	for attempt := 0; ; attempt++ {
 		version, err := c.once(ctx, path, q, data, attempt)
 		var failure *httpx.Error
-		if !errors.As(err, &failure) || !failure.Retryable() || attempt >= c.settings.MaxRetries ||
+		if ctx.Value(earlyRequest{}) != nil || !errors.As(err, &failure) || !failure.Retryable() || attempt >= c.settings.MaxRetries ||
 			failure.RetryAfter > c.settings.RetryMax.Duration {
 			return version, err
 		}
@@ -146,7 +153,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
-	if remaining := time.Until(c.blockedUntil); remaining > 0 {
+	if remaining := c.PauseRemaining(); remaining > 0 {
 		return "", &httpx.Error{Kind: httpx.Paused, RetryAfter: remaining}
 	}
 	if err := c.limiter.Wait(ctx); err != nil {
@@ -170,11 +177,11 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 		failure := httpx.StatusError(status, delay)
 		switch failure.Kind {
 		case httpx.Forbidden:
-			c.blockedUntil = time.Now().Add(c.probeInterval)
+			c.blockedUntil.Store(time.Now().Add(c.probeInterval).UnixNano())
 			failure.RetryAfter = c.probeInterval
 		case httpx.Throttled:
 			failure.RetryAfter = max(delay, httpx.Delay(c.settings, attempt))
-			c.blockedUntil = time.Now().Add(failure.RetryAfter)
+			c.blockedUntil.Store(time.Now().Add(failure.RetryAfter).UnixNano())
 		}
 		return "", failure
 	}

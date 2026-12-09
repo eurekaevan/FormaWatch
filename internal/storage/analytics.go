@@ -118,7 +118,7 @@ func readSeries(ctx context.Context, db seriesReader, series string, from, to ti
 }
 
 func (s *Store) RecordPriceSample(ctx context.Context, r domain.Rule, sample market.Snapshot) error {
-	if sample.Cached {
+	if sample.Cached || sample.Confirmation.IsEarly() {
 		return nil
 	}
 	buy, sell := r.BestListings(sample.Orders)
@@ -128,13 +128,13 @@ func (s *Store) RecordPriceSample(ctx context.Context, r domain.Rule, sample mar
 }
 
 func savePriceSample(ctx context.Context, tx *sql.Tx, r domain.Rule, sample market.Snapshot, buy, sell domain.BestListing) error {
-	if sample.Cached {
+	if sample.Cached || sample.Confirmation.IsEarly() {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO price_samples(series,collected_at,price,listings,api_version)
-		VALUES(?,?,NULLIF(?,0),?,?),(?,?,NULLIF(?,0),?,?) ON CONFLICT DO NOTHING`,
-		r.SeriesKey("buy"), sample.At.UnixMilli(), buy.Order.Platinum, buy.Count, sample.Version,
-		r.SeriesKey("sell"), sample.At.UnixMilli(), sell.Order.Platinum, sell.Count, sample.Version)
+	_, err := tx.ExecContext(ctx, `INSERT INTO price_samples(series,collected_at,price,listings,api_version,observation_source)
+		VALUES(?,?,NULLIF(?,0),?,?,?),(?,?,NULLIF(?,0),?,?,?) ON CONFLICT DO NOTHING`,
+		r.SeriesKey("buy"), sample.At.UnixMilli(), buy.Order.Platinum, buy.Count, sample.Version, sample.SampleSource(),
+		r.SeriesKey("sell"), sample.At.UnixMilli(), sell.Order.Platinum, sell.Count, sample.Version, sample.SampleSource())
 	return err
 }
 

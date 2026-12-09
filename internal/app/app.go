@@ -19,6 +19,7 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
+	"formawatch/internal/market/ws"
 	"formawatch/internal/monitor"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
@@ -104,15 +105,21 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		return err
 	}
 	changed := make(chan struct{}, 1)
+	var realtime *scheduler.Realtime
+	if s.Config.Realtime.Enabled && !s.DryRun && !once {
+		socket := ws.New("FormaWatch/"+s.Version, client, s.Config.Realtime.ConnectTimeout.Duration, s.Config.Realtime.SubscriptionDebounce.Duration)
+		realtime = scheduler.NewRealtime(socket, store, s.Config.Realtime, s.Config.Market.RequestsPerSecond, marketClient.PauseRemaining, s.Log)
+		socket.OnConnected = realtime.Reconnected
+	}
 	var controller *bot.Bot
 	if sender != nil && s.Config.Telegram.Interactive {
 		controller = &bot.Bot{Config: s.Config, Store: store, Market: marketClient, Out: sender,
-			Log: s.Log, Version: s.Version, Destination: destination, Started: started, Changed: changed, Refresh: make(chan struct{}, 1)}
+			Log: s.Log, Version: s.Version, Destination: destination, Started: started, Changed: changed, Refresh: make(chan struct{}, 1), Realtime: realtime}
 	}
 	if once {
-		err := scheduler.Run(ctx, rules, s.Config.Monitoring.Workers, true, engine.Check)
+		err := scheduler.Run(ctx, rules, s.Config.Monitoring.Workers, true, engine.CheckManual)
 		if sender != nil && ctx.Err() == nil {
-			err = errors.Join(err, s.dispatchWithBot(ctx, store, sender, destination, true, controller))
+			err = errors.Join(err, s.dispatchWithBot(ctx, store, sender, destination, true, controller, nil))
 		}
 		return err
 	}
@@ -142,7 +149,7 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	var wg sync.WaitGroup
 	bg, cancel := context.WithCancel(ctx)
 	defer cancel()
-	err = scheduler.RunDynamic(bg, rules, s.Config.Monitoring.Workers, changed, store.Rules, engine.Check, func() error {
+	err = scheduler.RunHybrid(bg, rules, s.Config.Monitoring.Workers, changed, store.Rules, engine.Check, func() error {
 		status := fmt.Sprintf("local=ready version=%s schema=%d", s.Version, schema)
 		if err := notifySystemd("READY=1\nSTATUS=" + status + " external=pending"); err != nil {
 			return fmt.Errorf("signal systemd readiness: %w", err)
@@ -153,21 +160,24 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		}
 		s.Log.Info("service_started", "version", s.Version, "dry_run", s.DryRun, "rules", len(rules), "telegram_enabled", sender != nil)
 		wg.Go(func() { s.retentionLoop(bg, store) })
-		wg.Go(func() { s.reportHealth(bg, status, store, marketClient, sender, controller != nil) })
+		wg.Go(func() { s.reportHealth(bg, status, store, marketClient, sender, controller != nil, realtime) })
+		if realtime != nil {
+			wg.Go(func() { realtime.Run(bg) })
+		}
 		if controller != nil {
 			wg.Go(func() { controller.Run(bg) })
 			wg.Go(func() { controller.CatalogLoop(bg) })
 		}
 		if sender != nil {
 			wg.Go(func() {
-				if err := s.dispatchWithBot(bg, store, sender, destination, false, controller); err != nil && bg.Err() == nil {
+				if err := s.dispatchWithBot(bg, store, sender, destination, false, controller, realtime); err != nil && bg.Err() == nil {
 					s.Log.Error("dispatcher stopped", "error", err)
 					cancel()
 				}
 			})
 		}
 		return nil
-	})
+	}, realtime, engine.CheckEarly)
 	cancel()
 	wg.Wait()
 	s.Log.Info("service_stopped")

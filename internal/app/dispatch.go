@@ -8,15 +8,17 @@ import (
 
 	"formawatch/internal/bot"
 	"formawatch/internal/httpx"
+	"formawatch/internal/market"
+	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
 
 func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool) error {
-	return s.dispatchWithBot(ctx, store, sender, destination, once, nil)
+	return s.dispatchWithBot(ctx, store, sender, destination, once, nil, nil)
 }
 
-func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool, controller *bot.Bot) error {
+func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool, controller *bot.Bot, realtime *scheduler.Realtime) error {
 	// One delivery per second at most, including retries and health alerts.
 	var deliveryErr error
 	for ctx.Err() == nil {
@@ -69,6 +71,9 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		final, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
 		if saveErr != nil {
 			return saveErr
+		}
+		if realtime != nil && (n.Source == market.Realtime || n.Source == market.Reconciliation) {
+			realtime.Delivered(n.QueuedAt)
 		}
 		if once && final {
 			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("deliver Telegram notification %d: %w", n.ID, err))

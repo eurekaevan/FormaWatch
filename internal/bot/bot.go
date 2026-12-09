@@ -19,11 +19,13 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
+	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
 
 type Bot struct {
+	Realtime        *scheduler.Realtime
 	Config          config.Config
 	Store           *storage.Store
 	Market          *market.Client
@@ -361,6 +363,7 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 			}
 			action.SaveSession, action.Preference, action.Rule = i.save, i.pref, i.change
 			action.Collections, action.Batch = i.collections, i.batch
+			action.RealtimeEnabled = i.realtimeEnabled
 			if i.result.Text != "" {
 				i.result.Generation = token()
 				action.Generation = i.result.Generation

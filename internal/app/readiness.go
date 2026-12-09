@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"formawatch/internal/market"
+	"formawatch/internal/market/ws"
+	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
@@ -52,7 +54,7 @@ func waitForUpgrade(ctx context.Context, marker string) error {
 	}
 }
 
-func (s Service) reportHealth(ctx context.Context, local string, store *storage.Store, m *market.Client, sender *telegram.Client, interactive bool) {
+func (s Service) reportHealth(ctx context.Context, local string, store *storage.Store, m *market.Client, sender *telegram.Client, interactive bool, realtime *scheduler.Realtime) {
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	last, telegramStatus := "", "disabled"
@@ -92,9 +94,13 @@ func (s Service) reportHealth(ctx context.Context, local string, store *storage.
 		} else if marketStatus == "pending" || telegramStatus == "pending" {
 			runtimeStatus = "pending"
 		}
-		status := fmt.Sprintf("%s database=%s market=%s telegram=%s runtime=%s", local, databaseStatus, marketStatus, telegramStatus, runtimeStatus)
+		wsStatus := ws.Status{State: ws.Disabled}
+		if realtime != nil {
+			wsStatus = realtime.Socket.Status()
+		}
+		status := fmt.Sprintf("%s database=%s market=%s telegram=%s runtime=%s websocket=%s subscriptions=%d", local, databaseStatus, marketStatus, telegramStatus, runtimeStatus, wsStatus.State, wsStatus.Subscriptions)
 		if status != last && ctx.Err() == nil {
-			s.Log.Info("service_health", "database", databaseStatus, "market", marketStatus, "telegram", telegramStatus, "runtime", runtimeStatus)
+			s.Log.Info("service_health", "database", databaseStatus, "market", marketStatus, "telegram", telegramStatus, "runtime", runtimeStatus, "websocket", wsStatus.State, "ws_subscriptions", wsStatus.Subscriptions, "ws_error", wsStatus.Error)
 			if err := notifySystemd("STATUS=" + status); err != nil {
 				s.Log.Warn("systemd_status_failed", "error", err)
 			}

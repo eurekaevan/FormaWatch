@@ -9,11 +9,32 @@ import (
 	"formawatch/internal/domain"
 )
 
+const (
+	Scheduled      = "scheduled"
+	Manual         = "manual"
+	Realtime       = "realtime"
+	Reconciliation = "reconciliation"
+)
+
+type Confirmation struct {
+	Source   string
+	Received time.Time
+	OrderIDs map[string]struct{}
+}
+
+type ConfirmationResult struct {
+	Confirmed, Queued     int
+	ConfirmedAt, QueuedAt time.Time
+}
+
 type Snapshot struct {
-	Orders  []domain.Order
-	Version string
-	At      time.Time
-	Cached  bool
+	Source       string
+	Started      time.Time
+	Confirmation Confirmation
+	Orders       []domain.Order
+	Version      string
+	At           time.Time
+	Cached       bool
 }
 type orderFlight struct {
 	done     chan struct{}
@@ -34,17 +55,27 @@ func (c *Client) EnableCache(ttl time.Duration) {
 }
 
 func (c *Client) Snapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
-	return c.QuoteSnapshot(ctx, q, false)
+	return c.snapshot(ctx, q, false, Confirmation{Source: Scheduled})
 }
 
 func (c *Client) QuoteSnapshot(ctx context.Context, q domain.Query, fresh bool) (Snapshot, error) {
+	return c.snapshot(ctx, q, fresh, Confirmation{Source: Manual})
+}
+
+func (c *Client) Confirm(ctx context.Context, q domain.Query, trigger Confirmation) (Snapshot, error) {
+	return c.snapshot(ctx, q, false, trigger)
+}
+
+func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigger Confirmation) (Snapshot, error) {
 	state := &c.snapshots
+	early := trigger.IsEarly()
 	if state.flights == nil {
-		return c.loadSnapshot(ctx, q)
+		return c.loadSnapshot(ctx, q, trigger)
 	}
 	for {
 		state.Lock()
-		if v, ok := state.cache[q]; ok && !fresh && time.Since(v.At) < state.ttl {
+		if v, ok := state.cache[q]; ok && !fresh && !early && time.Since(v.At) < state.ttl {
+			v.Confirmation = trigger
 			state.Unlock()
 			v.Cached = true
 			return v, nil
@@ -58,15 +89,23 @@ func (c *Client) QuoteSnapshot(ctx context.Context, q domain.Query, fresh bool) 
 				if errors.Is(existing.err, context.Canceled) && ctx.Err() == nil {
 					continue
 				}
-				return existing.snapshot, existing.err
+				sample := existing.snapshot
+				if early && sample.Started.Before(trigger.Received) || !early && sample.Confirmation.IsEarly() {
+					continue
+				}
+				sample.Confirmation = trigger
+				return sample, existing.err
 			}
 		}
 		flight := &orderFlight{done: make(chan struct{})}
 		state.flights[q] = flight
 		state.Unlock()
-		flight.snapshot, flight.err = c.loadSnapshot(ctx, q)
+		flight.snapshot, flight.err = c.loadSnapshot(ctx, q, trigger)
 		state.Lock()
-		if flight.err == nil && state.ttl > 0 {
+		if flight.err == nil && early {
+			delete(state.cache, q)
+		}
+		if flight.err == nil && state.ttl > 0 && !early {
 			if len(state.cache) >= 128 {
 				oldest, found := domain.Query{}, false
 				var at time.Time
@@ -96,7 +135,11 @@ func (c *Client) LastSnapshot(q domain.Query) (Snapshot, bool) {
 	return sample, ok
 }
 
-func (c *Client) loadSnapshot(ctx context.Context, q domain.Query) (Snapshot, error) {
+func (c *Client) loadSnapshot(ctx context.Context, q domain.Query, trigger Confirmation) (Snapshot, error) {
+	started := time.Now()
+	if trigger.IsEarly() {
+		ctx = context.WithValue(ctx, earlyRequest{}, true)
+	}
 	orders, version, err := c.Orders(ctx, q)
 	at := time.Now()
 	if err == nil {
@@ -104,7 +147,36 @@ func (c *Client) loadSnapshot(ctx context.Context, q domain.Query) (Snapshot, er
 		c.health.LastData = at
 		c.healthMu.Unlock()
 	}
-	return Snapshot{Orders: orders, Version: version, At: at}, err
+	return Snapshot{Orders: orders, Version: version, At: at, Started: started, Source: trigger.Source, Confirmation: trigger}, err
+}
+
+func (c Confirmation) IsEarly() bool { return c.Source == Realtime || c.Source == Reconciliation }
+
+func (s Snapshot) SampleSource() string {
+	if s.Source == "" {
+		return s.ObservationSource()
+	}
+	return s.Source
+}
+
+func (s Snapshot) ObservationSource() string {
+	if s.Confirmation.Source != "" {
+		return s.Confirmation.Source
+	}
+	return Scheduled
+}
+
+func (s Snapshot) Notice(text, orderID string) string {
+	switch s.ObservationSource() {
+	case Realtime:
+		if _, seen := s.Confirmation.OrderIDs[orderID]; seen {
+			return "⚡ 实时发现 · " + text + "\n发现来源：实时新订单\n确认来源：REST 市场快照"
+		}
+		return text + "\n触发来源：实时事件触发检查\n确认来源：REST 市场快照"
+	case Reconciliation:
+		return text + "\n触发来源：实时连接恢复校准\n确认来源：REST 市场快照"
+	}
+	return text
 }
 
 type Health struct {

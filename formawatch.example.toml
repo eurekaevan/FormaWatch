@@ -69,3 +69,15 @@ enabled = true
 # mode = "new_low"
 # rank = 0
 # seller_status = "ingame"
+
+# Optional accelerator. Existing databases and watches retain their execution mode.
+[realtime]
+enabled = false
+default_execution = "polling"
+connect_timeout = "10s"
+subscription_debounce = "500ms"
+queue_capacity = 128
+candidate_ttl = "30s"
+coalesce_window = "500ms"
+minimum_refresh_interval = "5s"
+requests_per_second = 0.25

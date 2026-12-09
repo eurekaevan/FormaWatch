@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.5.0 · Real-time Market Monitoring & Hybrid Event Engine
+
+- 新单事件可提前触发 REST，支持阈值、新低及新高，保留原检查周期。
+- 实时连接默认关闭。Telegram 支持执行方式、总开关、优先级、未确认机会预览和连接诊断。
+- Schema 6 记录采样和价格事件来源、最近周期采样与提前确认时间。历史口径保留，提前确认与统计采样隔离。
+- 发行验收固定使用 v0.4.0 和 v0.3.0 正式归档，覆盖维护门控、不可用 WebSocket 和备份回滚。
+
+Discover faster. Verify smarter. Trade with confidence.
+
 ## v0.4.0 · Market Intelligence & Production Reliability
 
 - 新增滚动低价、智能低价和有效买单历史新高。阈值和观测新低保留原语义。

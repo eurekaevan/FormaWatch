@@ -395,6 +395,7 @@ func (i *interaction) quickWatch(ctx context.Context, side string, target int) e
 	if err != nil {
 		return i.say("未创建监控。" + err.Error())
 	}
+	r = i.withDefaultExecution(ctx, r)
 	i.change = &storage.RuleChange{Rule: r, Unique: true, Limit: i.bot.Config.Telegram.MaxRules}
 	i.session.Draft = domain.Rule{}
 	fresh := r

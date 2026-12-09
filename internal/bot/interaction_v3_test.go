@@ -12,6 +12,8 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
+	"formawatch/internal/market/ws"
+	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 	"formawatch/internal/testhttp"
@@ -588,4 +590,50 @@ func TestDepthCountsAccountIdentityAndFallbackNames(t *testing.T) {
 	if got := depthText(rule, orders); !strings.Contains(got, "卖单 5 · 卖家 3 · 库存 10 件") {
 		t.Fatal(got)
 	}
+}
+
+func TestRealtimePreferenceToggleAndRuleExecution(t *testing.T) {
+	b, d := interactionFixture(t)
+	settings := d.press(d.text("/settings"), "实时监控")
+	if !strings.Contains(settings.Text, "Disabled") || !strings.Contains(settings.Text, "机会预览 关闭") {
+		t.Fatal(settings.Text)
+	}
+	settings = d.press(settings, "默认混合")
+	if !strings.Contains(settings.Text, "默认 hybrid") {
+		t.Fatal(settings.Text)
+	}
+	d.press(settings, "开启机会预览")
+	list := d.text("/watch rolling_guard sell 20 0")
+	if !strings.Contains(list.Text, "已添加监控") {
+		t.Fatal(list.Text)
+	}
+	rules, err := b.Store.Rules(t.Context())
+	if err != nil || len(rules) != 1 || rules[0].ExecutionMode() != "hybrid" {
+		t.Fatal(rules, err)
+	}
+	r := rules[0]
+	detail := d.text("/list " + r.ID)
+	if !strings.Contains(detail.Text, "执行 hybrid") || !strings.Contains(detail.Text, "仅周期监控") {
+		t.Fatal(detail.Text)
+	}
+	detail = d.press(detail, "切换至 polling")
+	if !strings.Contains(detail.Text, "已切换执行方式") {
+		t.Fatal(detail.Text)
+	}
+	current, err := b.Store.Rule(t.Context(), r.ID, false)
+	if err != nil || current.ExecutionMode() != "polling" || current.Revision != r.Revision+1 {
+		t.Fatal(current, err)
+	}
+	b.Realtime = scheduler.NewRealtime(ws.New("FormaWatch/test", nil, time.Second, 0), b.Store, b.Config.Realtime,
+		b.Config.Market.RequestsPerSecond, b.Market.PauseRemaining, b.Log)
+	settings = d.press(d.text("/settings"), "实时监控")
+	settings = d.press(settings, "关闭实时连接")
+	if enabled, err := b.Store.RealtimeEnabled(t.Context()); err != nil || enabled {
+		t.Fatal(enabled, err)
+	}
+	d.press(settings, "启用实时连接")
+	if enabled, err := b.Store.RealtimeEnabled(t.Context()); err != nil || !enabled {
+		t.Fatal(enabled, err)
+	}
+
 }

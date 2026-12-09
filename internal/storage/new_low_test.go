@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 )
 
 func lowRule(id string) domain.Rule {
@@ -292,5 +293,93 @@ func TestNewLowConcurrentCheckAndOutboxRollback(t *testing.T) {
 	retry, _, err := second.Claim(ctx, "chat", now.Add(2*time.Hour))
 	if err != nil || retry.ID != n.ID || retry.Attempts != 2 {
 		t.Fatalf("%+v %v", retry, err)
+	}
+}
+
+func TestRealtimeRecordSurvivesExecutionChangesAndRestart(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "realtime.db")
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	r := domain.Rule{ID: "low", Slug: "item", Mode: domain.NewLow, Execution: "hybrid", Enabled: true, Side: "sell", Source: "all", Status: "any", MinQuantity: 1}
+	if err := s.BootstrapRules(ctx, []domain.Rule{r}, "chat", now); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe := func(db *Store, rule domain.Rule, offset time.Duration, price int, source string) (Observation, error) {
+		order := lowOrder(price)
+		return db.ObserveSnapshot(ctx, rule, domain.Item{Slug: rule.Slug, Name: "Fixture"}, market.Snapshot{
+			At: now.Add(offset), Orders: []domain.Order{order}, Version: "fixture",
+			Confirmation: market.Confirmation{Source: source, OrderIDs: map[string]struct{}{order.ID: {}}},
+		}, "chat", false)
+	}
+	if o, err := observe(s, r, time.Second, 50, market.Realtime); err != nil || o.Queued != 0 {
+		t.Fatalf("early baseline: %+v %v", o, err)
+	}
+	if state, err := s.LowState(ctx, r.ID); err != nil || state.Initial != 0 {
+		t.Fatalf("early initial: %+v %v", state, err)
+	}
+	if _, err := observe(s, r, 2*time.Second, 60, market.Scheduled); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := observe(s, r, 3*time.Second, 50, market.Realtime); err != nil || o.Queued != 1 {
+		t.Fatalf("early record: %+v %v", o, err)
+	}
+	stale := r
+	r.Execution = "polling"
+	if err := s.ChangeRule(ctx, RuleChange{Rule: r}, now.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observe(s, stale, 5*time.Second, 40, market.Realtime); !errors.Is(err, ErrRuleChanged) {
+		t.Fatalf("stale check: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.BootstrapRules(ctx, nil, "chat", now.Add(6*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s, err := s.LowState(ctx, r.ID); err != nil || s.Initial != 60 || s.Lowest != 50 || s.Breaks != 1 {
+		t.Fatalf("restored: %+v %v", s, err)
+	}
+	if o, err := observe(s, r, 7*time.Second, 50, market.Scheduled); err != nil || o.Queued != 0 {
+		t.Fatalf("duplicate record: %+v %v", o, err)
+	}
+	n, _, err := s.Claim(ctx, "chat", now.Add(8*time.Second))
+	if err != nil || n.ID == 0 || n.Source != market.Realtime {
+		t.Fatalf("outbox ID %d source %s: %v", n.ID, n.Source, err)
+	}
+	r, err = s.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Execution = "hybrid"
+	if err := s.ChangeRule(ctx, RuleChange{Rule: r}, now.Add(8*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	r, err = s.Rule(ctx, r.ID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangeRule(ctx, RuleChange{Rule: r, Complete: true}, now.Add(9*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := observe(s, r, 10*time.Second, 30, market.Realtime); !errors.Is(err, ErrRuleChanged) {
+		t.Fatalf("completed check: %v", err)
 	}
 }

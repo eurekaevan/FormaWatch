@@ -50,10 +50,10 @@ for arch in amd64 arm64; do
     tar -tvzf "$archive" | awk 'substr($1, 1, 1) !~ /^[-d]$/ { bad=1 } END { exit bad }'
     tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$path"
     for required in \
-        README.md LICENSE licenses/golang.org-x-image.txt CHANGELOG.md formawatch.example.toml \
-        docs/market-intelligence.md docs/new-low.md docs/recovery.md docs/telegram.md docs/upgrade.md docs/verification.md \
+        README.md LICENSE licenses/golang.org-x-image.txt licenses/github.com-coder-websocket.txt CHANGELOG.md formawatch.example.toml \
+        docs/market-intelligence.md docs/new-low.md docs/recovery.md docs/realtime.md docs/telegram.md docs/upgrade.md docs/verification.md \
         deploy/formawatch.service deploy/formawatch.sysusers.conf deploy/formawatch.toml \
-        tests/deploy/providers.py tests/deploy/schema4-fixture.sql; do
+        tests/deploy/providers.py tests/deploy/schema4-fixture.sql tests/deploy/schema5-fixture.sql tests/deploy/baselines.tsv; do
         [[ -f "$path/$required" ]] || fail "$archive is missing $required."
         case $(stat -c %a "$path/$required") in
             444|644) ;;

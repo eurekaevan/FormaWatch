@@ -75,8 +75,8 @@ jobs:
           fi
 
           version=${RELEASE_TAG#v}
-          if [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.4.0 ]]; then
-            RELEASE_TITLE='Market Intelligence & Production Reliability'
+          if [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.5.0 ]]; then
+            RELEASE_TITLE='Real-time Market Monitoring & Hybrid Event Engine'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \

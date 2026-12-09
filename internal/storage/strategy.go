@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/market"
 )
 
 const strategyStateColumns = "collected_at,valid_at,current_price,baseline,anomaly_price,sample_count,covered_ms,sufficient"
@@ -44,10 +45,10 @@ func (s *Store) StrategyState(ctx context.Context, id string) (StrategyState, er
 	return scanStrategy(s.db.QueryRowContext(ctx, "SELECT "+strategyStateColumns+" FROM strategy_state WHERE rule_id=?", id))
 }
 
-func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, collected time.Time, best domain.BestListing,
+func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot, best domain.BestListing,
 	since int64, destination string, dry bool, result *Observation) error {
-	at := collected.UnixMilli()
-	collected = time.UnixMilli(at)
+	at := sample.At.UnixMilli()
+	collected := time.UnixMilli(at)
 	if at < since {
 		return nil
 	}
@@ -69,6 +70,9 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 	policy := r.SignalSettings()
 	switch r.WatchMode() {
 	case domain.NewHigh:
+		if state.Baseline == 0 && sample.Confirmation.IsEarly() {
+			return nil
+		}
 		price := float64(best.Order.Platinum)
 		if price > state.Baseline {
 			if state.Baseline > 0 {
@@ -121,12 +125,13 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 		r.ID, at, validAt, state.Current, state.Baseline, state.Anomaly, state.Count, state.Coverage.Milliseconds(), state.Sufficient); err != nil || reason == "" {
 		return err
 	}
-	result.Event, result.Queued, result.Preview, err = recordStrategyEvent(ctx, tx, r, item, collected, best.Order, baseline, state, distribution, cutoff, reason, destination, dry)
+	result.Event, result.Queued, result.Preview, err = recordStrategyEvent(ctx, tx, r, item, sample, best.Order, baseline, state, distribution, cutoff, reason, destination, dry)
 	return err
 }
 
-func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, collected time.Time,
+func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,
 	order domain.Order, baseline float64, state StrategyState, distribution domain.Distribution, cutoff float64, reason, destination string, dry bool) (bool, int, []string, error) {
+	collected := sample.At
 	at := collected.UnixMilli()
 	stats, err := json.Marshal(struct {
 		domain.Distribution
@@ -156,11 +161,16 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 		}
 	}
 	var id int64
-	message := domain.IntelligenceNotification(item, r, order, collected, baseline, state.Count, state.Coverage, distribution, cutoff, reason)
+	message := sample.Notice(domain.IntelligenceNotification(item, r, order, collected, baseline, state.Count, state.Coverage, distribution, cutoff, reason), order.ID)
+	if sample.Confirmation.IsEarly() {
+		if trade := domain.TradeCommand(item.Name, order); trade != "" {
+			message += "\n" + trade
+		}
+	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO price_events(rule_id,rule_revision,strategy,slug,series,collected_at,price,baseline,statistics,
-		sample_count,covered_ms,reason,summary,delivery_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
+		sample_count,covered_ms,reason,summary,delivery_status,observation_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
 		r.ID, max(r.Revision, 1), r.WatchMode(), r.Slug, r.SeriesKey(r.Side), at, order.Platinum, baseline, string(stats),
-		state.Count, state.Coverage.Milliseconds(), reason, message, status).Scan(&id)
+		state.Count, state.Coverage.Milliseconds(), reason, message, status, sample.ObservationSource()).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil, nil
 	}
@@ -172,8 +182,8 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 			return true, 0, []string{message}, nil
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO notifications(rule_id,text,destination,state,created_at,updated_at,
-			next_attempt,expires_at,rule_revision,price,item_slug,price_event_id) VALUES(?,?,?,'queued',?,?,?,0,?,?,?,?)`,
-			r.ID, message, destination, at, at, at, max(r.Revision, 1), order.Platinum, r.Slug, id); err != nil {
+			next_attempt,expires_at,rule_revision,price,item_slug,price_event_id,observation_source) VALUES(?,?,?,'queued',?,?,?,0,?,?,?,?,?)`,
+			r.ID, message, destination, queuedAt(sample), at, at, max(r.Revision, 1), order.Platinum, r.Slug, id, sample.ObservationSource()); err != nil {
 			return false, 0, nil, err
 		}
 		return true, 1, nil, nil

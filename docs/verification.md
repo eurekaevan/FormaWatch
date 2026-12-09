@@ -95,3 +95,31 @@ go test ./internal/monitor -run TestSchedulerSharesRequestsAndDoesNotStoreFailed
 | `docs/recovery.md` | 记录备份内容、回滚、恢复及数据保留约束 |
 
 新模型包括 `BestListing`、`PricePoint`、`Distribution` 和 `SignalPolicy`，分别承载最优挂牌、独立观察点、统计分布及监控配置。存储返回 `PriceSample`、`SeriesHistory` 和 `StrategyState`，为分页导出、历史查询和重启后的持久基准服务。包内 `seriesReader` 让相同的统计查询可在普通读取及监控事务中调用。图表的 `Series` 承载买卖价格及事件标记。
+
+## v0.5.0 实时监控验证
+
+2026-12-09 使用公开服务进行独立只读探测。PC 跨平台订阅完成 `wfm` 握手和匿名命令确认，收到一条包含商品 ID、用户平台、跨平台字段和在线状态的有效新单。Switch 非跨平台订阅也完成握手及匿名命令确认，25 秒观察窗口内没有新单。两次探测均未提供账户凭据。 [官方订阅契约](https://docs.warframe.market/docs/websockets/subscriptions/)
+
+### 可复现本地测量
+
+Linux AMD64、Intel Core Ultra 9 185H、Go 1.27.4。延迟样本来自本地 WebSocket、SQLite 及模拟 REST，无生产账号或真实 Telegram 投递。夹具运行五种策略，周期为 3 秒。事件合并窗口缩为 20 ms，并保留共享 REST 预算。P95 使用 20 次独立运行的最近秩。
+
+| 测量 | 结果 |
+|---|---:|
+| 候选接收至调度 P95 | 1.024 秒 |
+| 候选接收至 REST 确认 P95 | 1.025 秒 |
+| REST 确认至事务中通知入队完成 P95 | 2.08 毫秒 |
+| 1、10、100 条活跃规则的无关事件索引过滤 | 约 21–33 ns/op，0 B/op |
+| 每轮受控重复/合并结果 | 1 个重复事件、1 次合并、2 次 REST 提前确认 |
+
+端到端夹具验证两批候选。第一批订单已消失，保留 60 p 纪录。第二批的卖单和买单同组确认，各使用 REST 返回价格，低价、阈值和新高共排队 3 条提醒。后续轮询无重复提醒。饱和用例验证容量为 2 时丢弃额外 200 个查询组，并按优先级和子预算只启动一个确认。无关事件数字测量解码后的索引查找，完整事件吞吐、空闲 RSS、长期 SQLite 增长、真实 Telegram 送达延迟及公开服务尾延迟未测量。
+
+```bash
+go test ./internal/scheduler -run TestHybridConfirmationAndPeriodicIsolation -count=20 -v
+go test ./internal/scheduler -run '^$' -bench BenchmarkRealtimeUnrelatedEvents -benchmem -count=3 -benchtime=250ms
+go test -mod=readonly -race -count=1 -timeout=3m ./...
+```
+
+### 发行验收矩阵
+
+`tests/deploy/baselines.tsv` 固定 v0.4.0 与 v0.3.0 的提交、资产、Schema 和 SHA256。CI 用同一批归档验证 AMD64 和 ARM64，并在真实 systemd VM 运行升级、备份回退和中断恢复。首次安装和重复安装运行独立用例。维护门控及 HTTP 503 使用 VM 内本地 TLS 提供方，不接触生产市场或 Telegram。 [升级指南](upgrade.md)

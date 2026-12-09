@@ -38,6 +38,8 @@ type Order struct {
 }
 
 type Rule struct {
+	Execution                                          string    `json:"Execution,omitempty"`
+	Priority                                           int       `json:"Priority,omitempty"`
 	Mode                                               WatchMode `json:"Mode,omitempty"`
 	Revision                                           int64     `json:"-"`
 	CompletedAt, CreatedAt                             time.Time `json:"-"`
@@ -54,6 +56,17 @@ type Rule struct {
 	Signal                                             SignalPolicy `json:"Signal,omitzero"`
 	Target, MinQuantity                                int
 	Interval, Cooldown                                 time.Duration
+}
+
+func (r Rule) ExecutionMode() string {
+	if r.Execution == "hybrid" {
+		return "hybrid"
+	}
+	return "polling"
+}
+
+func (r Rule) SupportsRealtime() bool {
+	return r.Status != "offline" && (r.WatchMode() == Threshold || r.WatchMode() == NewLow || r.WatchMode() == NewHigh)
 }
 
 func (r Rule) Lifecycle() string {
@@ -117,8 +130,11 @@ func (r Rule) Eligible(o Order) bool {
 	if r.Rank != nil && (o.Rank == nil || *o.Rank != *r.Rank) {
 		return false
 	}
-	return o.Quantity >= r.MinQuantity && (r.Status == "any" || o.User.Status == r.Status ||
-		(r.Status == "online" && o.User.Status == "ingame"))
+	return o.Quantity >= r.MinQuantity && r.MatchesStatus(o.User.Status)
+}
+
+func (r Rule) MatchesStatus(status string) bool {
+	return r.Status == "any" || status == r.Status || (r.Status == "online" && status == "ingame")
 }
 
 func (r Rule) Matches(o Order) bool {

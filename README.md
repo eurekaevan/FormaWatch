@@ -1,8 +1,9 @@
-# FormaWatch v0.4.0
+# FormaWatch v0.5.0
 
-FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。v0.4.0 增加统计低价与新高监控、挂牌趋势、深度、图表及 CSV，并支持 systemd 下带备份和回滚的版本升级。
+FormaWatch 是运行在 Linux VPS 上的 Warframe Market 挂牌监控服务。它定期读取 API v2 的买卖订单，将符合阈值的订单推送到 Telegram，并在本地 SQLite 保存状态和历史报价。通过 Telegram 私聊发送商品名称即可查询挂牌价。从商品详情可以一键盯新低价、设置买入或出售目标价，也可以查看订单和历史、收藏交易变体以及管理已有监控。v0.4.0 增加统计低价与新高监控、挂牌趋势、深度、图表及 CSV，并支持 systemd 下带备份和回滚的版本升级。v0.5.0 可用公开 WebSocket 提前发现新单，再用 REST 确认阈值、新低或新高。默认采用周期监控。
 
 - [Telegram 命令与权限设置](docs/telegram.md)
+- [实时监控与公开协议](docs/realtime.md)
 - [新低价监控](docs/new-low.md)
 - [市场智能、图表及数据口径](docs/market-intelligence.md)
 - [生产升级](docs/upgrade.md) · [备份与恢复](docs/recovery.md)
@@ -47,6 +48,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 |---|---|
 | `slug` | Warframe Market 商品链接中的 slug |
 | `mode` | `threshold` 为默认固定阈值，`new_low` 为观测新低；另支持 `rolling_low`、`smart_low`、`new_high` |
+| `execution` 和 `priority` | 默认 `polling`。支持加速的规则可设为 `hybrid`，优先级为 0–2 |
 | `side` 和 `target_platinum` | `sell` 提醒挂牌价 ≤ 目标价，`buy` 提醒挂牌价 ≥ 目标价。价格以每笔交易的白金计 |
 | `rank` | 精确 Mod 等级。`0` 匹配未强化订单，省略时匹配所有等级。服务用商品元数据验证等级上限 |
 | `seller_status` | `ingame` 默认只看游戏内在线。`online` 包含网站在线和游戏内在线，另支持 `offline` 与 `any` |
@@ -71,7 +73,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 
 ## 发布 GitHub Release
 
-正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.4.0`），发行标题可填 `Market Intelligence & Production Reliability`。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
+正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.5.0`），发行标题为 `Real-time Market Monitoring & Hybrid Event Engine`。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
 
 [GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
 
@@ -80,7 +82,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
 
 ```bash
-fw_tag=v0.4.0
+fw_tag=v0.5.0
 case "$(uname -m)" in
     x86_64) fw_arch=amd64 ;;
     aarch64) fw_arch=arm64 ;;

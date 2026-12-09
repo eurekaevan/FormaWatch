@@ -1,14 +1,14 @@
-# 从 v0.3.0 升级到 v0.4.0
+# 从 v0.4.0 升级到 v0.5.0
 
-目标为运行 systemd 的 Linux AMD64 或 ARM64 VPS。正式 v0.3.0 使用 Schema 4，v0.4.0 使用 Schema 5。现有 TOML、Telegram 凭据、动态规则、价格历史和通知状态继续使用。安装器从现有 TOML 解析数据库路径，并保留服务停用、启用及自定义 systemd drop-in 状态。升级入口核对服务身份及标准二进制、TOML 与凭据路径。自定义 SQLite 路径须允许服务用户写入、被 systemd 沙箱允许，并能安全恢复主文件与 WAL/SHM。将自定义的沙箱路径放在 systemd drop-in，发行包会更新主 Unit。
+目标为运行 systemd 的 Linux AMD64 或 ARM64 VPS。正式 v0.4.0 使用 Schema 5，v0.5.0 升级到 Schema 6。v0.3.0 可由 Schema 4 连续迁移。现有 TOML、Telegram 凭据、动态规则、价格历史和通知状态继续使用。安装器从现有 TOML 解析数据库路径，并保留服务停用、启用及自定义 systemd drop-in 状态。升级入口核对服务身份及标准二进制、TOML 与凭据路径。自定义 SQLite 路径须允许服务用户写入、被 systemd 沙箱允许，并能安全恢复主文件与 WAL/SHM。将自定义的沙箱路径放在 systemd drop-in，发行包会更新主 Unit。
 
 ## 取得并校验发行包
 
-从 [项目正式 Release](https://github.com/eurekaevan/FormaWatch/releases) 下载目标架构的 `formawatch_0.4.0_linux_amd64.tar.gz` 或 `formawatch_0.4.0_linux_arm64.tar.gz`，并从同一发行来源取得 `checksums.txt`。进入这些文件所在的专用目录：
+从 [项目正式 Release](https://github.com/eurekaevan/FormaWatch/releases) 下载目标架构的 `formawatch_0.5.0_linux_amd64.tar.gz` 或 `formawatch_0.5.0_linux_arm64.tar.gz`，并从同一发行来源取得 `checksums.txt`。进入这些文件所在的专用目录：
 
 ```bash
 sha256sum --check --strict --ignore-missing checksums.txt
-tar -xzf formawatch_0.4.0_linux_amd64.tar.gz
+tar -xzf formawatch_0.5.0_linux_amd64.tar.gz
 ./formawatch version
 ```
 
@@ -17,8 +17,8 @@ ARM64 使用对应文件名。SHA256 用于检测下载错误和归档内容不�
 ## 预检及升级
 
 ```bash
-sudo bash deploy/install.sh preflight --archive formawatch_0.4.0_linux_amd64.tar.gz --checksums checksums.txt
-sudo bash deploy/install.sh upgrade --archive formawatch_0.4.0_linux_amd64.tar.gz --checksums checksums.txt
+sudo bash deploy/install.sh preflight --archive formawatch_0.5.0_linux_amd64.tar.gz --checksums checksums.txt
+sudo bash deploy/install.sh upgrade --archive formawatch_0.5.0_linux_amd64.tar.gz --checksums checksums.txt
 ```
 
 如果解压目录中只有一份当前架构的归档且同目录含 `checksums.txt`，检测到已有安装时也可使用 `sudo bash deploy/install.sh`。本地开发构建请以非生产配置直接运行 `go build ./cmd/formawatch` 生成的程序。正式升级入口核对归档、校验和、架构及版本，拒绝意外降级。
@@ -33,3 +33,10 @@ sudo journalctl -u formawatch.service -b -n 80 --no-pager
 ```
 
 升级失败返回非零并尝试自动回滚。发现未完成的事务时从已解压发行包运行 `sudo bash deploy/install.sh recover`。成功之后的显式回滚及故障处理见 [备份与恢复](recovery.md)。在隔离的验收环境重跑完整升级场景可使用 `tests/deploy/systemd-upgrade.sh`，它会安装及替换来宾中的 systemd 服务和应用数据。参见 [验证报告](verification.md)。
+
+
+## 启用实时加速
+
+先完成升级并确认现有监控照常运行。旧 TOML 无须改动。要启用时，在现有配置加入 `[realtime]` 和 `enabled = true`，通过 `validate` 检查后重启服务，再在 Telegram 的实时监控设置和规则详情选择混合执行。已存在的规则保持原执行方式，历史价格纪录保留。滚动低价、智能低价和离线筛选保持周期检查。
+
+升级提交前，维护门控只允许本地就绪检查。连接公开 WebSocket 或 Telegram 的操作在门控解除后开始。若实时订阅失败，`/status` 显示连接状态，原周期监控继续运行。回退时使用安装器恢复同一备份中的旧二进制、旧配置和旧 Schema，成功回退前的新版数据仍由安装器另存。 [实时监控说明](realtime.md)

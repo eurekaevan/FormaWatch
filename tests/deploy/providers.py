@@ -29,6 +29,17 @@ class Provider(BaseHTTPRequestHandler):
     def do_GET(self):
         self.record_request()
         path = urlsplit(self.path).path
+        if path == "/socket":
+            with (root / "websocket-requests").open("a", encoding="utf-8") as log:
+                if self.headers.get("Upgrade", "").lower() == "websocket" and self.headers.get("Sec-WebSocket-Protocol") == "wfm":
+                    log.write("wfm handshake\n")
+                else:
+                    log.write("invalid handshake\n")
+            self.reply(503, {})
+            return
+        if path.startswith("/v2/orders/"):
+            with (root / "order-requests").open("a", encoding="utf-8") as log:
+                log.write("orders\n")
         routes = {
             "/v2/items": [item],
             "/v2/item/rolling_guard": item,

@@ -61,6 +61,7 @@ type session struct {
 	ThresholdSource           string
 }
 type interaction struct {
+	realtimeEnabled                            *bool
 	analysisKind, analysisPeriod, analysisText string
 	analysisMedia                              []byte
 	exportFrom, exportTo, exportNext           time.Time
@@ -315,6 +316,7 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 		if err != nil {
 			return i.say(err.Error())
 		}
+		r = i.withDefaultExecution(ctx, r)
 		return i.commit(r, false, "已添加监控 "+r.ID)
 	case "list":
 		if len(args) > 1 {
@@ -473,6 +475,7 @@ func (i *interaction) action(ctx context.Context, action string) error {
 			if err := i.bot.Config.ValidateRule(r); err != nil {
 				return i.say(err.Error())
 			}
+			r = i.withDefaultExecution(ctx, r)
 			return i.commit(r, false, "已添加监控 "+r.ID)
 		}
 	case "intelligence-menu", "signal-settings", "signal-start", "signal-config", "signal-config-back", "signal-input", "signal-field", "signal-save":
@@ -592,6 +595,15 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		return i.alertDetail(ctx, n)
 	case "batch-menu", "batch-open", "batch-page", "batch-all", "batch-confirm", "batch-apply":
 		return i.batchAction(ctx, kind, arg)
+	case "realtime-settings":
+		return i.realtimeSettings(ctx)
+	case "realtime-toggle":
+		if i.bot.Realtime == nil || arg != "on" && arg != "off" {
+			return i.say("请先在 TOML 中允许实时连接。")
+		}
+		enabled := arg == "on"
+		i.realtimeEnabled = &enabled
+		return i.realtimeSettings(ctx)
 	case "pref-set":
 		field, value, _ := strings.Cut(arg, " ")
 		return i.preferenceValue(ctx, field, value)
@@ -643,6 +655,15 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 	switch op {
 	case "detail", "list":
 		return i.detail(ctx, r)
+	case "execution-hybrid", "execution-polling":
+		if !r.SupportsRealtime() {
+			return i.say("此监控使用周期采样。")
+		}
+		r.Execution = strings.TrimPrefix(op, "execution-")
+		return i.commit(r, false, "已切换执行方式 · "+r.ExecutionMode())
+	case "priority":
+		r.Priority = (r.Priority + 1) % 3
+		return i.commit(r, false, fmt.Sprintf("已更新实时任务优先级 · %d", r.Priority))
 	case "edit", "target":
 		if len(args) > 0 {
 			return i.edit(ctx, r, args)
@@ -738,7 +759,7 @@ func (i *interaction) commit(r domain.Rule, deleteRule bool, text string) error 
 	return i.view(text, "menu", []choice{button("监控列表", "cmd list"), button("主菜单", "cmd start")})
 }
 
-const editHelp = "请输入以空格分隔的 字段=值。可用字段：slug、target、interval、side、rank、platform、crossplay、status、min_quantity、cooldown、source、charges、subtype、amber_stars、cyan_stars。"
+const editHelp = "请输入以空格分隔的 字段=值。可用字段：slug、target、interval、side、rank、platform、crossplay、status、min_quantity、cooldown、source、charges、subtype、amber_stars、cyan_stars、execution、priority。"
 
 func (i *interaction) edit(ctx context.Context, r domain.Rule, args []string) error {
 	candidate, err := i.patch(ctx, r, args)
@@ -789,6 +810,10 @@ func applyFields(r *domain.Rule, args []string) error {
 			r.Target, err = strconv.Atoi(value)
 		case "min_quantity":
 			r.MinQuantity, err = strconv.Atoi(value)
+		case "execution":
+			r.Execution = value
+		case "priority":
+			r.Priority, err = strconv.Atoi(value)
 		case "per_trade":
 			r.PerTrade, err = strconv.Atoi(value)
 		case "window_days":
@@ -890,5 +915,6 @@ func (i *interaction) directLow(ctx context.Context, slug string, args []string)
 	if err != nil {
 		return i.say(err.Error())
 	}
+	r = i.withDefaultExecution(ctx, r)
 	return i.commit(r, false, "已添加新低价监控 "+r.ID+"。首个有效价格将建立基准。")
 }
