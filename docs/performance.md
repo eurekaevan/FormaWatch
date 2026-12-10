@@ -62,4 +62,4 @@ bash tests/perf/soak.sh mixed 24h dist/soak-24h
 
 短跑与基准对照应顺序执行。进程向私有目录持续写入 `test.log`。结束时生成 `summary.json` 和 `goroutine.pprof`，并在关闭任务后检查 SQLite 完整性。运行期间采样包含 cgroup 真正限额、RSS、堆、GC、文件描述符、数据库和 WAL、调度、通知及处理延迟。进程同时包含环回 WebSocket fixture，HTTP 走进程内测试传输。重型分析调用实际历史查询、回放、图表、评分和账本计算，Telegram worker 隔离由独立的饱和、取消及 Panic 回归覆盖。
 
-v0.7.0 发布门禁读取 `docs/v0.7.0-soak.json`。持续运行结束后先审核趋势、错误和队列，再使用 `bash tests/perf/verify-soak.sh PATH_TO_SUMMARY` 检查门禁。校验要求本次工作源码指纹一致、真实经过至少 24 小时、符合资源限制且已实际经过确认和投递等路径。72 小时增强验收使用相同命令和 `72h` 时长。
+持续运行结束后先审核趋势、错误和队列，如需按资源和负载口径校验报告，可使用 `bash tests/perf/verify-soak.sh PATH_TO_SUMMARY`。校验要求本次工作源码指纹一致、真实经过至少 24 小时、符合资源限制且已实际经过确认和投递等路径。72 小时增强验收使用相同命令和 `72h` 时长。
