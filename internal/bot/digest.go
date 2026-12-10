@@ -31,7 +31,8 @@ func digestPeriod(p storage.DigestPreference, now time.Time) (string, time.Time)
 		}
 		elapsed := minute - p.Minute - offset*24*60
 		if elapsed >= 0 && elapsed < 120 {
-			return p.Cadence + "/" + day.Format(time.DateOnly), day.AddDate(0, 0, -days)
+			scheduled := time.Date(day.Year(), day.Month(), day.Day(), p.Minute/60, p.Minute%60, 0, 0, zone)
+			return p.Cadence + "/" + day.Format(time.DateOnly), scheduled.AddDate(0, 0, -days)
 		}
 	}
 	return "", time.Time{}
@@ -47,7 +48,7 @@ func (i *interaction) digestAction(ctx context.Context, kind, arg string) error 
 		p.Enabled = !p.Enabled
 		i.digest = &p
 	case "digest-config":
-		return i.view("发送 频率 时间 时区 商品池。\n例如 daily 19:30 Asia/Taipei favorite。\n频率 daily 或 weekly（周一），商品池 favorite、active、holdings 或 custom/池名称。", "digest-config", []choice{button("取消", "digest")})
+		return i.view("📰 <b>配置市场简报</b>\n<i>发送：频率 时间 时区 商品池</i>\n<blockquote>示例：<code>daily 19:30 Asia/Taipei favorite</code>\n频率：<code>daily</code> 或 <code>weekly</code>（周一）\n商品池：<code>favorite</code> / <code>active</code> / <code>holdings</code> / <code>custom/池名称</code></blockquote>", "digest-config", []choice{button("✖ 取消", "digest")})
 	case "digest-run":
 		i.analysisKind = "digest"
 		if i.bot.quotes == nil {
@@ -60,12 +61,15 @@ func (i *interaction) digestAction(ctx context.Context, kind, arg string) error 
 }
 
 func (i *interaction) digestSettings(p storage.DigestPreference) error {
-	state, toggle := "已关闭", "启用"
+	icon, state, toggle := "⏸", "已关闭", "▶ 启用"
 	if p.Enabled {
-		state, toggle = "已启用", "暂停"
+		icon, state, toggle = "🟢", "已启用", "⏸ 暂停"
 	}
-	return i.view(fmt.Sprintf("市场简报 · %s\n%s · %02d:%02d · %s · %s\n简报只读取所选商品池的本地数据。", state, p.Cadence, p.Minute/60, p.Minute%60, p.Zone, p.Pool), "digest",
-		[]choice{button(toggle, "digest-toggle"), button("修改时间和商品池", "digest-config"), button("立即查看", "digest-run")}, []choice{button("市场机会", "screener"), button("主菜单", "cmd start")})
+	text := fmt.Sprintf("📰 <b>市场简报</b> · %s <code>%s</code>\n<blockquote>频率 <code>%s</code> · 时间 <code>%02d:%02d</code>\n时区 <code>%s</code> · 商品池 <code>%s</code></blockquote>\n\n<i>简报只读取所选商品池的本地数据。</i>",
+		icon, state, esc(p.Cadence), p.Minute/60, p.Minute%60, esc(p.Zone), esc(p.Pool))
+	return i.view(text, "digest",
+		[]choice{button(toggle, "digest-toggle"), button("✏️ 修改时间和商品池", "digest-config"), button("▶ 立即查看", "digest-run")},
+		[]choice{button("🔥 市场机会", "screener"), button("🏠 主菜单", "cmd start")})
 }
 
 func (i *interaction) digestConfig(ctx context.Context, text string) error {
@@ -119,8 +123,10 @@ func (i *interaction) loadDigest(ctx context.Context) {
 func (i *interaction) renderDigest(notice string) error {
 	if notice == "" {
 		notice = i.analysisText
+	} else {
+		notice = "📰 <b>市场简报</b>\n\n⏳ <i>" + esc(notice) + "</i>"
 	}
-	return i.view(notice, "digest-result", []choice{button("简报设置", "digest"), button("市场机会", "screener")})
+	return i.view(notice, "digest-result", []choice{button("⚙️ 简报设置", "digest"), button("🔥 市场机会", "screener")})
 }
 
 func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference, from time.Time) (string, error) {
@@ -128,18 +134,18 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 	if err != nil {
 		return "", err
 	}
-	text := fmt.Sprintf("FormaWatch · 市场简报\n商品池 %s · %d 个变体\n统计自 %s", p.Pool, len(rules), from.UTC().Format(time.RFC3339))
+	text := fmt.Sprintf("📰 <b>FormaWatch · 市场简报</b>\n<i>商品池 %s · %d 个变体 · 统计自 %s</i>", esc(p.Pool), len(rules), from.UTC().Format(time.RFC3339))
 	for _, side := range []string{"sell", "buy"} {
 		rows, err := i.localScreen(ctx, rules, side, screenFilter{Sort: "score"}, i.now)
 		if err != nil {
 			return "", err
 		}
-		label := "买入机会"
+		label := "🟢 买入机会"
 		if side == "buy" {
-			label = "出售机会"
+			label = "🔵 出售机会"
 		}
 		var high, stale, unscored int
-		text += "\n" + label
+		var lines []string
 		for _, r := range rows {
 			o := r.Score
 			if !o.Fresh || o.Price <= 0 {
@@ -150,25 +156,25 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 				continue
 			}
 			if *o.Score >= 70 && high < 3 {
-				text += fmt.Sprintf("\n%s · %d p/笔 · %.0f/100 · %s", r.Rule.Slug, o.Price, *o.Score, o.QuoteAt.UTC().Format("01-02 15:04Z"))
+				lines = append(lines, fmt.Sprintf("• <b>%s</b> · <code>%d p/笔</code> · <b>%.0f/100</b> · %s", esc(r.Rule.Slug), o.Price, *o.Score, o.QuoteAt.UTC().Format("01-02 15:04Z")))
 				high++
 			}
 		}
 		if high == 0 {
-			text += " · 暂无完整高分结果"
+			lines = append(lines, "<i>暂无完整高分结果</i>")
 		}
-		text += fmt.Sprintf("\n缺少新鲜报价 %d · 无完整评分 %d", stale, unscored)
+		lines = append(lines, fmt.Sprintf("<i>缺少新鲜报价 %d · 无完整评分 %d</i>", stale, unscored))
+		text += "\n\n<b>" + label + "</b>\n<blockquote>" + strings.Join(lines, "\n") + "</blockquote>"
 		if side == "sell" {
 			slices.SortFunc(rows, func(a, b screenRow) int { return screenCompare(a, b, "change") })
-			var changed int
+			var changeLines []string
 			for _, row := range rows {
-				if row.Change != nil && changed < 3 && row.Score.Fresh {
-					if changed == 0 {
-						text += "\n近期卖价变化（约 24h）"
-					}
-					text += fmt.Sprintf("\n%s · %+.1f%%", row.Rule.Slug, 100**row.Change)
-					changed++
+				if row.Change != nil && len(changeLines) < 3 && row.Score.Fresh {
+					changeLines = append(changeLines, fmt.Sprintf("• <b>%s</b> · <code>%+.1f%%</code> · %s", esc(row.Rule.Slug), 100**row.Change, row.Score.QuoteAt.UTC().Format("01-02 15:04Z")))
 				}
+			}
+			if len(changeLines) > 0 {
+				text += "\n\n<b>⚡ 近期卖价变化（约 24h）</b>\n<blockquote>" + strings.Join(changeLines, "\n") + "</blockquote>"
 			}
 		}
 	}
@@ -193,12 +199,12 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 			pnl += *r.PnL
 		}
 	}
-	text += fmt.Sprintf("\n实际出售 %d p · 已实现收益 %+d p · 未知成本出售 %d 笔", sales, pnl, unknown)
 	health, err := i.bot.Store.Health(ctx)
 	if err != nil {
 		return "", err
 	}
-	text += fmt.Sprintf("\n监控运行中 %d · 暂停 %d", health.Active, health.Paused)
+	text += fmt.Sprintf("\n\n<b>📒 账本与监控</b>\n<blockquote>实际出售 <code>%d p</code> · 已实现收益 <b>%+d p</b> · 未知成本出售 <code>%d</code> 笔\n监控运行中 <code>%d</code> · 暂停 <code>%d</code></blockquote>",
+		sales, pnl, unknown, health.Active, health.Paused)
 	return fitMessage(text), nil
 }
 

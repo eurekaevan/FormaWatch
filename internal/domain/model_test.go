@@ -49,12 +49,18 @@ func TestNotification(t *testing.T) {
 	r := Rule{Side: "sell", Target: 15}
 	o := Order{Side: "sell", Platinum: 12, Quantity: 4, PerTrade: 2, Rank: &rank, User: User{Name: "Trader", Status: "ingame"}}
 	text := Notification(Item{Slug: "rolling_guard", Name: "翻滚防护"}, r, o, collected)
-	for _, want := range []string{"翻滚防护", "12 p", "15 p", "-3 p", "Trader（ingame）", "库存：4", "每笔 2 件",
-		"Rank：0", "https://warframe.market/items/rolling_guard", "/w Trader Hi! I'd like to buy 2x", "2026-12-07T00:00:00Z"} {
+	for _, want := range []string{"翻滚防护", "12 p", "15 p", "-3 p", "Trader（游戏内在线）", "<b>库存</b>：4", "每笔 2 件",
+		"<b>Mod Rank</b>：0", "https://warframe.market/items/rolling_guard", "/w Trader Hi! I'd like to buy 2x", "2026-12-07T00:00:00Z"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in %q", want, text)
 		}
 	}
+	o.User.Name = "<Seller>"
+	escaped := Notification(Item{Slug: "rolling_guard", Name: "A & B"}, r, o, collected)
+	if strings.Contains(escaped, "<Seller>") || !strings.Contains(escaped, "&lt;Seller&gt;") || !strings.Contains(escaped, "A &amp; B") {
+		t.Errorf("notification did not escape HTML: %q", escaped)
+	}
+	o.User.Name = "Trader"
 	o.Rank, o.Side = nil, "buy"
 	text = Notification(Item{Slug: "torid", Name: "Torid"}, r, o, collected)
 	if strings.Contains(text, "Mod Rank") || !strings.Contains(text, "I'd like to sell") {

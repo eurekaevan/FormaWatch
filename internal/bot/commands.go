@@ -106,9 +106,10 @@ type interaction struct {
 }
 
 func (i *interaction) say(text string) error {
-	i.result.Text = fitMessage(text)
+	banner := "💬 " + telegram.Italic(text)
+	i.result.Text = fitMessage(banner)
 	if i.session.LastText != "" {
-		i.result.Text = fitMessage(text + "\n\n" + i.session.LastText)
+		i.result.Text = fitMessage(banner + "\n\n" + i.session.LastText)
 		i.result.Keys = i.session.LastKeys
 	}
 	return nil
@@ -154,7 +155,7 @@ type choice struct {
 func button(label, action string) choice { return choice{label: label, action: action} }
 func link(label, url string) choice      { return choice{label: label, url: url} }
 func backCancel(step string) []choice {
-	return []choice{button("上一步", step), button("取消", "cmd cancel")}
+	return []choice{button("⬅ 上一步", step), button("✖ 取消", "cmd cancel")}
 }
 
 func (i *interaction) input(ctx context.Context, text string) error {
@@ -291,7 +292,7 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 		i.clear()
 		return i.menu(ctx)
 	case "help":
-		return i.view(help, "menu", []choice{button("主菜单", "cmd start")})
+		return i.view(help, "menu", []choice{button("🏠 主菜单", "cmd start")})
 	case "search", "price", "watch":
 		if len(args) == 0 {
 			i.clear()
@@ -378,7 +379,7 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			return i.say(err.Error())
 		}
 		r = i.withDefaultExecution(ctx, r)
-		return i.commit(r, false, "已添加监控 "+r.ID)
+		return i.commit(r, false, "✅ <b>已添加监控</b> <code>"+esc(r.ID)+"</code>")
 	case "list":
 		if len(args) > 1 {
 			return i.say("用法 /list [规则 ID]")
@@ -423,21 +424,27 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 	}
 }
 
-const help = `/search 关键词 · 支持中英文与 slug
-/price slug [rank] · 查询即时挂牌价
-/watch slug buy|sell 目标价 [rank] [字段=值 …]
-/watch slug new_low [rank] [字段=值 …] · 盯新低价
-商品详情 → 智能监控 · 滚动低价、智能低价、历史新高
-商品详情 → 市场分析 · 趋势、历史、深度、图表、CSV
-/list [规则 ID] · 监控列表或规则详情
-/edit 规则ID 字段=值 …
-/pause 规则ID · /resume 规则ID · /unwatch 规则ID
-/history 规则ID [24h|7d|30d|90d] · 挂牌价快照
-/status · 运行状态
-/settings [locale zh-hans|en | refresh] · 设置与目录刷新
-/trade · 持仓、实际交易与导出
-/cancel · 取消当前操作
-可输入 /start 使用菜单。`
+const help = `📖 <b>FormaWatch 命令指南</b>
+
+<b>🔍 行情与搜索</b>
+<blockquote><code>/search 关键词</code> · 中英文与 slug 搜索
+<code>/price slug [rank]</code> · 查询即时挂牌价
+商品详情 → 智能监控（滚动低价 / 智能低价 / 历史新高）
+商品详情 → 市场分析（趋势 / 历史 / 深度 / 图表 / CSV）</blockquote>
+
+<b>🔔 监控管理</b>
+<blockquote><code>/watch slug buy|sell 目标价 [rank] [字段=值]</code>
+<code>/watch slug new_low [rank] [字段=值]</code> · 盯新低价
+<code>/list [规则 ID]</code> · 监控列表或规则详情
+<code>/edit 规则ID 字段=值 …</code> · 修改规则
+<code>/pause</code> · <code>/resume</code> · <code>/unwatch</code> 规则ID
+<code>/history 规则ID [24h|7d|30d|90d]</code> · 挂牌价快照</blockquote>
+
+<b>📒 交易与系统</b>
+<blockquote><code>/trade</code> · 持仓估值、真实交易与导出
+<code>/status</code> · 运行状态与诊断
+<code>/settings [locale zh-hans|en | refresh]</code> · 偏好与目录刷新
+<code>/cancel</code> · 取消当前操作 · <code>/start</code> · 返回主菜单</blockquote>`
 
 func (i *interaction) callback(ctx context.Context, data string) error {
 	parts := strings.Split(data, ":")
@@ -508,6 +515,8 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		return i.screenAction(ctx, kind, arg)
 	case "ledger", "ledger-input", "ledger-confirm", "ledger-detail", "ledger-edit", "ledger-void", "ledger-positions", "ledger-journal", "ledger-export", "ledger-position", "ledger-item", "ledger-stats", "ledger-refresh":
 		return i.tradeAction(ctx, kind, arg)
+	case "ops":
+		return i.operationalPage(ctx, arg)
 	case "cmd":
 		return i.command(ctx, arg, nil)
 	case "search-input":
@@ -564,14 +573,14 @@ func (i *interaction) action(ctx context.Context, action string) error {
 				return i.say(err.Error())
 			}
 			r = i.withDefaultExecution(ctx, r)
-			return i.commit(r, false, "已添加监控 "+r.ID)
+			return i.commit(r, false, "✅ <b>已添加监控</b> <code>"+esc(r.ID)+"</code>")
 		}
 	case "intelligence-menu", "signal-settings", "signal-start", "signal-config", "signal-config-back", "signal-input", "signal-field", "signal-save":
 		return i.signalAction(ctx, kind, arg)
 	case "replay-menu", "replay-options", "replay-mode", "replay-period", "replay-source", "replay-edit", "replay-run", "replay-apply", "replay-apply-confirm":
 		return i.replayAction(ctx, kind, arg)
 	case "replay-cancel":
-		return i.view("已取消分析。", "replay-menu", []choice{button("策略回测", "replay-options")}, i.replayBack())
+		return i.view("✖ <b>已取消分析</b>", "replay-menu", []choice{button("🧪 策略回测", "replay-options")}, i.replayBack())
 	case "analysis-orders":
 		source, n, _ := strings.Cut(arg, " ")
 		page, _ := parseInt(n)
@@ -640,14 +649,14 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		r.Revision = i.session.Revision
 		if i.session.Step == kind && r.Revision > 0 {
 			reset := kind == "confirm-low-reset"
-			text := "已更新监控。"
+			text := "✅ <b>已更新监控</b>"
 			if r.WatchMode() == domain.NewLow || r.WatchMode().Intelligent() {
-				text += "下一次有效采样将重新建立价格基准。"
+				text += "\n<i>下一次有效采样将重新建立价格基准。</i>"
 			}
 			if reset {
-				text = "已重置最低纪录。下一次有效采样将建立新基准。"
+				text = "🔄 <b>已重置最低纪录</b>\n<i>下一次有效采样将建立新基准。</i>"
 				if r.WatchMode() == domain.NewHigh {
-					text = "已重置最高纪录。下一次有效买价将建立新基准。"
+					text = "🔄 <b>已重置最高纪录</b>\n<i>下一次有效买价将建立新基准。</i>"
 				}
 			}
 			err := i.commit(r, false, text)
@@ -658,7 +667,7 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		r := i.session.Draft
 		r.Revision = i.session.Revision
 		if i.session.Step == "confirm-delete" && r.Revision > 0 {
-			return i.commit(r, true, "已删除监控 "+r.ID)
+			return i.commit(r, true, "🗑 <b>已删除监控</b> <code>"+esc(r.ID)+"</code>")
 		}
 	case "period":
 		r := i.session.Draft
@@ -679,9 +688,14 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		i.session.Filter = arg
 		return i.dashboard(ctx, 0)
 	case "watch-sort-menu":
-		return i.view("排序监控", "watch-sort", []choice{button("最近预警", "watch-sort warning"), button("最近创建", "watch-sort created"),
-			button("当前价格", "watch-sort price")}, []choice{button("纪录跌幅", "watch-sort drop"), button("运行状态", "watch-sort state"),
-			button("返回", "watch-page "+strconv.Itoa(i.session.ListPage))})
+		s := i.session.Sort
+		return i.view("↕️ <b>选择监控排序方式</b>", "watch-sort",
+			[]choice{button(markSelected(s == "" || s == "warning", "最近预警"), "watch-sort warning"),
+				button(markSelected(s == "created", "最近创建"), "watch-sort created"),
+				button(markSelected(s == "price", "当前价格"), "watch-sort price")},
+			[]choice{button(markSelected(s == "drop", "纪录跌幅"), "watch-sort drop"),
+				button(markSelected(s == "state", "运行状态"), "watch-sort state"),
+				button("⬅ 返回", "watch-page "+strconv.Itoa(i.session.ListPage))})
 	case "watch-sort":
 		i.session.Sort = arg
 		return i.dashboard(ctx, 0)
@@ -708,11 +722,12 @@ func (i *interaction) action(ctx context.Context, action string) error {
 		i.session.FilterDraft = arg
 		name := map[string]string{"zone": "时区（例如 Asia/Taipei）", "watch/interval": "监控周期（例如 60s）", "watch/cooldown": "通知冷却（例如 5m）",
 			"watch/platform": "默认平台", "quote/platform": "报价平台", "watch/min_quantity": "监控最低库存", "quote/min_quantity": "报价最低库存"}[arg]
-		return i.view("请输入"+name+"。", "pref-input", backCancel("cmd settings"))
+		return i.view("✏️ <b>修改偏好</b>\n请输入"+esc(name)+"。", "pref-input", backCancel("cmd settings"))
 	case "pref-group":
 		return i.preferenceGroup(ctx, arg)
 	case "pref-confirm":
-		return i.view("恢复系统默认偏好？现有监控的设置将保留。", "pref-confirm", []choice{button("确认恢复", "pref-restore"), button("返回", "cmd settings")})
+		return i.view("⚠️ <b>恢复系统默认偏好？</b>\n<i>现有监控规则的设置将保留不受影响。</i>", "pref-confirm",
+			[]choice{button("✅ 确认恢复", "pref-restore"), button("⬅ 返回", "cmd settings")})
 	case "pref-restore":
 		return i.preferenceValue(ctx, "restore", "")
 	case "locale":
@@ -773,18 +788,18 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			return i.say("此监控使用周期采样。")
 		}
 		r.Execution = strings.TrimPrefix(op, "execution-")
-		return i.commit(r, false, "已切换执行方式 · "+r.ExecutionMode())
+		return i.commit(r, false, "⚡ <b>已切换执行方式</b> · <code>"+esc(r.ExecutionMode())+"</code>")
 	case "priority":
 		r.Priority = (r.Priority + 1) % 3
-		return i.commit(r, false, fmt.Sprintf("已更新实时任务优先级 · %d", r.Priority))
+		return i.commit(r, false, fmt.Sprintf("⚡ <b>已更新实时任务优先级</b> · <code>%d</code>", r.Priority))
 	case "edit", "target":
 		if len(args) > 0 {
 			return i.edit(ctx, r, args)
 		}
 		i.session.Mode, i.session.Draft, i.session.Revision = op, r, r.Revision
-		text := editHelp
+		text := "✏️ <b>修改监控规则</b>\n<blockquote>" + esc(editHelp) + "</blockquote>"
 		if r.WatchMode().Intelligent() {
-			text += "\n" + signalHelp
+			text += "\n<blockquote>" + esc(signalHelp) + "</blockquote>"
 		}
 		if op == "target" {
 			if r.WatchMode() == domain.NewLow {
@@ -793,27 +808,29 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 			if r.WatchMode().Intelligent() {
 				return i.say("该智能监控模式自动跟踪市场基准，不支持固定目标价。")
 			}
-			text = "请输入新的目标价格（白金）。"
+			text = "🎯 <b>修改目标价格</b>\n<i>请输入新的目标价格（白金，1–900000）。</i>"
 		}
 		return i.view(text, "edit-input", backCancel("pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail"))
 	case "reset-high":
 		if r.WatchMode() != domain.NewHigh {
 			return i.say("此操作适用于历史新高监控。")
 		}
-		return i.lowConfirmation(r, "confirm-low-reset", "确定重置最高纪录？下一次有效买价将作为新基准，已有价格事件保留。")
+		return i.lowConfirmation(r, "confirm-low-reset", "🔄 <b>确定重置最高纪录？</b>\n<i>下一次有效买价将作为新基准，已有价格事件保留。</i>")
 	case "reset-low":
 		if r.WatchMode() != domain.NewLow {
 			return i.say("此操作适用于新低价监控。")
 		}
-		return i.lowConfirmation(r, "confirm-low-reset", "确定重置最低纪录？下一次有效采样将作为新基准，已有挂牌快照保留。")
+		return i.lowConfirmation(r, "confirm-low-reset", "🔄 <b>确定重置最低纪录？</b>\n<i>下一次有效采样将作为新基准，已有挂牌快照保留。</i>")
 	case "pause", "resume", "reactivate":
 		return i.changeLifecycle(ctx, r, op)
 	case "complete":
 		if r.Lifecycle() == "completed" {
 			return i.detail(ctx, r)
 		}
-		return i.view("如何完成此监控？", "complete-choice", []choice{ruleChoice(r, "仅完成监控", "complete-only")},
-			[]choice{ruleChoice(r, "记录实际交易并完成", "trade")}, []choice{ruleChoice(r, "记录成交并继续监控", "trade-only"), ruleChoice(r, "返回监控", "detail")})
+		return i.view("✅ <b>完成此监控</b>\n<i>请选择是否同步录入真实交易账本。</i>", "complete-choice",
+			[]choice{ruleChoice(r, "📒 记录实际交易并完成", "trade")},
+			[]choice{ruleChoice(r, "✅ 仅完成监控", "complete-only"), ruleChoice(r, "📝 记录成交并继续监控", "trade-only")},
+			[]choice{ruleChoice(r, "⬅ 返回监控", "detail")})
 	case "complete-only":
 		return i.complete(ctx, r, nil)
 	case "trade", "trade-only":
@@ -823,12 +840,12 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		}
 		return i.startTrade(ctx, r, kind, op == "trade")
 	case "technical":
-		return i.view(fmt.Sprintf("高级详情\n规则 %s · 修订 %d\n%s",
-			r.ID, r.Revision, ruleSummary(r)), "technical", []choice{ruleChoice(r, "返回", "detail")})
+		return i.view(fmt.Sprintf("🛠 <b>高级详情</b>\n<blockquote>规则 <code>%s</code> · 修订 <code>%d</code>\n%s</blockquote>",
+			esc(r.ID), r.Revision, ruleSummary(r)), "technical", []choice{ruleChoice(r, "⬅ 返回", "detail")})
 	case "unwatch":
 		i.session.Draft, i.session.Revision = r, r.Revision
-		return i.view("确定删除监控 "+r.ID+"？已有挂牌快照会继续按保留周期存储。", "confirm-delete",
-			[]choice{button("确认删除", "delete"), button("取消", "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail")})
+		return i.view("🗑 <b>确定删除监控 <code>"+esc(r.ID)+"</code>？</b>\n<i>已有挂牌快照会继续按保留周期存储。</i>", "confirm-delete",
+			[]choice{button("🗑 确认删除", "delete"), button("✖ 取消", "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail")})
 	case "price":
 		if i.session.Step == "alert-detail" {
 			i.session.ItemReturn = i.session.Return
@@ -889,7 +906,7 @@ func ruleButton(a string) (string, int64, string) {
 func (i *interaction) commit(r domain.Rule, deleteRule bool, text string) error {
 	i.clear()
 	i.change = &storage.RuleChange{Rule: r, Delete: deleteRule, Limit: i.bot.Config.Telegram.MaxRules}
-	return i.view(text, "menu", []choice{button("监控列表", "cmd list"), button("主菜单", "cmd start")})
+	return i.view(text, "menu", []choice{button("📋 监控列表", "cmd list"), button("🏠 主菜单", "cmd start")})
 }
 
 const editHelp = "请输入以空格分隔的 字段=值。可用字段：slug、target、interval、side、rank、platform、crossplay、status、min_quantity、cooldown、source、charges、subtype、amber_stars、cyan_stars、execution、priority。"
@@ -900,13 +917,13 @@ func (i *interaction) edit(ctx context.Context, r domain.Rule, args []string) er
 		return i.say(err.Error())
 	}
 	if !candidate.ComparableTo(r) {
-		notice := "更改会影响价格的可比性。确认应用新交易条件？"
+		notice := "⚠️ <b>确认应用新交易条件？</b>\n<i>更改会影响价格的可比性。</i>"
 		if candidate.ResetsLowComparedTo(r) || candidate.WatchMode().Intelligent() || r.WatchMode().Intelligent() {
-			notice = "更改会影响价格的可比性。确认后，下一次有效采样将重新建立价格基准。"
+			notice = "⚠️ <b>确认应用新交易条件？</b>\n<i>更改会影响价格的可比性。确认后，下一次有效采样将重新建立价格基准。</i>"
 		}
 		return i.lowConfirmation(candidate, "confirm-low-edit", notice)
 	}
-	return i.commit(candidate, false, "已更新 "+r.ID)
+	return i.commit(candidate, false, "✅ <b>已更新监控</b> <code>"+esc(r.ID)+"</code>")
 }
 
 func (i *interaction) patch(ctx context.Context, r domain.Rule, args []string) (domain.Rule, error) {
@@ -1020,7 +1037,7 @@ func applyFields(r *domain.Rule, args []string) error {
 
 func (i *interaction) lowConfirmation(r domain.Rule, step, text string) error {
 	i.session.Draft, i.session.Revision = r, r.Revision
-	return i.view(text, step, []choice{button("确认", step), ruleChoice(r, "取消", "detail")})
+	return i.view(text, step, []choice{button("✅ 确认", step), ruleChoice(r, "✖ 取消", "detail")})
 }
 
 func (i *interaction) directLow(ctx context.Context, slug string, args []string) error {
@@ -1053,5 +1070,5 @@ func (i *interaction) directLow(ctx context.Context, slug string, args []string)
 		return i.say(err.Error())
 	}
 	r = i.withDefaultExecution(ctx, r)
-	return i.commit(r, false, "已添加新低价监控 "+r.ID+"。首个有效价格将建立基准。")
+	return i.commit(r, false, "✅ <b>已添加新低价监控</b> <code>"+esc(r.ID)+"</code>\n<i>首个有效价格将建立基准。</i>")
 }

@@ -9,18 +9,26 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"sync"
 	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/metrics"
 )
 
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db, reader    *sql.DB
+	path          string
+	maintenance   sync.Mutex
+	lastRetention time.Time
+	checkpoint    Checkpoint
+}
 
 func Open(ctx context.Context, path string) (*Store, error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
@@ -43,10 +51,25 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, path: path}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize SQLite: %w", err)
+	}
+	// Heavy reads use their own WAL snapshot. DEFERRED is SQLite's default
+	// here. An immediate transaction on this handle would acquire a write lock.
+	dsn.RawQuery = "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	reader, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open SQLite reader: %w", err)
+	}
+	reader.SetMaxOpenConns(1)
+	reader.SetMaxIdleConns(1)
+	s.reader = reader
+	if err := reader.PingContext(ctx); err != nil {
+		_ = s.Close()
+		return nil, fmt.Errorf("initialize SQLite reader: %w", err)
 	}
 	return s, nil
 }
@@ -69,7 +92,7 @@ func LockWriter(path string) (func(), error) {
 	return func() { _ = file.Close() }, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error { return errors.Join(s.reader.Close(), s.db.Close()) }
 
 func (s *Store) migrate(ctx context.Context) error {
 	entries, err := migrations.ReadDir("migrations")
@@ -122,7 +145,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	})
 }
 
-func (s *Store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
+func (s *Store) transaction(ctx context.Context, fn func(*sql.Tx) error) (result error) {
+	defer metrics.Time(ctx, metrics.SQLiteTransaction)()
+	defer func() { recordSQLiteLock(ctx, result) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -191,34 +216,49 @@ func (s *Store) PauseMarket(ctx context.Context, until time.Time) error {
 }
 
 func (s *Store) Prune(ctx context.Context, before, ordersBefore time.Time) error {
-	return s.transaction(ctx, func(tx *sql.Tx) error {
-		cutoff := before.UnixMilli()
-		for _, query := range []string{
-			`DELETE FROM listing_snapshots WHERE collected_at < ?`,
-			`DELETE FROM notifications WHERE updated_at < ? AND state NOT IN ('queued','sending')`,
-			`DELETE FROM price_events WHERE collected_at < ? AND NOT EXISTS
-				(SELECT 1 FROM notifications WHERE price_event_id=price_events.id)`,
-			`DELETE FROM price_samples AS p WHERE collected_at < ? AND NOT EXISTS
-				(SELECT 1 FROM price_events e JOIN notifications n ON n.price_event_id=e.id
-				WHERE e.series=p.series AND e.collected_at=p.collected_at AND n.state IN ('queued','sending'))`,
-		} {
-			if _, err := tx.ExecContext(ctx, query, cutoff); err != nil {
+	cutoff := before.UnixMilli()
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{`DELETE FROM listing_snapshots WHERE id IN (SELECT id FROM listing_snapshots
+			WHERE collected_at < ? ORDER BY collected_at LIMIT 1000)`, []any{cutoff}},
+		{`DELETE FROM notifications WHERE id IN (SELECT id FROM notifications
+			WHERE updated_at < ? AND state NOT IN ('queued','sending') ORDER BY updated_at LIMIT 1000)`, []any{cutoff}},
+		{`DELETE FROM price_events WHERE id IN (SELECT id FROM price_events WHERE collected_at < ? AND NOT EXISTS
+			(SELECT 1 FROM notifications WHERE price_event_id=price_events.id) ORDER BY collected_at LIMIT 1000)`, []any{cutoff}},
+		{`DELETE FROM price_samples WHERE (series,collected_at) IN (SELECT p.series,p.collected_at FROM price_samples p
+			WHERE p.collected_at < ? AND NOT EXISTS (SELECT 1 FROM price_events e JOIN notifications n ON n.price_event_id=e.id
+			WHERE e.series=p.series AND e.collected_at=p.collected_at AND n.state IN ('queued','sending'))
+			ORDER BY p.collected_at LIMIT 1000)`, []any{cutoff}},
+		{`DELETE FROM low_price_events WHERE id IN (SELECT id FROM low_price_events WHERE collected_at < ? AND NOT EXISTS
+			(SELECT 1 FROM notifications WHERE low_event_id=low_price_events.id) ORDER BY collected_at LIMIT 1000)`, []any{clampedNano(before)}},
+		{`DELETE FROM order_state WHERE (rule_id,order_id) IN (SELECT rule_id,order_id FROM order_state
+			WHERE (rule_id IN (SELECT id FROM rules WHERE removed=1) OR (last_seen < ? AND last_attempt < ?)) AND NOT EXISTS
+			(SELECT 1 FROM notifications n WHERE n.state IN ('queued','sending') AND n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id)
+			LIMIT 1000)`, []any{ordersBefore.UnixMilli(), ordersBefore.UnixMilli()}},
+	}
+	for _, statement := range statements {
+		for {
+			result, err := s.db.ExecContext(ctx, statement.query, statement.args...)
+			if err != nil {
+				recordSQLiteLock(ctx, err)
 				return err
 			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n < 1000 {
+				break
+			}
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM low_price_events WHERE collected_at < ? AND NOT EXISTS
-			(SELECT 1 FROM notifications WHERE low_event_id=low_price_events.id)`, before.UnixNano()); err != nil {
-			return err
-		}
+	}
+	return s.transaction(ctx, func(tx *sql.Tx) error {
 		for _, table := range []string{"low_watch_state", "strategy_state", "task_state", "rule_observations"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE rule_id IN (SELECT id FROM rules WHERE removed=1)`); err != nil {
 				return err
 			}
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM order_state WHERE (rule_id IN (SELECT id FROM rules WHERE removed=1) OR (last_seen < ? AND last_attempt < ?)) AND NOT EXISTS
-			(SELECT 1 FROM notifications n WHERE n.state IN ('queued','sending') AND n.rule_id=order_state.rule_id AND n.order_id=order_state.order_id)`,
-			ordersBefore.UnixMilli(), ordersBefore.UnixMilli()); err != nil {
-			return err
 		}
 		return nil
 	})

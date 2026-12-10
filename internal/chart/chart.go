@@ -190,7 +190,10 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 	if err := encoder.Encode(&output, canvas); err != nil {
 		return nil, err
 	}
-	return output.Bytes(), ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
 }
 
 func rollingPrices(ctx context.Context, points []domain.PricePoint) ([]domain.Distribution, error) {

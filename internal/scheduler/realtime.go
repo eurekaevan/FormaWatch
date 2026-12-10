@@ -15,6 +15,7 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
 	"formawatch/internal/market/ws"
+	"formawatch/internal/metrics"
 	"formawatch/internal/storage"
 )
 
@@ -87,7 +88,10 @@ func NewRealtime(socket *ws.Client, store *storage.Store, settings config.Realti
 }
 
 func (rt *Realtime) Run(ctx context.Context) {
-	rt.Socket.Run(ctx, rt.ingest, rt.pause)
+	rt.Socket.Run(ctx, func(event ws.Event) {
+		defer metrics.Time(ctx, metrics.EventMatch)()
+		rt.ingest(event)
+	}, rt.pause)
 }
 
 func (rt *Realtime) Stats() RealtimeStats {
@@ -368,6 +372,14 @@ func (rt *Realtime) enqueueOrder(rule domain.Rule, received time.Time, id string
 	query := rule.Query()
 	batch := rt.pending[query]
 	if batch == nil {
+		if len(rt.pending) >= rt.settings.QueueCapacity {
+			for q, candidate := range rt.pending {
+				if !received.Before(candidate.expires) {
+					rt.stats.Expired += uint64(max(1, len(candidate.OrderIDs)))
+					delete(rt.pending, q)
+				}
+			}
+		}
 		if len(rt.pending) >= rt.settings.QueueCapacity {
 			evicted := false
 			if id != "" {

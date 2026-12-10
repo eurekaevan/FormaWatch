@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"math"
 	"time"
 
 	"formawatch/internal/domain"
@@ -36,7 +37,7 @@ func (s *Store) WatchDashboard(ctx context.Context, filter, sort, id string, off
 	  WHEN 'threshold' THEN COALESCE(json_extract(r.config,'$.Mode'),'threshold')='threshold'
 	  ELSE 1 END`
 	limit, offset = max(0, limit), max(0, offset)
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -117,7 +118,7 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 		return nil, false, nil
 	}
 	offset = max(0, offset)
-	rows, err := s.db.QueryContext(ctx, `SELECT * FROM (
+	rows, err := s.reader.QueryContext(ctx, `SELECT * FROM (
 	  SELECT e.id,'new_low' kind,e.rule_id,e.slug,COALESCE(n.text,''),COALESCE(n.state,'none'),e.new_low,e.collected_at/1000000 AS at,COALESCE(n.attempts,0)
 	  FROM low_price_events e LEFT JOIN notifications n ON n.low_event_id=e.id
 	  WHERE e.collected_at>=? AND ? IN ('all','new_low')
@@ -129,7 +130,7 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 	  SELECT e.id,e.strategy,e.rule_id,e.slug,COALESCE(n.text,e.summary),e.delivery_status,e.price,e.collected_at,COALESCE(n.attempts,0)
 	  FROM price_events e LEFT JOIN notifications n ON n.price_event_id=e.id
 	  WHERE e.collected_at>=? AND ? IN ('all','intelligent')
-	) ORDER BY at DESC,kind,id DESC LIMIT ? OFFSET ?`, since.UnixNano(), filter, since.UnixMilli(), filter, since.UnixMilli(), filter, limit+1, offset)
+	) ORDER BY at DESC,kind,id DESC LIMIT ? OFFSET ?`, clampedNano(since), filter, since.UnixMilli(), filter, since.UnixMilli(), filter, limit+1, offset)
 	if err != nil {
 		return nil, false, err
 	}
@@ -149,8 +150,23 @@ func (s *Store) Alerts(ctx context.Context, filter string, since time.Time, offs
 
 func (s *Store) PriceAlertCount(ctx context.Context, since time.Time) (int, error) {
 	var count int
-	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM low_price_events WHERE collected_at>=?)+
+	err := s.reader.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM low_price_events WHERE collected_at>=?)+
 	 (SELECT count(*) FROM notifications WHERE rule_id IS NOT NULL AND low_event_id IS NULL AND price_event_id IS NULL AND created_at>=?)+
-	 (SELECT count(*) FROM price_events WHERE collected_at>=?)`, since.UnixNano(), since.UnixMilli(), since.UnixMilli()).Scan(&count)
+	 (SELECT count(*) FROM price_events WHERE collected_at>=?)`, clampedNano(since), since.UnixMilli(), since.UnixMilli()).Scan(&count)
 	return count, err
+}
+
+var (
+	minUnixNanoTime = time.Unix(0, math.MinInt64)
+	maxUnixNanoTime = time.Unix(0, math.MaxInt64)
+)
+
+func clampedNano(t time.Time) int64 {
+	if t.Before(minUnixNanoTime) {
+		return math.MinInt64
+	}
+	if t.After(maxUnixNanoTime) {
+		return math.MaxInt64
+	}
+	return t.UnixNano()
 }

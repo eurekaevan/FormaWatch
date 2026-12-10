@@ -11,6 +11,7 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 	"formawatch/internal/storage"
 )
 
@@ -140,8 +141,7 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 				default:
 					observed, _, _, stateErr = e.Store.ObservationTimes(ctx, r.ID)
 				}
-				if stateErr != nil || observed.Before(sampleAt) ||
-					r.Interval > 0 && !observed.IsZero() && time.Since(observed) >= r.Interval {
+				if stateErr != nil || observed.Before(sampleAt) || r.Interval > 0 {
 					sample, err = e.Market.FreshSnapshot(ctx, q)
 					break
 				}
@@ -214,8 +214,13 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 		if r.WatchMode() == domain.NewLow {
 			noticeItem = lowItem
 		}
+		commitDone := metrics.Time(ctx, metrics.PriceCommit)
 		result, err := e.Store.ObserveSnapshot(ctx, r, noticeItem, sample, e.Destination, e.DryRun)
+		commitDone()
 		if err == nil {
+			if result.Queued > 0 && sample.Confirmation.IsEarly() {
+				metrics.Observe(ctx, metrics.EventToOutbox, time.Since(sample.Confirmation.Received))
+			}
 			if report != nil && result.Queued > 0 {
 				report.Queued += result.Queued
 				report.QueuedAt = time.Now()
@@ -261,7 +266,7 @@ func (e *Engine) item(ctx context.Context, q domain.Query) (domain.Item, error) 
 	if err := e.Store.SaveItem(ctx, item, q.Language, time.Now()); err != nil {
 		return domain.Item{}, fmt.Errorf("save item cache: %w", err)
 	}
-	return item, nil
+	return e.fillEnglishName(ctx, q, item), nil
 }
 
 func (e *Engine) fillEnglishName(ctx context.Context, q domain.Query, item domain.Item) domain.Item {

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"formawatch/internal/domain"
@@ -126,12 +127,12 @@ func observeStrategy(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain
 		r.ID, at, validAt, state.Current, state.Baseline, state.Anomaly, state.Count, state.Coverage.Milliseconds(), state.Sufficient); err != nil || reason == "" {
 		return err == nil, err
 	}
-	result.Event, result.Queued, result.Preview, err = recordStrategyEvent(ctx, tx, r, item, sample, best.Order, baseline, state, distribution, cutoff, reason, destination, dry)
+	result.Event, result.Queued, result.Preview, err = recordStrategyEvent(ctx, tx, r, item, sample, best.Order, baseline, state, distribution, cutoff, since, reason, destination, dry)
 	return err == nil, err
 }
 
 func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.Item, sample market.Snapshot,
-	order domain.Order, baseline float64, state StrategyState, distribution domain.Distribution, cutoff float64, reason, destination string, dry bool) (bool, int, []string, error) {
+	order domain.Order, baseline float64, state StrategyState, distribution domain.Distribution, cutoff float64, since int64, reason, destination string, dry bool) (bool, int, []string, error) {
 	collected := sample.At
 	at := collected.UnixMilli()
 	stats, err := json.Marshal(struct {
@@ -148,10 +149,10 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 	} else if destination != "" {
 		status = "queued"
 		var recent, queued int
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM price_events WHERE rule_id=? AND collected_at>?
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM price_events WHERE rule_id=? AND collected_at>? AND collected_at>=?
 			AND delivery_status IN ('queued','sending','sent','failed','uncertain')),
 			(SELECT count(*) FROM notifications WHERE state IN ('queued','sending') AND low_event_id IS NULL)`,
-			r.ID, collected.Add(-r.Cooldown).UnixMilli()).Scan(&recent, &queued); err != nil {
+			r.ID, collected.Add(-r.Cooldown).UnixMilli(), since).Scan(&recent, &queued); err != nil {
 			return false, 0, nil, err
 		}
 		switch {
@@ -168,7 +169,7 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 		whisperName = item.Name
 	}
 	if trade := domain.TradeCommand(whisperName, order); trade != "" {
-		message += "\n" + trade
+		message += "\n<code>" + strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(trade) + "</code>"
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO price_events(rule_id,rule_revision,strategy,slug,series,collected_at,price,baseline,statistics,
 		sample_count,covered_ms,reason,summary,delivery_status,observation_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,

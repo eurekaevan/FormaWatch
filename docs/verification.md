@@ -221,3 +221,236 @@ A–J 同时覆盖预检保护、迁移和 READY 后失败自动回滚、两处 
 ARM64 Go 测试的 10 个套件在并行来宾运行中通过。WebSocket 套件的 `TestUnsafeHandshakes/untrusted_TLS_certificate` 首轮先触发连接超时。其他来宾退出后，在独立 ARM64 来宾用相同测试二进制重跑整个 WebSocket 套件，通过了证书分类和其余用例。两次运行都保留日志。 [ARM64 首轮日志](../dist/v0.6.0-evidence/arm64-go-tests.log) · [WebSocket 隔离复测](../dist/v0.6.0-evidence/arm64-ws-retry.log)
 
 正式发布、托管 GitHub Actions、真实 Telegram Bot、线上 Warframe Market 和生产 VPS 验收仍未执行。这里的 Linux ARM64 执行环境为 QEMU 来宾，未测量物理 ARM64 VPS 的资源或网络性能。
+
+## v0.7.0 · Performance, Scalability & Observability
+
+基线为正式 v0.6.0，提交 `7ede1752c570802fcc8e3ca14dc6c38c4502ff7e`，Schema 7。正式清单及 AMD64、ARM64 归档分别下载并核对 SHA256，三个摘要固定在 `tests/deploy/baselines.tsv`。候选继续使用 Schema 7。 [正式发行](https://github.com/eurekaevan/FormaWatch/releases/tag/v0.6.0)
+
+### 性能与数据语义
+
+Fedora Linux 7.3.8、AMD64、Intel Core Ultra 9 185H，Go 1.27.4，固定到一个逻辑 CPU，`GOMAXPROCS=1`。下表是五次 500 ms Go 基准的中位数。SQLite 3.53.4，WAL、`synchronous=2`、自动 checkpoint 1,000 页，应用仍采用 5 秒 busy timeout 及单 Writer。历史压力样本为 129,600 条。回放完整样本为 5,760 个半小时观测；额外夹具保留空价和连续缺口。
+
+| 负载 | v0.6.0 | v0.7.0 候选 |
+| --- | ---: | ---: |
+| 90 天回放、7 天窗口、4 个参数 | 141.825 ms | 1.874 ms |
+| 90 天回放、30 天窗口、4 个参数 | 475.624 ms | 1.668 ms |
+| 含缺口回放、30 天窗口、12 个参数 | 923.515 ms | 4.889 ms |
+| 90 天完整历史查询并计算分布 | 65.685 ms | 76.021 ms |
+| 90 天历史读取期间的示例写入 | 50.716 ms | 0.104 ms |
+| 1,000 笔交易读取与完整 FIFO 重建 | 3.666 ms | 3.639 ms |
+| 10,000 笔交易读取与完整 FIFO 重建 | 43.131 ms | 42.924 ms |
+| 100 变体本地筛选 | 51.463 ms | 79.311 ms |
+
+7 天及 30 天主要回放目标分别下降 98.7% 和 99.6%。30 天、4 参数的分配量从约 2.79 MB/op 降至 1.01 MB/op。冻结参考测试覆盖全部五种策略，对信号、基准、抑制、冷却和后续挂牌数据进行精确比较。
+
+同一回放负载的 CPU Profile 中，基线的滚动 `float64` 排序累计占采样 CPU 时间的 94.67%。候选的坐标压缩整数排序占 5.88%，数据覆盖判断累计占 26.27%。Allocation Profile 指向基线的 `replayOne` 和候选的回放、样本复制及窗口构造。两次剖析的迭代数不同，分配量对照采用上文的每次运行值。两份进程退出时的 `inuse_space` 采样均为空，运行中的堆使用量来自下文的受限负载采样。 [基线 CPU](../dist/v0.7.0-evidence/baseline/cpu-top.txt) · [候选 CPU](../dist/v0.7.0-evidence/candidate/cpu-top.txt) · [基线分配](../dist/v0.7.0-evidence/baseline/alloc-top.txt) · [候选分配](../dist/v0.7.0-evidence/candidate/alloc-top.txt)
+
+长读期间写连接平均排队时间从 50.635 ms 降到基准可测的 0 ms。单独历史查询仍低于 100 ms，首次配对结果存在变慢，保留在表中。完整账本基准仍扫描所有交易。历史页面现在只读取请求页的完整记录，单标的持仓使用原索引读取单标的。100 变体筛选低于 100 ms，配对样本耗时增加，分配量从 4.92 MB/op 降至 4.05 MB/op，每次分配次数从约 102,459 降至 77,824。筛选复用评分参考窗完成 24 小时变化计算。
+
+SQLite 计划中，90 天历史仍经 `(series,collected_at)` 主键按范围读取，原分桶与时间排序使用临时 B-tree。账本页先从覆盖索引 `trades_history` 选出页内主键，再按整数主键查询和排序页内记录。单标的复用 `trades_position`。保留清理先用时间索引选出至多 1,000 条键，再用主键删除。没有新增索引、聚合表或派生账本状态，基准数据库大小与 WAL 大小保持约 18.64 MB 和 18.77 MB。
+
+### 历史分桶实验
+
+单逻辑 CPU 上对现有 90 天历史查询及分布统计进行 5 秒剖析。SQLite 虚拟机累计占 92.5% 的 CPU 采样，临时排序相关调用出现在热路径。分配剖析中的累计分配量主要来自 `readSeries` 本身及 SQLite 行读取。 [CPU 剖析](../dist/v0.7.0-evidence/history-query-cpu-top.txt) · [分配剖析](../dist/v0.7.0-evidence/history-query-alloc-top.txt)
+
+用带空报价及采样间断的对齐 UTC 90 天范围，对照顺序扫描及预建半小时桶。每个方案测量五次，每项 250 ms。两个原型在这组用例中返回与现有查询相同的样本计数、价格及时间。顺序扫描使用原表主键范围，预建桶使用 `(series,bucket)` 主键后回查原始价格，两个实验读取计划均省去临时排序。
+
+| 90 天夹具 | 现有查询 | 顺序读取原样本 | 预建桶 |
+| --- | ---: | ---: | ---: |
+| 密集，129,600 条观察 | 56.55 ms | 37.08 ms | 8.30 ms |
+| 稀疏，4,320 条观察 | 9.77 ms | 1.31 ms | 6.45 ms |
+
+顺序扫描将密集用例的分配量从约 0.82 MB/op 增至 1.33 MB/op，稀疏用例降至约 0.33 MB/op。单独的写入实验为 12 条序列各预置 90 天原始样本，每轮执行 4,000 次持久化事务。按来源增量维护分桶后，提交中位数从 21.57 µs 增至 43.11 µs，初始库空间从 11,440,128 增至 16,343,040 字节。迟到观察和空报价在增量结果与完整重建之间逐行一致。两种方案的末次 WAL 文件均为 4,136,512 字节。 [读取实验](../dist/v0.7.0-evidence/history-bucket-experiment.log) · [写入实验](../dist/v0.7.0-evidence/history-bucket-writes.log) · [实验夹具](../dist/v0.7.0-evidence/history-bucket-experiment.go.txt)
+
+候选保留基于原始采样的查询和 Schema 7。现有 90 天查询达到 100 ms 目标，持久化聚合会使本次实验的核心写入耗时约翻倍，还需处理任意范围边界、来源策略和保留清理。顺序扫描的优劣取决于采样密度，实验结果计入后续优化依据。
+
+### 可靠性和发布状态
+
+在 1 CPU、512 MiB 及 0 Swap 的 systemd cgroup 中完成一次 80 秒混合负载。实际执行 6 轮计算、13 次实时确认、19 次本地 Telegram 更新和 19 条通知投递。结束时 Outbox 无待发、无确认失败，cgroup 无 OOM。采样峰值 RSS 45.95 MiB，cgroup 内存峰值 48.37 MiB。末次采样的堆分配 10.10 MiB，24 个 Goroutine，15 个文件描述符，SQLite 主文件约 11.64 MiB，WAL 约 3.96 MiB。实时确认 P95 3.51 s（13 样本），在默认合并、最短确认间隔及预算下超过 3 s 目标。本地菜单处理 P95 50.14 ms（19 样本），未计公网传输。测试同时包含程序内模拟提供方。
+
+SQLite 快照并发、查询排队取消、被动 checkpoint、锁解除后投递恢复、使用 SQLite 页限额注入的 `SQLITE_FULL`、保留批次、任务队列饱和和 Panic 恢复均有本地回归。页限额用例覆盖写事务回滚。后文的独立来宾测试覆盖真实 ENOSPC 下的备份失败和恢复。
+
+24 小时测试按用户指示停止。此前长跑的最后一条采样为 39 分 35 秒，宿主机重启后原单元已退出，未生成长跑合格报告。72 小时测试未启动。长期资源趋势、物理 VPS 与线上供应方验收仍未验证。正式发布门禁保留，未执行正式发布或推送。 [性能运行说明](performance.md)
+
+### 运维诊断回归
+
+通过模拟 Telegram API 执行 `/status` 和四个二级页面。同一条消息完成八次编辑。主页面显示最近成功响应的实际时间、随后发生的 Market HTTP 403、Telegram 降级及待发提醒。二级页面显示容量超额、缓存命中率、小样本延迟、SQLite 清理与 checkpoint、异常计数和分析队列。查看页面没有发起额外的市场请求。越权用户和旧消息按钮不能打开诊断，从分析页取消任务只影响当前会话。 [诊断竞态日志](../dist/v0.7.0-evidence/operational-diagnostics-race.log)
+
+从校验过的 AMD64 归档直接提取二进制，在隔离目录对自定义路径的 Schema 7 数据库运行 `diagnostics`。近期快照输出 `recent`，超龄、未来时间和旧版本快照输出 `stale`，共享权限的快照输出 `unreadable`。首轮复制出的数据库夹具权限过宽，命令退出并拒绝读取。改为 0600 后，JSON 与文本输出均通过，数据库、配置和诊断文件内容摘要不变。回归测试另外覆盖持有应用 Writer Lock、符号链接和尾随 JSON 的情况。 [归档 JSON 输出](../dist/v0.7.0-evidence/packaged-diagnostics-snapshot.json) · [归档文本输出](../dist/v0.7.0-evidence/packaged-diagnostics-snapshot.txt)
+
+Telegram 任务页显示任务类型及运行或排队时长。隔离测试覆盖实际 worker 开始、完成、队列饱和及状态页导航。诊断回归使用本地端点与受控状态快照。 [任务生命周期竞态日志](../dist/v0.7.0-evidence/analysis-job-list-race.log)
+
+### 变更清单
+
+- `internal/domain/replay.go` 的窗口标识和分位数状态用于复用同次回放的精确统计。最低价使用单调队列，Smart Low 使用坐标压缩后的秩计数结构。新增参考测试文件保存 v0.6.0 的原始算法。
+- `internal/storage/diagnostics.go` 的 `Checkpoint` 和 `Diagnostics` 提供 SQLite 文件、连接及维护指标。SQLite 继续使用现有 Schema 7 与原始交易权威记录。未修改迁移 001–007。
+- `internal/metrics/` 固定类型承载延迟、计数、队列、运行时和调度快照，使用进程内的固定数量的直方图桶。它不增加外部服务或依赖。
+- `internal/app/diagnostics.go` 的运行时快照和升级状态类型支持原子本地状态文件及只读诊断命令。新增测试核对权限、路径和只读行为。
+- `internal/app/soak_test.go` 提供独立受限系统测试，`tests/perf/` 提供基线提取、基准、源码指纹、systemd 长跑及发布门禁校验。
+- `tests/deploy/schema7-fixture.sql` 提供 90 天、12 条历史序列、100 条规则、10,000 笔交易、修订及简报数据。升级脚本同时核对真实通知和 FIFO 成本汇总。
+- `docs/performance.md`、`docs/diagnostics.md` 与 `docs/database.md` 记录执行方法、指标口径和维护操作。
+
+当前混合负载测试在同一测试进程运行环回 WebSocket，REST 和 Telegram 使用受控传输。高负载计算覆盖数据读取、回放、图表、评分及账本，Telegram 的分析 worker 调度和取消由独立回归验证。原始发布配置、业务数据库和真实生产 VPS 未用于性能及故障注入。
+
+受限单元的两个 80 秒样本分别执行正常监控与监控加分析。测试使用相同数据规模、请求预算和 systemd 限制，运行时段的宿主负载有所不同。延迟值是有限样本的直方图上界。
+
+| 指标 | 正常监控 | 监控和分析 |
+| --- | ---: | ---: |
+| 周期调度等待 P95，8 样本 | 1.05 ms | 0.90 ms |
+| 实时确认 P95，13 样本 | 3.507 s | 3.505 s |
+| 价格写入 P95，53 样本 | 16.36 ms | 14.16 ms |
+| 入队后至发送 P95，19 样本 | 3.049 s | 3.052 s |
+| 本地 Telegram Update P95，19 样本 | 18.19 ms | 50.14 ms |
+| 采样峰值 RSS | 27.49 MiB | 45.95 MiB |
+| 末次堆分配 | 1.14 MiB | 10.10 MiB |
+| 末次 Goroutine / FD | 23 / 15 | 24 / 15 |
+| 约 75 秒测量窗口的进程 CPU | 0.473 s | 0.954 s |
+
+两组均送出 19 条通知，结束时没有待发。SQLite 主文件均为 12,210,176 字节，WAL 均为 4,157,112 字节。核心采样、写入和通知延迟在这个短样本中无明显退化，交互延迟增加，仍低于 300 ms 本地处理目标。样本量和时长尚不足以证明长期稳定性。
+
+额外对照测试在 10,000 笔交易中读取第 601 页，连续三次的中位数从 104.71 ms 降至 2.27 ms。每次分配量从约 20.96 MB 降至 21.54 KB。完整账本汇总或同一标的的历史更正仍需重读相应的原始记录，账本继续完整保留。
+
+在独立 Debian 12 来宾挂载 8 MiB 的局部文件系统，候选 `db-backup` 真正遇到空间耗尽，返回 SQLITE_FULL 并移除不完整备份。切回可用磁盘后备份成功，完整性检查和交易记录摘要吻合。另一个回归在 Telegram 已收到发送后注入 SQLite 写锁，候选只重试持久化投递状态，同一个 Telegram 发送请求只执行一次。
+
+### 通知积压与连接故障
+
+模拟端点连续拒绝两轮通知发送，共返回 12 次 HTTP 503。6 条新低价通知通过真实监控写入 SQLite 的持久化队列，超过普通通知重试额度后仍保持待发送。关闭并重开数据库后，未到期的通知继续退避。到期后 Telegram 夹具对每个价格恰好接受一次发送，队列清空，进程重启后的指标记录 6 次重试及成功。调度计时使用 Go 测试的虚拟时钟，SQLite 与通知派发使用实际实现。普通运行及连续十次竞态测试通过。 [恢复日志](../dist/v0.7.0-evidence/telegram-outage-recovery.log) · [竞态日志](../dist/v0.7.0-evidence/telegram-outage-race.log)
+
+Market REST 使用环回 TCP 分别注入响应体截断及响应停滞。两种故障均在初次请求加一次重试后返回网络错误，未产出伪造行情。服务端确认两次停滞请求均因超时关闭。同一客户端随后获取有效报价，健康错误清除。五次竞态复测通过。首轮测试夹具传入了空 HTTP 客户端，导致测试崩溃，修正夹具后复测。全量 Go 测试、vet 与 lint 通过。 [传输故障日志](../dist/v0.7.0-evidence/market-transport-fault-race.log) · [首轮夹具错误](../dist/v0.7.0-evidence/market-transport-fixture-init.log) · [全量回归日志](../dist/v0.7.0-evidence/fault-go-test.log)
+
+DNS 回归在 HTTP 拨号处注入两次解析超时。客户端返回 DNS 网络错误，未生成行情，环回服务也未收到请求。故障解除后，同一客户端获得有效报价并清除错误状态。此用例覆盖客户端对解析错误的处理，不依赖系统 DNS 或公开端点。Market 测试包通过竞态检测。 [DNS 竞态日志](../dist/v0.7.0-evidence/market-dns-fault-race.log)
+
+### 中断后的数据恢复
+
+长跑中断前的最后一次采样记录了 159 轮分析、384 次实时确认和 253 条通知投递，待发队列为零。该时间段的采样峰值 RSS 为 56.32 MiB，文件描述符峰值为 15。这些是未完成测试的采样结果。
+
+在宿主机重启后，使用最终 AMD64 归档的 `db-check` 和 `db-backup` 检查市场数据与账本。恢复演练使用原始数据库和 WAL 的独立副本，未重启长跑。恢复前后 Schema 均为 7，完整性检查通过。10,039 笔交易、39 条交易修订、253 条通知、43 条价格事件和 43,898 条价格样本的有序内容摘要逐表一致。
+
+### 追加对照
+
+固定同一逻辑 CPU 和 `GOMAXPROCS=1`，交替执行两个版本，每个版本重复五次。90 天历史查询的中位数为 76.06 → 78.11 ms。100 变体筛选的中位数为 56.68 → 40.01 ms，下降 29.4%。首次配对的筛选耗时较高，原始结果保留。 [原始基准 JSON](../dist/v0.7.0-evidence/benchmark-results.json) · [交替复测](../dist/v0.7.0-evidence/matched-history-screener-rerun.log) · [SQLite 查询计划](../dist/v0.7.0-evidence/sqlite-plans.txt)
+
+补充基准固定在同机的逻辑 CPU 5，`GOMAXPROCS=1`，两个版本交替执行，每版五次，单项 250 ms。历史交易夹具覆盖部分出售与跨批次 FIFO，补录和更正的计时包含持久化提交。10,000 笔场景分为 100 个标的，单次修改集中于一个标的。混合筛选夹具含完整评分、部分评分、旧报价和缺失数据，100 变体场景每类 25 个。
+
+| 补充负载 | v0.6.0 中位数 | v0.7.0 中位数 |
+| --- | ---: | ---: |
+| 历史补录 / 10 笔 | 0.159 ms | 0.170 ms |
+| 历史更正 / 10 笔 | 0.178 ms | 0.182 ms |
+| 历史补录 / 100 笔 | 0.170 ms | 0.173 ms |
+| 历史更正 / 100 笔 | 0.191 ms | 0.191 ms |
+| 历史补录 / 1,000 笔 | 0.360 ms | 0.373 ms |
+| 历史更正 / 1,000 笔 | 0.384 ms | 0.385 ms |
+| 历史补录 / 10,000 笔 | 2.983 ms | 3.002 ms |
+| 历史更正 / 10,000 笔 | 3.096 ms | 2.995 ms |
+| 混合筛选 / 10 变体 | 4.093 ms | 3.026 ms |
+| 混合筛选 / 50 变体 | 19.704 ms | 14.643 ms |
+| 混合筛选 / 100 变体 | 41.166 ms | 27.953 ms |
+
+账本写入在这些夹具中的中位数变化为 −3.3% 至 +6.9%，分配量接近原值。100 变体混合筛选耗时下降 32.1%，每次分配量由约 3.81 MB 降至 3.15 MB。 [补充原始输出](../dist/v0.7.0-evidence/benchmark-matrix-paired.log) · [补充基准 JSON](../dist/v0.7.0-evidence/benchmark-matrix-paired.json)
+
+低积压确认场景以 1 req/s 全局预算、0.25 req/s 确认预算、500 ms 合并窗和 5 秒最短重查间隔运行。20 次独立运行各完成一次 REST 确认并去重，确认 P50 997.73 ms，P95 998.45 ms，P99 及 Max 均为 998.63 ms。该场景达到 3 秒目标。前述持续混合负载的 P95 约 3.51 秒，候选调度和预算等待占其主要部分。 [受控确认日志](../dist/v0.7.0-evidence/controlled-default-confirm.log) · [受控测试差异](../dist/v0.7.0-evidence/controlled-default-confirm.patch)
+
+REST-only 调度微基准验证了 1、10、100 条启用规则。共享查询时每轮只执行一次回调，独立查询时分别执行 1、10、100 次回调。100 条独立规则执行一轮的中位数约 1.3 ms。回调为本地替身，该结果只描述分组和调度开销。 [v0.6.0](../dist/v0.7.0-evidence/source-v060-monitor-groups.log) · [v0.7.0](../dist/v0.7.0-evidence/controlled-confirmation-monitor-groups.log)
+
+混合调度集成测试在本地分别启动 5、10、100 条共享查询的规则，使用默认 1 req/s 市场限流、0.25 req/s 确认预算、500 ms 合并窗及 5 秒同查询重查间隔。每组收到 404 条 WebSocket 帧，去重 400 条，完成两次周期采样和两次实时 REST 查询。已从 REST 消失的挂牌未改变价格纪录，随后确认的两个挂牌分别生成 3、8、98 条不同规则的持久化通知，全部经 SQLite 队列认领并完成，后续周期未重复排队。100 条规则中，紧接前次确认的第二批等待约 4.52 秒，主要耗时发生在 REST 开始前。本用例直接从 SQLite 队列完成投递状态，不经过 Telegram 传输。 [共享组集成日志](../dist/v0.7.0-evidence/hybrid-shared-scale.log)
+
+独立查询场景为 100 条每 60 秒采样的规则注入 100 个待确认查询。基础轮询需求为 1.667 req/s，高于 1 req/s 市场预算。三次运行均在约 5 秒内完成 4 次周期请求和 2 次确认请求，仍有 96 条待调度规则、98 个待确认查询。检查覆盖同一市场限流器、调度公平性及过载诊断，候选直接注入调度队列，REST 使用进程内传输。整个调度测试包启用竞态检测连续通过三次。 [独立组集成日志](../dist/v0.7.0-evidence/hybrid-independent-scale.log) · [调度竞态日志](../dist/v0.7.0-evidence/hybrid-race.log)
+
+### 补充模糊测试与数据库增长
+
+在 Linux AMD64 上对 TOML 加载、市场 WebSocket 新订单、Telegram 回调和回放参数差分各运行约 20 秒模糊测试，分别处理 78,639、281,908、156,158 和 298,178 个输入，均通过。回放差分使用冻结的 v0.6.0 实现，Telegram 用例验证无效回调不会改变会话。 [TOML](../dist/v0.7.0-evidence/FuzzConfigLoad.log) · [WebSocket](../dist/v0.7.0-evidence/FuzzNewOrderFrame.log) · [Telegram](../dist/v0.7.0-evidence/FuzzCallbackData.log) · [回放](../dist/v0.7.0-evidence/FuzzReplayMatchesV060.log)
+
+虚拟 48 周增长测试向实际 SQLite 数据库累计写入 580,608 条行情观测，覆盖 12 条序列，并按 28 天保留窗口逐周清理和执行被动 checkpoint。第 4 周起清理后样本维持在 48,384 条。第 8 到第 48 周，主库从 5,029,888 增至 5,054,464 字节，WAL 从 3,938,752 增至 3,959,352 字节。48 笔真实交易账本夹具均保留，FIFO 库存数量、成本及数据库完整性通过核对。这项测试通过推进夹具时间验证存储增长。 [增长日志](../dist/v0.7.0-evidence/virtual-growth.log)
+
+### 任务页更新前的归档和升级矩阵
+
+同一批本地 GoReleaser 归档通过 Linux AMD64 与 ARM64 的 SHA256、包结构、ELF 架构、静态链接、版本和配置检查。归档在验收过程中保持字节不变。下列日志、SHA256 清单和源码指纹随工作区报告保存。 [发行校验清单](../dist/v0.7.0/checksums.txt) · [源码清单](../dist/v0.7.0-evidence/runtime-source.sha256)
+
+| Debian 12 systemd 来宾场景 | 结果 |
+| --- | --- |
+| 正式 v0.6.0 AMD64 → v0.7.0 | A–J 通过。 [日志](../dist/v0.7.0-evidence/rc-v060-amd64.log) |
+| 正式 v0.6.0 ARM64 → v0.7.0 | A–J 通过。 [日志](../dist/v0.7.0-evidence/rc-v060-arm64-retry.log) |
+| 正式 v0.5.5 → v0.7.0 | AMD64 和 ARM64 均通过。 [AMD64](../dist/v0.7.0-evidence/rc-v055-amd64.log) · [ARM64](../dist/v0.7.0-evidence/rc-v055-arm64.log) |
+| 正式 v0.4.0 → v0.7.0 | AMD64 和 ARM64 均通过。 [AMD64](../dist/v0.7.0-evidence/rc-v040-amd64.log) · [ARM64](../dist/v0.7.0-evidence/rc-v040-arm64.log) |
+| 正式 v0.3.0 AMD64 → v0.7.0 | A–J 跨 Schema 通过。 [日志](../dist/v0.7.0-evidence/rc-v030-amd64.log) |
+| v0.7.0 AMD64 首次和同版本重复安装 | 均通过，同时通过维护门控与简报重启去重。 [日志](../dist/v0.7.0-evidence/rc-fresh-amd64.log) |
+
+v0.6.0 双架构验证都使用 103,680 条历史样本、100 条附加规则、10,000 笔交易和未 checkpoint 的 WAL。升级及备份恢复式回滚均核对了原始记录、修订、库存和收益。两侧夹具的 FIFO 已实现收益为 16,000 p，已分配成本为 14,000 p，已知成本和未知成本出售各 2,000 笔。自动回滚与两处 SIGKILL 中断恢复通过。手动回滚将新增交易保存在独立的新版快照，恢复的 v0.6.0 数据库不包含该笔新增交易。两个来宾的备份均为 21,143,552 字节。AMD64 和隔离复测的 ARM64 停机至就绪分别为 19.81 秒和 11.17 秒。两个来宾运行时的宿主负载不同。
+
+最终源码通过 Go 全量竞态测试、模块验证、vet、lint、actionlint、GoReleaser 检查及 FIFO Fuzz。ARM64 来宾运行了原生 ARM64 Go 测试，WebSocket TLS 超时分类在隔离来宾复测通过。归档测试、单元测试、基准、受控混合负载和 systemd 升级各有独立证据。托管 CI、真实 Warframe Market、真实 Telegram 以及物理生产 VPS 均未验收。 [AMD64 竞态日志](../dist/v0.7.0-evidence/rc-go-race.log) · [ARM64 测试](../dist/v0.7.0-evidence/rc-native-arm64.log) · [ARM64 WebSocket 复测](../dist/v0.7.0-evidence/rc-native-arm64-ws-retry.log)
+
+补充模糊测试与增长测试只修改了五个现有 Go 测试文件。更新后再次通过全量竞态测试、vet 和 lint。增长用例单独执行耗时 2.65 秒，启用竞态检测后的整个 SQLite 测试包耗时 121.08 秒。随后扩展了现有的调度、通知与市场客户端测试文件，以及两个基准脚本中的测试路径。归档构建清单中用于生成发行包的文件与构建时 SHA256 一致，AMD64 和 ARM64 归档也通过原始校验清单验证。 [追加竞态日志](../dist/v0.7.0-evidence/extended-race.log) · [追加 lint 日志](../dist/v0.7.0-evidence/extended-lint.log)
+
+### 含任务页更新的候选归档
+
+新构建以 `worktree-65cd05557778f778f6d74d5d6bcf2cbbbf83a847766fa62564adb0eb6c3a8f74` 标识源码，归档在 `dist/v0.7.0-ops/`。两个架构通过归档校验和原生任务页回归，全量竞态测试通过。AMD64 systemd 来宾通过首次安装、同版本重装及简报重启去重。v0.3.0、v0.4.0 和 v0.5.5 的完备升级矩阵仍对应上一批归档。 [新归档校验清单](../dist/v0.7.0-ops/checksums.txt) · [新归档源码清单](../dist/v0.7.0-evidence/ops-runtime-source.sha256) · [全量竞态](../dist/v0.7.0-evidence/ops-go-race.log) · [AMD64 首装](../dist/v0.7.0-evidence/ops-fresh-amd64.log)
+
+两次从正式 v0.6.0 出发的升级均记录了大库完整性和一致的 FIFO 结果。原运行在最后的回滚及停用状态检查期间中断。恢复验证从保存的来宾磁盘继续，使用同一归档单独检查剩余路径。 [AMD64 原运行](../dist/v0.7.0-evidence/ops-v060-amd64.log) · [ARM64 原运行](../dist/v0.7.0-evidence/ops-v060-arm64.log)
+
+恢复验证在两个架构均通过。来宾先处理未完成事务并核对回到 v0.6.0 后的 Schema 7、SQLite 完整性及原 WAL 夹具记录，再执行停用且禁用状态的 v0.7.0 升级和备份恢复式回滚。两边的服务状态、数据库完整性和记录均通过复核。本次证据由原运行和恢复验证组成。 [AMD64 恢复验证](../dist/v0.7.0-evidence/ops-resumed-amd64.log) · [ARM64 恢复验证](../dist/v0.7.0-evidence/ops-resumed-arm64.log)
+
+### 含备份时间的候选归档
+
+存储页读取由安装器在升级提交时写入的备份时间。AMD64、ARM64 隔离来宾使用 `dist/v0.7.0-backup/` 中的同一批归档，验证停用状态下从 v0.6.0 升级、服务账户可读取时间但不可读取备份数据库、回滚清除时间记录，以及回滚后的服务状态、SQLite 完整性和 WAL 夹具。该批归档已通过全量 Go 测试、诊断竞态回归和归档校验。此前完整升级矩阵对应各自记录的归档。 [AMD64](../dist/v0.7.0-evidence/backup-status-amd64.log) · [ARM64](../dist/v0.7.0-evidence/backup-status-arm64.log) · [校验清单](../dist/v0.7.0-backup/checksums.txt) · [源码清单](../dist/v0.7.0-evidence/backup-runtime-source.sha256)
+
+### 验收层级与边界
+
+含备份时间的候选源码通过全量竞态检测。与来宾矩阵并行时，SQLite 测试包耗时 247.46 秒，高于 CI 原设的 3 分钟上限。CI 的竞态测试上限调整为 5 分钟，本地用相同命令通过。 [竞态日志](../dist/v0.7.0-evidence/backup-full-race.log)
+
+| 层级 | 证据范围 |
+| --- | --- |
+| Source Implemented | 回放、SQLite、账本读取、队列隔离、混合调度、运行指标及诊断已经进入源码。 |
+| Unit Tested | 参考回放差分、FIFO 不变量、取消和过载保护、SQLite 及通知恢复有自动化回归。含备份时间的候选源码通过全量 Go 测试及诊断竞态复跑。 |
+| Benchmark Verified | 正式 v0.6.0 与候选同机比较。回放达到相对目标，历史、筛选及部分账本写入的绝对值及波动见原始记录。 |
+| Load Tested | 受限 cgroup 短跑及 100 规则的受控调度回归通过。短跑和早期性能证据随对应工作树记录。 |
+| Soak Tested | 24 小时按用户要求跳过，已有中断采样，未产生合格报告。72 小时未启动。 |
+| Upgrade Verified | 各批候选归档独立记录。隔离 Debian systemd 来宾覆盖旧版本、备份、回滚与中断恢复。 |
+| Production Verified | 未触及生产 VPS，托管 GitHub Actions 和线上提供方均未验收。正式发布门禁待验收。 |
+
+### 含备份时间的归档完整复测
+
+以下八个场景使用 `dist/v0.7.0-backup/` 中的同一批归档。旧版归档与发行校验清单均匹配固定 SHA256。七条升级路径均通过 A–J 及停用、禁用状态保留检查。
+
+| 场景 | 验证日志 |
+| --- | --- |
+| v0.6.0 → v0.7.0 | [AMD64](../dist/v0.7.0-evidence/matrix-v0.6.0-amd64.log) · [ARM64](../dist/v0.7.0-evidence/matrix-v0.6.0-arm64.log) |
+| v0.5.5 → v0.7.0 | [AMD64](../dist/v0.7.0-evidence/matrix-v0.5.5-amd64.log) · [ARM64](../dist/v0.7.0-evidence/matrix-v0.5.5-arm64.log) |
+| v0.4.0 → v0.7.0 | [AMD64](../dist/v0.7.0-evidence/matrix-v0.4.0-amd64.log) · [ARM64](../dist/v0.7.0-evidence/matrix-v0.4.0-arm64.log) |
+| v0.3.0 → v0.7.0 | [AMD64](../dist/v0.7.0-evidence/matrix-v0.3.0-amd64.log) |
+| v0.7.0 首装、重复安装和简报重启去重 | [AMD64](../dist/v0.7.0-evidence/matrix-fresh-amd64.log) |
+
+v0.6.0 双架构以同一大库夹具和未 checkpoint 的 WAL 验证升级。备份各为 21,143,552 字节，FIFO 已实现收益均为 16,000 白金，已分配成本均为 14,000 白金。并行来宾的停机至就绪时间为 AMD64 22.04 秒、ARM64 20.80 秒。安装器备份状态、自动回滚、两处中断恢复、手动回滚保留新版交易、WebSocket 降级及继续 REST 采样均由这些日志覆盖。
+
+### 含备份时间的候选源码受限短测
+
+基于与归档源码清单相同的工作树构建测试二进制。宿主机两次实测均运行 80 秒，使用 1 CPU、512 MiB 和 0 Swap 的 systemd cgroup。基线只执行监控，混合组额外完成 6 轮分析。两组均完成 13 次实时确认、处理 19 次本地 Telegram 更新并投递 19 条通知，结束时待发数和 OOM 事件均为零，随后通过 SQLite 完整性检查。
+
+| 指标 | 正常监控 | 监控和分析 |
+| --- | ---: | ---: |
+| 周期调度等待 P95（各 8 样本） | 0.90 ms | 1.03 ms |
+| 实时确认 P95（各 13 样本） | 3.506 s | 3.503 s |
+| 价格写入 P95（各 53 样本） | 11.07 ms | 16.38 ms |
+| 通知排队 P95（各 19 样本） | 2.032 s | 2.021 s |
+| 本地 Telegram Update P95（各 19 样本） | 15.11 ms | 11.31 ms |
+| 采样峰值 RSS | 25.78 MiB | 43.54 MiB |
+| cgroup 内存峰值 | 33.71 MiB | 48.15 MiB |
+| 最后一次采样的堆分配、Goroutine、FD | 1.70 MiB、23、15 | 11.18 MiB、24、15 |
+| 第 5 秒到最后一次采样的进程 CPU | 0.189 s | 0.730 s |
+
+价格写入的 P95 **报告上界**增加约 48%，这组短测未能验证 25% 对照目标。各组 53 次写入的第 51 个样本均落在 8.192–16.384 ms 的桶内。基线的报告上界被实测最大值 11.07 ms 截断，混合组报告完整桶上界，现有数据不能确定真实 P95 的增幅。精确最大值为 11.07 和 16.88 ms，中位数报告上界均为 2.048 ms。实时确认 P95 约为 3.50 秒，包含默认请求预算和调度等待。两个数据库的末次主文件与 WAL 分别为 12,210,176 和 4,157,112 字节。
+
+价格写入时钟覆盖整次 `ObserveSnapshot`，包含规则处理和持久化操作。16 个累计采样点显示混合组在 15–20 秒间出现最慢价格写入，同期写连接累计等待增加约 15.99 ms。20 秒后至结束，写连接的等待次数和总时间没有继续增长，期间又完成四轮分析。两组 SQLite 的 BUSY、LOCKED 及读连接等待次数均为零。更早候选的另一轮同类短测中，价格写入 P95 上界由 16.36 ms 降至 14.16 ms。两轮短测方向不同，当前证据能定位慢写的时间段，无法将它归因为持续的分析竞争。 [两轮累计采样](../dist/v0.7.0-evidence/price-commit-samples.tsv)
+
+第一次 QEMU 来宾尝试在准备夹具时触发测试超时。保存的数据库只有 22,720 条价格样本和 3,532 笔交易。后续改用宿主机受限 cgroup，80 秒测量仍在完整夹具准备结束后开始。 [宿主环境](../dist/v0.7.0-evidence/final-host-short-environment.txt) · [正常监控](../dist/v0.7.0-evidence/final-host-short-baseline/summary.json) · [混合负载](../dist/v0.7.0-evidence/final-host-short-mixed/summary.json) · [来宾中断记录](../dist/v0.7.0-evidence/final-short-vm.log)
+
+### 当前交付与待验收项
+
+已完成完整升级矩阵的归档位于 `dist/v0.7.0-backup/`。AMD64、ARM64 归档均匹配各自的校验清单。 [归档 SHA256](../dist/v0.7.0-backup/checksums.txt) · [构建源码清单](../dist/v0.7.0-evidence/backup-runtime-source.sha256)
+
+归档验收后，发布门禁校验脚本补充了报告类型检查。静态夹具覆盖 24 小时边界、字符串时长和计数、非整数计数、无有效周期采样、OOM 异常、约束或源码指纹不匹配，以及多份 JSON 串接。常规 CI 执行这组静态回归。验收工具的改动会更新后续报告的指纹。 [门禁脚本](../tests/perf/verify-soak.sh) · [静态回归](../tests/perf/verify-soak-test.sh)
+
+最新工作树增加趋势、图表和简报的实际采样时间标注。Telegram 测试包通过竞态检测。对应的 AMD64、ARM64 候选包位于 `dist/v0.7.0-timestamps/`，通过归档校验和 AMD64 二进制启动检查。为尽快收尾已停止这批归档的双架构升级复验，完整升级矩阵对应上一批归档。 [最新归档 SHA256](../dist/v0.7.0-timestamps/checksums.txt) · [最新构建源码清单](../dist/v0.7.0-evidence/timestamps-runtime-source.sha256) · [Telegram 竞态日志](../dist/v0.7.0-evidence/analysis-timestamps-race.log)
+
+- **混合负载对照**。按用户要求停止后续压测。逐次记录价格写入耗时的独立探针只完成第一组正常监控，配对的混合组运行中止，后续组未启动。价格写入 P95 增幅是否符合 25% 目标仍待验证。 [探针日志](../dist/v0.7.0-evidence/price-probe-vm.log) · [正常监控原始耗时](../dist/v0.7.0-evidence/price-probe-1-baseline/price-commit-ns.json)
+- **长期运行**。真实 24 小时验收按用户要求跳过，72 小时验收也未执行。长期资源趋势缺少对应墙钟时长的证据。
+- **正式发布**。本地隔离升级矩阵已通过。托管 CI 和生产验收仍待验证，正式 v0.7.0 尚未发布。

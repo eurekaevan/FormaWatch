@@ -5,14 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
 	"formawatch/internal/market/ws"
+	"formawatch/internal/metrics"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
@@ -46,6 +51,51 @@ func (d *dialogue) press(r reply, label string) reply {
 	d.t.Helper()
 	d.b.limits = nil
 	return d.click(d.button(r, label), owner)
+}
+
+func FuzzCallbackData(f *testing.F) {
+	const sessionToken = "session-token"
+	f.Add("s:"+sessionToken+":0", true)
+	f.Add("s:"+sessionToken+":0", false)
+	f.Add("s:"+sessionToken+":-1", true)
+	f.Add("s:"+sessionToken+":18446744073709551616", true)
+	f.Add("n:unknown:complete", true)
+	f.Add("s:"+strings.Repeat("a", 63)+":0", true)
+
+	db, err := storage.Open(context.Background(), filepath.Join(f.TempDir(), "callback.db"))
+	if err != nil {
+		f.Fatal(err)
+	}
+	f.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			f.Error(err)
+		}
+	})
+	b := &Bot{Store: db}
+	f.Fuzz(func(t *testing.T, data string, currentMessage bool) {
+		if len(data) > 4096 {
+			t.Skip()
+		}
+		i := interaction{bot: b, key: storage.BotKey{Bot: "fixture", Chat: 42}, now: time.Now()}
+		i.session.Token, i.session.Actions = sessionToken, []string{"cmd help"}
+		i.nav.Message = 7
+		if currentMessage {
+			i.callbackMessage = i.nav.Message
+		}
+		if err := i.callback(t.Context(), data); err != nil {
+			t.Fatal(err)
+		}
+		suffix, sessionRoute := strings.CutPrefix(data, "s:"+sessionToken+":")
+		index, err := strconv.ParseInt(suffix, 10, 64)
+		wantNavigation := currentMessage && sessionRoute && len(data) <= 64 && err == nil && index == 0
+		if wantNavigation {
+			if !i.save || i.result.Text == "" || len(i.result.Keys) == 0 || i.result.Toast != "" {
+				t.Fatal("valid callback did not open the bound page")
+			}
+		} else if i.save || i.result.Toast == "" || i.result.Text != "" {
+			t.Fatal("invalid callback changed the current page")
+		}
+	})
 }
 
 func TestItemFirstQuickWatchAndPreferences(t *testing.T) {
@@ -312,6 +362,174 @@ func TestNavigationEditsPersistsAndRecovers(t *testing.T) {
 	}
 }
 
+func TestOperationalPagesUseLocalStateAndCancelOnlyCurrentSession(t *testing.T) {
+	b, _ := interactionFixture(t)
+	now := time.Now()
+	backupAt := now.Add(-time.Hour).UTC()
+	b.BackupStatusPath = filepath.Join(t.TempDir(), ".backup-status")
+	if err := os.WriteFile(b.BackupStatusPath, []byte(backupAt.Format(time.RFC3339)+"\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := metrics.Start(t.Context(), now.Add(-10*time.Minute))
+	b.Started, b.Version = now.Add(-10*time.Minute), "0.7.0"
+	b.state("降级", "本地测试")
+	metrics.SetBudget(ctx, 1)
+	metrics.SetSchedule(ctx, metrics.Schedule{ActiveRules: 100, QueryGroups: 100, PendingRules: 96, RunningChecks: 1, PollingRPS: 100.0 / 60, UnsharedRPS: 100.0 / 60})
+	metrics.Inc(ctx, metrics.NotifyFailure)
+	metrics.Inc(ctx, metrics.NotifyRetries)
+	metrics.Add(ctx, metrics.JobsRunning, 1)
+	metrics.Add(ctx, metrics.JobsQueued, 2)
+	metrics.Observe(ctx, metrics.EarlyConfirm, 900*time.Millisecond)
+	metrics.Observe(ctx, metrics.SQLiteQuery, 5*time.Millisecond)
+	if err := b.Store.QueueMarketAlert(ctx, "fixture", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Store.MaintenanceDone(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var marketRequests int
+	settings := b.Config.Market
+	settings.RequestsPerSecond = 1000
+	b.Market = market.New(testhttp.URL, b.Version, b.Config.HTTP, settings, testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		marketRequests++
+		if marketRequests == 1 {
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[]}`)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	b.Market.EnableCache(time.Minute)
+	query := domain.Query{Slug: "fixture", Source: "all"}
+	sample, err := b.Market.FreshSnapshot(ctx, query)
+	if err != nil || sample.At.IsZero() {
+		t.Fatalf("fixture response=%+v: %v", sample, err)
+	}
+	if cached, err := b.Market.Snapshot(ctx, query); err != nil || !cached.Cached || !cached.At.Equal(sample.At) {
+		t.Fatalf("fixture cache response=%+v: %v", cached, err)
+	}
+	if _, _, err := b.Market.Orders(ctx, query); err == nil {
+		t.Fatal("missing simulated market failure")
+	}
+
+	const messageID = 40
+	var page reply
+	var toast string
+	var sends, edits, acknowledgements int
+	b.Out = telegram.New(testhttp.URL, "123:fixture", fmt.Sprint(owner), testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			var ack struct{ Text string }
+			if err := json.NewDecoder(r.Body).Decode(&ack); err != nil {
+				t.Error(err)
+			}
+			toast = ack.Text
+			acknowledgements++
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":true}`)
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"), strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			var message struct {
+				ID       int64 `json:"message_id"`
+				Text     string
+				Keyboard struct {
+					Keys telegram.Keyboard `json:"inline_keyboard"`
+				} `json:"reply_markup"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&message); err != nil {
+				t.Error(err)
+			}
+			page.Text, page.Keys = message.Text, message.Keyboard.Keys
+			switch message.ID {
+			case 0:
+				sends++
+			case messageID:
+				edits++
+			default:
+				t.Errorf("unexpected navigation message %d", message.ID)
+			}
+			_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, messageID)
+		default:
+			t.Errorf("unexpected Telegram request %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	_, stopWorkers := b.startQuoteWorkers(ctx)
+	defer stopWorkers()
+	var update int64
+	step := func(u telegram.Update) {
+		t.Helper()
+		update++
+		u.ID = update
+		b.limits = nil
+		if err := b.handle(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.deliver(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chat := telegram.Chat{ID: owner, Type: "private"}
+	step(telegram.Update{Message: &telegram.Message{From: &telegram.User{ID: owner}, Chat: chat, Text: "/status"}})
+	requireText := func(parts ...string) {
+		t.Helper()
+		plain := telegram.StripHTML(page.Text)
+		for _, part := range parts {
+			if !strings.Contains(plain, part) {
+				t.Fatalf("missing %q in %q", part, page.Text)
+			}
+		}
+	}
+	requireText("FormaWatch v0.7.0", "SQLite 可读", "HTTP 403", "Telegram 降级", "待发提醒 1", "RSS",
+		"最近有效响应 "+sample.At.UTC().Format("01-02 15:04:05 MST"))
+	d := dialogue{t: t, b: b}
+	click := func(data string, user, message int64) {
+		t.Helper()
+		step(telegram.Update{Callback: &telegram.Callback{ID: fmt.Sprint(update + 1), Data: data, From: telegram.User{ID: user},
+			Message: &telegram.Message{ID: message, Chat: chat}}})
+	}
+	current := d.button(page, "性能诊断")
+	click(current, owner+1, messageID)
+	if acknowledgements != 0 || edits != 0 {
+		t.Fatal("unauthorized callback interacted with the status page")
+	}
+	click(current, owner, messageID-1)
+	if acknowledgements != 1 || edits != 0 || !strings.Contains(toast, "失效") {
+		t.Fatalf("old message opened diagnostics: toast=%q edits=%d", toast, edits)
+	}
+	for _, view := range []struct {
+		button string
+		parts  []string
+	}{
+		{"性能诊断", []string{"已到期规则 96", "缓存命中率 50.0%", "基础需求已超过预算", "P95", "样本较少"}},
+		{"存储诊断", []string{"SQLite", "WAL", "最近清理", "最近 PASSIVE", "最近确认的升级备份 " + backupAt.Format("01-02 15:04:05 MST")}},
+		{"最近异常", []string{"403 / 429 / 5xx：1 / 0 / 0", "Telegram 失败尝试 1 · 重试 1"}},
+	} {
+		click(d.button(page, view.button), owner, messageID)
+		requireText(view.parts...)
+		click(d.button(page, "运行状态"), owner, messageID)
+	}
+	job, cancel := context.WithCancel(ctx)
+	defer cancel()
+	other, cancelOther := context.WithCancel(ctx)
+	defer cancelOther()
+	queued, cancelQueued := context.WithCancel(ctx)
+	defer cancelQueued()
+	otherKey := storage.BotKey{Bot: b.Out.BotID(), User: owner + 1, Chat: owner + 1}
+	queuedKey := storage.BotKey{Bot: b.Out.BotID(), User: owner + 2, Chat: owner + 2}
+	b.registerQuote(otherKey, runningQuote{generation: "other-job", kind: "replay-compare", queuedAt: now.Add(-time.Minute), startedAt: now.Add(-30 * time.Second), cancel: cancelOther})
+	b.registerQuote(queuedKey, runningQuote{generation: "queued-job", kind: "screen-run", queuedAt: now.Add(-10 * time.Second), cancel: cancelQueued})
+	click(d.button(page, "分析任务"), owner, messageID)
+	requireText("运行 1 · 等候 2", "运行 · 参数比较 · 已执行", "排队 · 市场筛选 · 已等待")
+	if strings.Contains(page.Text, "other-job") || strings.Contains(page.Text, fmt.Sprint(otherKey.User)) {
+		t.Fatalf("status exposed an internal job identifier: %q", page.Text)
+	}
+	ownerKey := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	b.registerQuote(ownerKey, runningQuote{generation: "owner-job", cancel: cancel})
+	click(d.button(page, "取消本会话任务"), owner, messageID)
+	requireText("已请求取消本会话")
+	if job.Err() == nil || other.Err() != nil || queued.Err() != nil || marketRequests != 2 || sends != 1 || edits != 8 {
+		t.Fatalf("job=%v other=%v queued=%v market=%d sends=%d edits=%d", job.Err(), other.Err(), queued.Err(), marketRequests, sends, edits)
+	}
+}
+
 func TestLateQuoteCannotReplaceNewPage(t *testing.T) {
 	b, d := interactionFixture(t)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -537,8 +755,9 @@ func TestMarketAnalysisHistoryDepthAndStandaloneMedia(t *testing.T) {
 	item := d.text("burston_prime_set")
 	menu := d.press(item, "市场分析")
 	depth := d.press(menu, "市场深度")
+	depthPlain := telegram.StripHTML(depth.Text)
 	for _, want := range []string{"价差 -10 p", "卖单 1", "卖家 1", "库存 7 件", "可能无法同时成交"} {
-		if !strings.Contains(depth.Text, want) {
+		if !strings.Contains(depthPlain, want) {
 			t.Fatalf("depth missing %q: %s", want, depth.Text)
 		}
 	}
@@ -558,10 +777,29 @@ func TestMarketAnalysisHistoryDepthAndStandaloneMedia(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &session) != nil {
 		t.Fatalf("read session: %v", err)
 	}
+	trend := interaction{bot: b, key: key, now: time.Now(), session: session, analysisKind: "trend", analysisPeriod: "7d"}
+	rule := trend.analysisRule()
+	sampleTime := func(side string) string {
+		history, err := b.Store.ReadSeries(ctx, rule.SeriesKey(side), trend.now.Add(-24*time.Hour), trend.now)
+		if err != nil || history.Last.IsZero() {
+			t.Fatalf("%s market sample missing: %v", side, err)
+		}
+		return trend.time(ctx, history.Last)
+	}
+	buyAt, sellAt := sampleTime("buy"), sampleTime("sell")
+	trend.loadAnalysis(ctx)
+	for _, captured := range []string{buyAt, sellAt} {
+		if !strings.Contains(trend.analysisText, "最近有效采样 "+captured) {
+			t.Fatal(trend.analysisText)
+		}
+	}
 	for _, kind := range []string{"chart", "export"} {
 		i := interaction{bot: b, key: key, now: time.Now(), session: session, analysisKind: kind, analysisPeriod: "7d"}
 		i.loadAnalysis(ctx)
 		if len(i.analysisMedia) == 0 {
+			t.Fatal(i.analysisText)
+		}
+		if kind == "chart" && !strings.Contains(i.analysisText, "最近有效采样 · 买单 "+buyAt+" · 卖单 "+sellAt) {
 			t.Fatal(i.analysisText)
 		}
 		i.result.Generation = "stale-generation"
@@ -869,7 +1107,7 @@ func TestReplayEntryDoesNotMutateUntilConfirmed(t *testing.T) {
 }
 
 func BenchmarkLocalScreener(b *testing.B) {
-	for _, count := range []int{10, 100} {
+	for _, count := range []int{10, 50, 100} {
 		b.Run(fmt.Sprint(count), func(b *testing.B) {
 			bot, _ := fixture(b)
 			ctx := b.Context()
@@ -896,6 +1134,84 @@ func BenchmarkLocalScreener(b *testing.B) {
 				result, err := worker.localScreen(ctx, rules, "sell", screenFilter{Score: 70, Sort: "score", AllowPartial: true}, now)
 				if err != nil || len(result) != count {
 					b.Fatal(len(result), err)
+				}
+			}
+			b.ReportMetric(float64(count), "variants/op")
+		})
+	}
+}
+
+func BenchmarkLocalScreenerMixedQuality(b *testing.B) {
+	for _, count := range []int{10, 50, 100} {
+		b.Run(fmt.Sprint(count), func(b *testing.B) {
+			bot, _ := fixture(b)
+			ctx := b.Context()
+			network := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[
+				{"id":"ask1","type":"sell","platinum":80,"quantity":2,"updatedAt":"2026-01-01T00:00:00Z","user":{"ingameName":"A","status":"ingame"}},
+				{"id":"ask2","type":"sell","platinum":95,"quantity":2,"updatedAt":"2026-01-01T00:00:00Z","user":{"ingameName":"B","status":"ingame"}},
+				{"id":"bid","type":"buy","platinum":72,"quantity":2,"updatedAt":"2026-01-01T00:00:00Z","user":{"ingameName":"C","status":"ingame"}}]}`)
+			})
+			settings := bot.Config.Market
+			settings.RequestsPerSecond = 1000 // Seed the cache through an in-process transport.
+			bot.Market = market.New(testhttp.URL, "bench", bot.Config.HTTP, settings, network)
+			bot.Market.EnableCache(time.Minute)
+			rules := make([]domain.Rule, count)
+			kinds := make(map[string]int, count)
+			start := time.Now().UTC()
+			for n := range rules {
+				r := domain.Rule{Slug: fmt.Sprintf("mixed_%03d", n), Status: "ingame", Source: "all", Platform: "pc", Language: "en", Crossplay: true, MinQuantity: 1}
+				rules[n] = r
+				kind := n % 4
+				kinds[r.Slug] = kind
+				if kind == 3 { // No historical observations or quote.
+					continue
+				}
+				quotedAt := start.Add(-time.Minute)
+				if kind == 2 {
+					quotedAt = quotedAt.Add(-2 * time.Hour)
+				}
+				for slot := range 170 {
+					at := quotedAt.Truncate(domain.PriceBucket).Add(time.Duration(slot-170) * domain.PriceBucket)
+					sample := market.Snapshot{At: at, Version: "bench", Source: market.Scheduled, Orders: []domain.Order{{
+						ID: "seller", Side: "sell", Platinum: 100 + slot%19, Quantity: 1, User: domain.User{Name: "Seller", Status: "ingame"},
+					}}}
+					if err := bot.Store.RecordPriceSample(ctx, r, sample); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if kind == 0 { // A real snapshot in the client cache supplies visible market depth.
+					if _, err := bot.Market.FreshSnapshot(ctx, r.Query()); err != nil {
+						b.Fatal(err)
+					}
+					continue
+				}
+				sample := market.Snapshot{At: quotedAt, Version: "bench", Source: market.Manual, Orders: []domain.Order{{
+					ID: "seller", Side: "sell", Platinum: 80, Quantity: 1, User: domain.User{Name: "Seller", Status: "ingame"},
+				}}}
+				if err := bot.Store.RecordPriceSample(ctx, r, sample); err != nil {
+					b.Fatal(err)
+				}
+			}
+			now := time.Now()
+			worker := interaction{bot: bot, key: storage.BotKey{Bot: bot.Out.BotID(), User: owner, Chat: owner}}
+			filter := screenFilter{Sort: "score"}
+			rows, err := worker.localScreen(ctx, rules, "sell", filter, now)
+			if err != nil || len(rows) != count {
+				b.Fatalf("found %d variants, want %d: %v", len(rows), count, err)
+			}
+			for _, row := range rows {
+				o := row.Score
+				kind := kinds[row.Rule.Slug]
+				if (o.Score != nil) != (kind < 2) || (o.EffectiveWeight == 100) != (kind == 0) ||
+					o.Fresh != (kind < 2) || o.QuoteAt.IsZero() != (kind == 3) {
+					b.Fatalf("fixture kind %d for %s was not exercised: weight=%d quoted=%s fresh=%v", kind, row.Rule.Slug, o.EffectiveWeight, o.QuoteAt, o.Fresh)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := worker.localScreen(ctx, rules, "sell", filter, now); err != nil {
+					b.Fatal(err)
 				}
 			}
 			b.ReportMetric(float64(count), "variants/op")
@@ -1061,4 +1377,172 @@ func TestBotAuditRegressions(t *testing.T) {
 		t.Fatalf("LockConsumer rejected valid LockKey: %v", err)
 	}
 	unlock()
+}
+
+func TestHeavyQueueSaturationPreservesLightQuotesAndRecoversFromPanic(t *testing.T) {
+	b, _ := interactionFixture(t)
+	ctx, stop := context.WithTimeout(t.Context(), 4*time.Second)
+	defer stop()
+	started := make(chan struct{})
+	var request atomic.Int64
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP,
+		config.Market{RequestsPerSecond: 100}, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+			if strings.Contains(r.URL.Path, "analysis") && request.Add(1) == 1 {
+				close(started)
+				<-r.Context().Done()
+				panic("private request payload")
+			}
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[]}`)
+		}))
+	b.Market.EnableCache(time.Minute)
+	now := time.Now()
+	rule := domain.Rule{Slug: "burston_prime_set", Side: "sell", Source: "all", Platform: "pc", Language: "en", Status: "ingame", MinQuantity: 1}
+	if _, err := b.Market.QuoteSnapshot(ctx, rule.Query(), false); err != nil {
+		t.Fatal(err)
+	}
+	results, closeWorkers := b.startQuoteWorkers(ctx)
+	defer closeWorkers()
+	taskFor := func(user int64, kind, slug string) (quoteTask, context.CancelFunc) {
+		key := storage.BotKey{Bot: b.Out.BotID(), User: user, Chat: user}
+		gen := fmt.Sprint("work-", user)
+		if _, err := b.Store.CommitUpdate(ctx, key.Bot, user, storage.BotAction{Key: key, SaveSession: true, Session: []byte(`{}`), Generation: gen, Expires: now.Add(time.Hour)}, now); err != nil {
+			t.Fatal(err)
+		}
+		taskCtx, cancel := context.WithCancel(ctx)
+		b.registerQuote(key, runningQuote{generation: gen, kind: kind, queuedAt: now, cancel: cancel})
+		r := rule
+		r.Slug = slug
+		return quoteTask{ctx: taskCtx, update: user, page: interaction{bot: b, key: key, now: now,
+			session: session{Item: r}, result: reply{Generation: gen}, analysisKind: kind, analysisPeriod: "sell"}}, cancel
+	}
+	long, cancel := taskFor(1, "opportunity", "analysis")
+	defer cancel()
+	if !b.enqueueQuote(long) {
+		t.Fatal("first analysis rejected")
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("analysis did not reach transport")
+	}
+	for user := int64(2); user < 7; user++ {
+		task, cancel := taskFor(user, "opportunity", "analysis")
+		defer cancel()
+		accepted := b.enqueueQuote(task)
+		if accepted != (user < 6) {
+			t.Fatalf("unexpected acceptance at queue depth %d", user-1)
+		}
+		if !accepted {
+			b.cancelQuote(task.page.key, task.page.result.Generation)
+		}
+	}
+	if work := b.analysisWorkLines(time.Now()); len(work) != 5 || !strings.HasPrefix(work[0], "运行 · 机会评分 · 已执行") ||
+		!strings.HasPrefix(work[1], "排队 · 机会评分 · 已等待") {
+		t.Fatalf("unexpected work under saturation: %q", work)
+	}
+	light, cancelLight := taskFor(7, "", rule.Slug)
+	defer cancelLight()
+	if !b.enqueueQuote(light) {
+		t.Fatal("light quote rejected under isolated analysis queue saturation")
+	}
+	select {
+	case got := <-results:
+		if got.update != light.update {
+			t.Fatalf("light quote was blocked: got completion for %d", got.update)
+		}
+	case <-ctx.Done():
+		t.Fatal("light quote did not complete")
+	}
+	cancel()
+	var sawPanic, sawNext bool
+	for !sawPanic || !sawNext {
+		select {
+		case got := <-results:
+			sawPanic = sawPanic || got.update == long.update && got.notice != ""
+			sawNext = sawNext || got.update == 2
+		case <-ctx.Done():
+			t.Fatalf("worker did not report panic and continue: panic=%t next=%t", sawPanic, sawNext)
+		}
+	}
+	b.quoteMu.Lock()
+	completed := b.quoteJobs[long.page.key]
+	b.quoteMu.Unlock()
+	if completed.kind != "" {
+		t.Fatal("finished worker still appeared as active")
+	}
+}
+
+func TestBotAuditRegressionsRoundTwo(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+
+	// 1. digestPeriod midnight wrap computes `from` from scheduled time (24h prior), not ~48h prior.
+	day2 := time.Date(2026, 9, 8, 0, 15, 0, 0, time.UTC)
+	period, from := digestPeriod(storage.DigestPreference{Cadence: "daily", Minute: 23*60 + 30, Zone: "UTC"}, day2)
+	wantFrom := time.Date(2026, 9, 6, 23, 30, 0, 0, time.UTC)
+	if period != "daily/2026-09-07" || !from.Equal(wantFrom) {
+		t.Fatalf("midnight wrap digestPeriod = (%q, %s), want (daily/2026-09-07, %s)", period, from, wantFrom)
+	}
+
+	// 2. opportunity ignores legacy/non-REST ReferenceQuote instead of zeroing a valid cached snapshot.
+	now := time.Now().Truncate(time.Second)
+	rule := domain.Rule{ID: "opp", Slug: "burston_prime_set", Mode: domain.Threshold, Side: "sell", Source: "all", Platform: "pc", Crossplay: true, Language: "en", Status: "any", MinQuantity: 1, Target: 50, Interval: time.Minute, Enabled: true}
+	cached := market.Snapshot{
+		At:     now.Add(-time.Minute),
+		Source: market.Manual,
+		Orders: []domain.Order{{ID: "s1", Side: "sell", Platinum: 45, Quantity: 2, User: domain.User{Name: "Seller", Status: "ingame"}}},
+	}
+	legacyPrice := 99
+	legacyRef := storage.ReferenceQuote{At: now, Source: "legacy", Price: &legacyPrice}
+	it := interaction{bot: b, key: key, now: now}
+	opp, _, err := it.opportunity(ctx, rule, "sell", cached, legacyRef, now)
+	if err != nil || opp.Price != 45 {
+		t.Fatalf("legacy ReferenceQuote corrupted valid snapshot: opp=%+v err=%v", opp, err)
+	}
+
+	// 3. preferenceValue rejects invalid group and rejects interval/cooldown on quote group.
+	for _, bad := range []struct{ kind, val string }{
+		{"invalid/platform", "pc"},
+		{"quote/interval", "30s"},
+		{"quote/cooldown", "5m"},
+	} {
+		it := interaction{bot: b, key: key, now: now}
+		if err := it.preferenceValue(ctx, bad.kind, bad.val); err != nil {
+			t.Fatal(err)
+		}
+		if len(it.pref) != 0 || !strings.Contains(it.result.Text, "无效") {
+			t.Fatalf("accepted invalid preference %s=%s: %q", bad.kind, bad.val, it.result.Text)
+		}
+	}
+
+	// 4. localizedNotice rewrites both HTML and legacy timestamps; NotificationKeys unescapes HTML whisper.
+	if err := (&interaction{bot: b, key: key, now: now}).preferenceValue(ctx, "zone", "Asia/Taipei"); err != nil {
+		t.Fatal(err)
+	}
+	d.press(d.text("/settings"), "时区")
+	d.text("Asia/Taipei")
+	htmlNotice := "<blockquote>🕒 <b>采集时间</b>：2026-12-07T00:00:00Z</blockquote>\n<code>/w &lt;Seller&gt; Hi!</code>"
+	localized := b.NotificationText(ctx, owner, htmlNotice)
+	if !strings.Contains(localized, "2026-12-07 08:00:00 CST</blockquote>") {
+		t.Fatalf("HTML localizedNotice failed: %q", localized)
+	}
+	legacyLocalized := b.NotificationText(ctx, owner, "采集时间：2026-12-07T00:00:00Z")
+	if !strings.Contains(legacyLocalized, "采集时间：2026-12-07 08:00:00 CST") {
+		t.Fatalf("legacy localizedNotice failed: %q", legacyLocalized)
+	}
+	if err := b.Store.BootstrapRules(ctx, []domain.Rule{rule}, "dest", now); err != nil {
+		t.Fatal(err)
+	}
+	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: rule.ID, Revision: 1, Slug: "burston_prime_set"}, localized)
+	if len(keys) < 3 || len(keys[2]) < 2 || keys[2][1].Copy == nil || keys[2][1].Copy.Text != "/w <Seller> Hi!" {
+		t.Fatalf("NotificationKeys did not extract unescaped whisper: %+v", keys)
+	}
+
+	// 5. ops errors shows 正常 instead of blank Market status when healthy.
+	status := d.text("/status")
+	errs := d.press(status, "最近异常")
+	if !strings.Contains(errs.Text, "Market 正常") {
+		t.Fatalf("ops errors printed blank Market status: %q", errs.Text)
+	}
 }

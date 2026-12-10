@@ -243,7 +243,7 @@ func TestPriceOneRankAndCommandParsing(t *testing.T) {
 	}
 	r := d.send("/price rolling_guard 0")
 	if strings.Contains(r.Text, "Mixed") || !strings.Contains(r.Text, "最低卖价 8 p") || !strings.Contains(r.Text, "/top 有限订单样本") ||
-		!strings.Contains(r.Text, "<Seller> · 网站在线") {
+		!strings.Contains(r.Text, "&lt;Seller&gt; · 网站在线") || strings.Contains(r.Text, "<Seller>") {
 		t.Fatal(r.Text)
 	}
 }

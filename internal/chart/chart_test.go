@@ -2,6 +2,8 @@ package chart
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"image/png"
 	"testing"
 	"time"
@@ -103,5 +105,10 @@ func TestRenderFiltersOutOfWindowAndDrawsIsolatedBaseline(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("isolated baseline point was not drawn")
+	}
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if out, err := Render(cancelled, "cancelled", "attr", start, end, data); !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatalf("cancelled Render returned len=%d err=%v, want nil, context.Canceled", len(out), err)
 	}
 }

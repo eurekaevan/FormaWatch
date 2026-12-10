@@ -17,6 +17,7 @@ import (
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
+	"formawatch/internal/metrics"
 )
 
 type Client struct {
@@ -206,6 +207,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 }
 
 func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (_ string, result error) {
+	waitDone := metrics.Time(ctx, metrics.MarketWait)
 	idle := ctx.Value(idleRequest{}) != nil
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -251,6 +253,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 		}
 		return "", fmt.Errorf("market limiter: %w", err)
 	}
+	waitDone()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
 	if err != nil {
 		return "", fmt.Errorf("build market request: %w", err)
@@ -260,13 +263,30 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	req.Header.Set("Crossplay", strconv.FormatBool(q.Crossplay))
 	req.Header.Set("Language", q.Language)
 	req.Header.Set("User-Agent", c.agent)
+	result = errSnapshotInterrupted
 	defer func() {
+		if result != nil {
+			metrics.Inc(ctx, metrics.MarketFailure)
+		} else {
+			metrics.Inc(ctx, metrics.MarketSuccess)
+		}
 		if result != nil && ctx.Err() != nil {
 			return
 		}
 		c.record(result)
 	}()
+	metrics.Inc(ctx, metrics.MarketRequests)
+	netDone := metrics.Time(ctx, metrics.MarketRequest)
 	status, delay, body, err := httpx.Do(c.http, req, 16<<20)
+	netDone()
+	switch {
+	case status == 403:
+		metrics.Inc(ctx, metrics.Market403)
+	case status == 429:
+		metrics.Inc(ctx, metrics.Market429)
+	case status >= 500 && status < 600:
+		metrics.Inc(ctx, metrics.Market5xx)
+	}
 	if err != nil {
 		return "", err
 	}

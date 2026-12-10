@@ -3,6 +3,8 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -66,5 +68,24 @@ func TestGracefulShutdownAndLimit(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("workers failed to stop")
+	}
+}
+
+func TestPollingCapacitySeparatesSharedAndIndependentDemand(t *testing.T) {
+	var rules []domain.Rule
+	for n := range 100 {
+		rules = append(rules, domain.Rule{ID: fmt.Sprint(n), Slug: fmt.Sprintf("item-%d", n), Enabled: true, Interval: time.Minute})
+	}
+	independent := pollingCapacity(update(nil, rules))
+	if independent.QueryGroups != 100 || independent.ActiveRules != 100 || math.Abs(independent.PollingRPS-100.0/60) > 1e-12 {
+		t.Fatalf("independent demand: %+v", independent)
+	}
+	for n := range rules {
+		rules[n].Slug = "shared"
+	}
+	rules[0].Interval = 30 * time.Second
+	shared := pollingCapacity(update(nil, rules))
+	if shared.QueryGroups != 1 || math.Abs(shared.PollingRPS-1.0/30) > 1e-12 || math.Abs(shared.UnsharedRPS-101.0/60) > 1e-12 {
+		t.Fatalf("shared demand: %+v", shared)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
 	"formawatch/internal/storage"
+	"formawatch/internal/telegram"
 )
 
 func modeLabel(r domain.Rule) string {
@@ -46,19 +47,21 @@ func (i *interaction) menu(ctx context.Context) error {
 		return err
 	}
 	marketHealth := i.bot.Market.Health()
-	status := "等待采样"
+	statusIcon, status := "🟡", "等待采样"
 	if marketHealth.Error != "" {
-		status = "暂不可用"
+		statusIcon, status = "🔴", "暂不可用"
 	} else if !marketHealth.LastSuccess.IsZero() {
-		status = "可用"
+		statusIcon, status = "🟢", "可用"
 	}
-	text := fmt.Sprintf("FormaWatch v%s\n市场 API %s · 最近有效数据 %s\n监控 %d 运行中 · %d 已暂停\n今日价格预警 %d 条\n\n直接发送商品名称即可搜索。",
-		i.bot.Version, status, i.time(ctx, marketHealth.LastData), h.Active, h.Paused, count)
+	summary := fmt.Sprintf("%s <b>市场 API</b>：%s · 最近有效数据 <code>%s</code>\n📡 <b>监控规则</b>：<code>%d</code> 运行中 · <code>%d</code> 已暂停\n🔔 <b>今日价格预警</b>：<code>%d</code> 条",
+		statusIcon, status, esc(i.time(ctx, marketHealth.LastData)), h.Active, h.Paused, count)
+	text := fmt.Sprintf("📊 <b>FormaWatch v%s</b>\n\n<blockquote>%s</blockquote>\n\n<i>直接发送商品中英文名称或 slug 即可搜索行情。</i>",
+		esc(i.bot.Version), summary)
 	return i.view(text, "menu",
-		[]choice{button("搜索商品", "cmd search"), button("我的监控", "cmd list")},
-		[]choice{button("我的交易", "cmd trade"), button("市场机会", "screener")},
-		[]choice{button("收藏商品", "collection favorite 0"), button("最近预警", "alerts all 7d 0")},
-		[]choice{button("偏好设置", "cmd settings"), button("系统状态", "cmd status")})
+		[]choice{button("🔍 搜索商品", "cmd search"), button("📋 我的监控", "cmd list")},
+		[]choice{button("📒 我的交易", "cmd trade"), button("🔥 市场机会", "screener")},
+		[]choice{button("⭐ 收藏商品", "collection favorite 0"), button("🔔 最近预警", "alerts all 7d 0")},
+		[]choice{button("⚙️ 偏好设置", "cmd settings"), button("🩺 系统状态", "cmd status")})
 }
 
 func snapshotLabel(w storage.WatchSummary, now time.Time) string {
@@ -99,56 +102,69 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 		return i.dashboard(ctx, last)
 	}
 	i.session.ListPage = page
-	text := fmt.Sprintf("我的监控 · %d 条 · 第 %d/%d 页", total, page+1, last+1)
+	f := i.session.Filter
+	filterName := map[string]string{"": "全部", "all": "全部", "active": "运行中", "paused": "已暂停", "completed": "已完成", "new_low": "新低价", "threshold": "固定目标价", "intelligent": "智能监控"}[f]
+	sortName := map[string]string{"": "最近预警", "warning": "最近预警", "created": "最近创建", "price": "当前价格", "drop": "纪录跌幅", "state": "运行状态"}[i.session.Sort]
+	text := fmt.Sprintf("📋 <b>我的监控</b> · <code>%d</code> 条 · 第 <code>%d/%d</code> 页\n<i>筛选：%s · 排序：%s</i>",
+		total, page+1, last+1, filterName, sortName)
 	rows := [][]choice{
-		{button("全部", "watch-filter all"), button("运行中", "watch-filter active"), button("已暂停", "watch-filter paused"), button("已完成", "watch-filter completed")},
-		{button("新低价", "watch-filter new_low"), button("固定目标价", "watch-filter threshold"), button("排序", "watch-sort-menu")},
-		{button("智能监控", "watch-filter intelligent")},
+		{button(markSelected(f == "" || f == "all", "全部"), "watch-filter all"),
+			button(markSelected(f == "active", "运行中"), "watch-filter active"),
+			button(markSelected(f == "paused", "已暂停"), "watch-filter paused"),
+			button(markSelected(f == "completed", "已完成"), "watch-filter completed")},
+		{button(markSelected(f == "new_low", "新低价"), "watch-filter new_low"),
+			button(markSelected(f == "threshold", "固定目标价"), "watch-filter threshold"),
+			button(markSelected(f == "intelligent", "智能监控"), "watch-filter intelligent"),
+			button("↕️ 排序", "watch-sort-menu")},
 	}
 	locale := i.locale(ctx)
 	for _, w := range list {
 		r := w.Rule
 		name := displaySummaryName(w, locale)
-		text += "\n\n" + name + " · " + modeLabel(r) + " · " + lifecycleLabel(r)
+		header := fmt.Sprintf("%s <b>%s</b> · <code>%s</code>", lifecycleIcon(r), esc(name), esc(modeLabel(r)))
 		if attr := attributes(r); attr != "" {
-			text += " · " + attr
+			header += " · <code>" + esc(attr) + "</code>"
 		}
+		var body []string
 		if r.WatchMode().Intelligent() {
 			state, err := i.bot.Store.StrategyState(ctx, r.ID)
 			if err != nil {
 				return err
 			}
 			if w.Outcome == "error" || w.Outcome == "paused" {
-				text += "\n检查失败 · " + i.time(ctx, w.Task)
+				body = append(body, "⚠️ 检查失败 · "+esc(i.time(ctx, w.Task)))
 			}
-			text += "\n" + i.signalDetails(ctx, r, state)
+			body = append(body, esc(i.signalDetails(ctx, r, state)))
 		} else {
-			text += "\n" + snapshotLabel(w, i.now) + " · 采样 " + i.time(ctx, w.Sample)
+			line := esc(snapshotLabel(w, i.now)) + " · 采样 " + esc(i.time(ctx, w.Sample))
+			if r.WatchMode() == domain.Threshold {
+				line += fmt.Sprintf(" · <b>目标 %d p</b>", r.Target)
+			}
+			body = append(body, line)
 		}
 		if r.WatchMode() == domain.NewLow && w.Low.Initial > 0 {
-			text += fmt.Sprintf("\n初始 %d p · 最近有效 %d p · 历史最低 %d p\n相对初始 %s · 纪录跌幅 %s · 突破 %d 次",
-				w.Low.Initial, w.Low.Current, w.Low.Lowest, domain.PriceDrop(w.Low.Initial, w.Low.Current), domain.PriceDrop(w.Low.Initial, w.Low.Lowest), w.Low.Breaks)
-		} else if r.WatchMode() == domain.Threshold {
-			text += fmt.Sprintf(" · 目标 %d p", r.Target)
+			body = append(body, fmt.Sprintf("初始 <code>%d p</code> · 最近有效 <code>%d p</code> · <b>历史最低 %d p</b>", w.Low.Initial, w.Low.Current, w.Low.Lowest))
+			body = append(body, fmt.Sprintf("相对初始 %s · 纪录跌幅 %s · 突破 <code>%d</code> 次", esc(domain.PriceDrop(w.Low.Initial, w.Low.Current)), esc(domain.PriceDrop(w.Low.Initial, w.Low.Lowest)), w.Low.Breaks))
 		}
 		if !w.Warning.IsZero() {
-			text += "\n最近预警 " + i.time(ctx, w.Warning)
+			body = append(body, "🔔 最近预警 "+esc(i.time(ctx, w.Warning)))
 		}
+		text += "\n\n" + header + "\n<blockquote>" + strings.Join(body, "\n") + "</blockquote>"
 		row := []choice{ruleChoice(r, name, "detail")}
 		switch r.Lifecycle() {
 		case "active":
-			row = append(row, ruleChoice(r, "暂停", "pause"))
+			row = append(row, ruleChoice(r, "⏸ 暂停", "pause"))
 		case "paused":
-			row = append(row, ruleChoice(r, "恢复", "resume"))
+			row = append(row, ruleChoice(r, "▶ 恢复", "resume"))
 		case "completed":
-			row = append(row, ruleChoice(r, "重新激活", "reactivate"))
+			row = append(row, ruleChoice(r, "🔄 重新激活", "reactivate"))
 		}
 		rows = append(rows, row)
 	}
 	if len(list) == 0 {
-		text += "\n暂无符合条件的监控。"
+		text += "\n\n<i>暂无符合条件的监控。</i>"
 	}
-	rows = append(rows, pager(page, last, "watch-page "), []choice{button("批量管理", "batch-menu"), button("搜索商品", "cmd search"), button("主菜单", "cmd start")})
+	rows = append(rows, pager(page, last, "watch-page "), []choice{button("🧰 批量管理", "batch-menu"), button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
 	return i.view(text, "watchlist", rows...)
 }
 
@@ -198,19 +214,21 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 	if err != nil {
 		return err
 	}
-	text := "最近预警 · 历史采样"
+	text := fmt.Sprintf("🔔 <b>最近预警</b> · <i>历史采样（%s）</i>", esc(period))
 	rows := [][]choice{
-		{button("全部", "alerts all "+period+" 0"), button("新低价", "alerts new_low "+period+" 0"), button("固定阈值", "alerts threshold "+period+" 0")},
-		{button("智能监控", "alerts intelligent "+period+" 0")},
-		{button("24 小时", "alerts "+filter+" 24h 0"), button("7 天", "alerts "+filter+" 7d 0")},
+		{button(markSelected(filter == "all", "全部"), "alerts all "+period+" 0"),
+			button(markSelected(filter == "new_low", "新低价"), "alerts new_low "+period+" 0"),
+			button(markSelected(filter == "threshold", "固定阈值"), "alerts threshold "+period+" 0"),
+			button(markSelected(filter == "intelligent", "智能监控"), "alerts intelligent "+period+" 0")},
+		{button(markSelected(period == "24h", "24 小时"), "alerts "+filter+" 24h 0"),
+			button(markSelected(period != "24h", "7 天"), "alerts "+filter+" 7d 0")},
 	}
 	i.session.Alerts = list
 	i.session.Return = "alerts " + arg
 	for n, a := range list {
-		if a.Kind == "threshold" {
-			text += "\n\n固定阈值"
-		} else {
-			text += "\n\n" + modeLabel(domain.Rule{Mode: domain.WatchMode(a.Kind)})
+		kindText := "固定阈值"
+		if a.Kind != "threshold" {
+			kindText = modeLabel(domain.Rule{Mode: domain.WatchMode(a.Kind)})
 		}
 		label := a.Slug
 		item, err := i.bot.Store.CatalogItem(ctx, a.Slug)
@@ -220,17 +238,18 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 		if item.ID != "" {
 			label = displayName(item, i.locale(ctx))
 		}
-		text += " · " + label + " · " + priceValue(alertPrice(a)) + "\n" + i.time(ctx, a.At) + " · " + alertStatus(a)
+		text += fmt.Sprintf("\n\n<b>%s</b> · <code>%s</code> · <b>%s</b>\n<blockquote>🕒 %s · %s</blockquote>",
+			esc(label), esc(kindText), esc(priceValue(alertPrice(a))), esc(i.time(ctx, a.At)), esc(alertStatus(a)))
 		rows = append(rows, []choice{button(label, "alert-detail "+strconv.Itoa(n))})
 	}
 	if len(list) == 0 {
-		text += "\n暂无预警。"
+		text += "\n\n<i>暂无预警记录。</i>"
 	}
 	last := page
 	if more {
 		last++
 	}
-	rows = append(rows, pager(page, last, "alerts "+filter+" "+period+" "), []choice{button("主菜单", "cmd start")})
+	rows = append(rows, pager(page, last, "alerts "+filter+" "+period+" "), []choice{button("🏠 主菜单", "cmd start")})
 	return i.view(text, "alerts", rows...)
 }
 
@@ -239,10 +258,13 @@ func alertPrice(a storage.Alert) *int {
 		return a.Price
 	}
 	for _, line := range strings.Split(a.Text, "\n") {
-		if raw, ok := strings.CutPrefix(line, "挂牌价："); ok {
-			if f := strings.Fields(raw); len(f) > 0 {
-				if n, ok := parseInt(f[0]); ok {
-					return &n
+		plain := strings.TrimSpace(telegram.StripHTML(line))
+		for _, prefix := range []string{"挂牌价：", "本轮最低挂牌价：", "当前挂牌价："} {
+			if _, raw, ok := strings.Cut(plain, prefix); ok {
+				if f := strings.Fields(raw); len(f) > 0 {
+					if n, ok := parseInt(f[0]); ok {
+						return &n
+					}
 				}
 			}
 		}
@@ -267,21 +289,22 @@ func (i *interaction) alertDetail(ctx context.Context, index int) error {
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("历史采样 · %s\n采集 %s · %s\n触发价格 %s", a.Slug, i.time(ctx, a.At), alertStatus(a), priceValue(alertPrice(a)))
+	text := fmt.Sprintf("🔔 <b>预警详情</b> · <code>%s</code>\n<blockquote>🕒 <b>采集</b>：%s · %s\n💰 <b>触发价格</b>：<code>%s</code></blockquote>",
+		esc(a.Slug), esc(i.time(ctx, a.At)), esc(alertStatus(a)), esc(priceValue(alertPrice(a))))
 	if a.Text != "" {
-		text += "\n\n" + i.localizedNotice(ctx, a.Text)
+		text += "\n\n" + safeStoredNotice(i.localizedNotice(ctx, a.Text))
 	}
-	rows := [][]choice{{button("重新查询市场价格", "item-open "+a.Slug), link("打开市场", itemURL(a.Slug))}}
+	rows := [][]choice{{button("🔄 重新查询市场价格", "item-open "+a.Slug), link("🌐 打开市场", itemURL(a.Slug))}}
 	if r.ID != "" {
-		text += "\n关联监控 · " + modeLabel(r) + " · " + lifecycleLabel(r)
+		text += fmt.Sprintf("\n\n📌 <b>关联监控</b> · <code>%s</code> · %s", esc(modeLabel(r)), esc(lifecycleLabel(r)))
 		if r.Slug == a.Slug {
-			rows[0][0] = ruleChoice(r, "重新查询市场价格", "price")
+			rows[0][0] = ruleChoice(r, "🔄 重新查询市场价格", "price")
 		}
 		if !r.Removed {
-			rows = append(rows, []choice{ruleChoice(r, "查看监控", "detail")})
+			rows = append(rows, []choice{ruleChoice(r, "📋 查看监控", "detail")})
 		}
 	}
-	rows = append(rows, []choice{button("返回预警", i.session.Return), button("主菜单", "cmd start")})
+	rows = append(rows, []choice{button("⬅ 返回预警", i.session.Return), button("🏠 主菜单", "cmd start")})
 	return i.view(text, "alert-detail", rows...)
 }
 
@@ -308,8 +331,8 @@ func (i *interaction) batchSelection(ctx context.Context, mode string, page int)
 		}
 		rows = append(rows, []choice{ruleChoice(w.Rule, label, "batch-select")})
 	}
-	text := fmt.Sprintf("选择监控 · 已选 %d 条", len(i.session.Selection))
-	rows = append(rows, pager(page, max(total-1, 0)/size, "batch-page "), []choice{button("继续确认", "batch-confirm"), button("返回", "batch-menu")})
+	text := fmt.Sprintf("🧰 <b>批量选择监控</b> · 已选 <code>%d</code> 条", len(i.session.Selection))
+	rows = append(rows, pager(page, max(total-1, 0)/size, "batch-page "), []choice{button("✅ 继续确认", "batch-confirm"), button("⬅ 返回", "batch-menu")})
 	return i.view(text, "batch-select", rows...)
 }
 
@@ -321,15 +344,16 @@ func (i *interaction) batchConfirm() error {
 	if i.session.BatchMode == "paused" {
 		verb = "恢复"
 	}
-	return i.view(fmt.Sprintf("确认%s选中的 %d 条监控？", verb, len(i.session.Selection)), "batch-confirm",
-		[]choice{button("确认"+verb, "batch-apply"), button("返回", "batch-menu")})
+	return i.view(fmt.Sprintf("⚠️ <b>确认%s选中的 %d 条监控？</b>", verb, len(i.session.Selection)), "batch-confirm",
+		[]choice{button("✅ 确认"+verb, "batch-apply"), button("⬅ 返回", "batch-menu")})
 }
 
 func (i *interaction) batchAction(ctx context.Context, kind, arg string) error {
 	switch kind {
 	case "batch-menu":
-		return i.view("批量管理", "batch-menu", []choice{button("选择要暂停的监控", "batch-open active"), button("选择要恢复的监控", "batch-open paused")},
-			[]choice{button("暂停全部运行中规则", "batch-all"), button("返回监控", "watch-page "+strconv.Itoa(i.session.ListPage))})
+		return i.view("🧰 <b>批量管理</b>\n<i>选择要批量暂停或恢复的监控规则。</i>", "batch-menu",
+			[]choice{button("⏸ 选择要暂停的监控", "batch-open active"), button("▶ 选择要恢复的监控", "batch-open paused")},
+			[]choice{button("⏸ 暂停全部运行中规则", "batch-all"), button("⬅ 返回监控", "watch-page "+strconv.Itoa(i.session.ListPage))})
 	case "batch-open":
 		i.session.BatchMode, i.session.Selection = arg, map[string]int64{}
 		return i.batchSelection(ctx, arg, 0)
@@ -375,8 +399,8 @@ func (i *interaction) batchAction(ctx context.Context, kind, arg string) error {
 		}
 
 		i.resolveBatch = func(ok, conflict int) {
-			_ = i.view(fmt.Sprintf("批量操作完成 · 成功 %d 条 · 状态已变更 %d 条", ok, conflict), "batch-done",
-				[]choice{button("返回监控", "watch-page 0"), button("主菜单", "cmd start")})
+			_ = i.view(fmt.Sprintf("✅ <b>批量操作完成</b>\n<blockquote>成功 %d 条 · 状态已变更 %d 条</blockquote>", ok, conflict), "batch-done",
+				[]choice{button("📋 返回监控", "watch-page 0"), button("🏠 主菜单", "cmd start")})
 		}
 		i.resolveBatch(0, 0)
 		return nil

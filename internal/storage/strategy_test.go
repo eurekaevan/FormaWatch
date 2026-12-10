@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,6 +252,58 @@ func TestSmartLowArmingAndTransactionalEvents(t *testing.T) {
 	}
 }
 
+func TestStrategyResetClearsCooldownAndSubMillisecondBounds(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "reset-bounds.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	t0 := time.Date(2026, 8, 26, 12, 0, 0, 0, time.UTC)
+	r := marketRule(domain.NewHigh)
+	r.Side = "buy"
+	r.Cooldown = time.Hour
+	if err := s.BootstrapRules(ctx, []domain.Rule{r}, "dest", t0); err != nil {
+		t.Fatal(err)
+	}
+	item := domain.Item{Slug: r.Slug, Name: "Test Item"}
+	bid := func(at time.Time, price int) Observation {
+		t.Helper()
+		obs, err := s.Observe(ctx, r, item, "test", []domain.Order{{ID: fmt.Sprintf("b-%d", at.UnixMilli()), Side: "buy", Platinum: price, Quantity: 1, User: domain.User{Name: "Buyer", Status: "ingame"}}}, at, "dest", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return obs
+	}
+	bid(t0, 50)
+	if obs := bid(t0.Add(time.Minute), 70); obs.Queued != 1 {
+		t.Fatalf("expected initial new_high alert: %+v", obs)
+	}
+	// Reset strategy 2 minutes later (well inside the 1h cooldown window).
+	resetAt := t0.Add(2 * time.Minute)
+	if err := s.ChangeRule(ctx, RuleChange{Rule: r, ResetLow: true}, resetAt); err != nil {
+		t.Fatal(err)
+	}
+	r.Revision++
+	bid(resetAt.Add(time.Minute), 40)
+	// Post-reset new high must NOT be suppressed by pre-reset event cooldown.
+	if obs := bid(resetAt.Add(2*time.Minute), 60); obs.Queued != 1 {
+		t.Fatalf("pre-reset event suppressed post-reset strategy alert: %+v", obs)
+	}
+
+	// Sub-millisecond [from, to) query bounds must exclude samples before from and include samples before to.
+	series := r.SeriesKey("buy")
+	from := t0.Add(500 * time.Microsecond) // strictly after t0 (0ms)
+	to := t0.Add(time.Minute + 500*time.Microsecond) // strictly after t0+1m
+	points, quality, err := s.AnalyticalSeries(ctx, series, from, to, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(points) != 1 || !points[0].At.Equal(t0.Add(time.Minute)) || quality.Samples != 1 {
+		t.Fatalf("sub-millisecond [from, to) mismatch: points=%+v quality=%+v", points, quality)
+	}
+}
+
 func BenchmarkReadSeries90Days(b *testing.B) {
 	path := filepath.Join(b.TempDir(), "market.db")
 	ctx := context.Background()
@@ -286,6 +339,49 @@ func BenchmarkReadSeries90Days(b *testing.B) {
 	if info, err := os.Stat(path + "-wal"); err == nil {
 		b.ReportMetric(float64(info.Size()), "wal-B")
 	}
+}
+
+func BenchmarkWriteDuringHistory(b *testing.B) {
+	ctx := b.Context()
+	s, err := Open(ctx, filepath.Join(b.TempDir(), "mixed.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	from := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	series := marketRule(domain.Threshold).SeriesKey("sell")
+	if _, err = s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (
+		SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n+1<129600
+	) INSERT INTO price_samples(series,collected_at,price,listings,api_version)
+	SELECT ?,?+n*60000,CASE WHEN n%7!=0 THEN 80+(n%41) END,4,'fixture' FROM minutes`, series, from.UnixMilli()); err != nil {
+		b.Fatal(err)
+	}
+	var elapsed, maxWait time.Duration
+	before := s.db.Stats()
+	for b.Loop() {
+		read := make(chan error, 1)
+		go func() {
+			_, err := s.ReadSeries(ctx, series, from, from.Add(90*24*time.Hour))
+			read <- err
+		}()
+		// Give the range query a head start, as when an ongoing analysis
+		// overlaps a new price observation.
+		time.Sleep(5 * time.Millisecond)
+		start := time.Now()
+		err := s.PauseMarket(ctx, start)
+		cost := time.Since(start)
+		elapsed += cost
+		maxWait = max(maxWait, cost)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := <-read; err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportMetric(float64(elapsed.Nanoseconds())/float64(b.N), "write-ns/op")
+	b.ReportMetric(float64(maxWait.Nanoseconds()), "write-max-ns")
+	b.ReportMetric(float64((s.db.Stats().WaitDuration-before.WaitDuration).Nanoseconds())/float64(b.N), "db-wait-ns/op")
 }
 
 func TestRawSamplePagesKeepBothDirectionsAndEmptyResponse(t *testing.T) {
@@ -466,5 +562,46 @@ func TestAuditRegressionsStorage(t *testing.T) {
 	pools, _, err := s.Collection(ctx, key, "pools", 0, 30)
 	if err != nil || len(pools) != 25 {
 		t.Fatalf("pools evicted: len=%d err=%v", len(pools), err)
+	}
+}
+
+func BenchmarkHistoryRanges(b *testing.B) {
+	now := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	s, err := Open(b.Context(), filepath.Join(b.TempDir(), "range.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+	series := marketRule(domain.Threshold).SeriesKey("sell")
+	start := now.Add(-90 * 24 * time.Hour)
+	if _, err := s.db.ExecContext(b.Context(), `WITH RECURSIVE n(v) AS (VALUES(0) UNION ALL SELECT v+1 FROM n WHERE v<129599)
+	INSERT INTO price_samples(series,collected_at,price,listings,api_version,observation_source)
+	SELECT ?,?+v*60000,CASE WHEN v%123<110 AND v/1200%3!=0 THEN 80+v%41 END,3,'fixture',
+	CASE WHEN v%3=0 THEN 'manual' ELSE 'scheduled' END FROM n`, series, start.UnixMilli()); err != nil {
+		b.Fatal(err)
+	}
+	var sqlite, journal string
+	var synchronous, checkpoint int
+	for _, pragma := range []struct {
+		sql    string
+		target any
+	}{
+		{"SELECT sqlite_version()", &sqlite}, {"PRAGMA journal_mode", &journal},
+		{"PRAGMA synchronous", &synchronous}, {"PRAGMA wal_autocheckpoint", &checkpoint},
+	} {
+		if err := s.db.QueryRowContext(b.Context(), pragma.sql).Scan(pragma.target); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Logf("SQLite %s journal_mode=%s synchronous=%d wal_autocheckpoint=%d", sqlite, journal, synchronous, checkpoint)
+	for _, days := range []int{7, 30, 90} {
+		b.Run(fmt.Sprintf("%dd-gaps", days), func(b *testing.B) {
+			from := now.Add(time.Duration(-days) * 24 * time.Hour)
+			for b.Loop() {
+				if _, quality, err := s.AnalyticalSeries(b.Context(), series, from, now, false); err != nil || quality.Samples < days*500 {
+					b.Fatalf("history samples=%d: %v", quality.Samples, err)
+				}
+			}
+		})
 	}
 }

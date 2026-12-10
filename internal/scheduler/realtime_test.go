@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -23,15 +24,34 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
 	"formawatch/internal/market/ws"
+	"formawatch/internal/metrics"
 	"formawatch/internal/monitor"
 	"formawatch/internal/storage"
 	"formawatch/internal/testhttp"
 )
 
 func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 9*time.Second)
+	for _, count := range []int{5, 10, 100} {
+		t.Run(strconv.Itoa(count), func(t *testing.T) {
+			t.Parallel()
+			testHybridConfirmationAndPeriodicIsolation(t, count)
+		})
+	}
+}
+
+func testHybridConfirmationAndPeriodicIsolation(t *testing.T, count int) {
+	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
 	defer cancel()
-	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "hybrid.db"))
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(configPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := config.Load(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := storage.Open(ctx, filepath.Join(dir, "hybrid.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,8 +61,7 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 	price.Store(60)
 	bid.Store(30)
 	var calls atomic.Int64
-	h := config.HTTP{}
-	client := market.New(testhttp.URL, "test", h, config.Market{RequestsPerSecond: 3}, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+	client := market.New(testhttp.URL, "test", cfg.HTTP, cfg.Market, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(r.URL.Path, "/v2/item/") {
 			_, _ = io.WriteString(w, `{"apiVersion":"2","error":null,"data":{"id":"item","slug":"fixture","i18n":{"en":{"name":"Test Item"},"zh-hans":{"name":"测试商品"}}}}`)
@@ -59,10 +78,14 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 		{ID: "rolling", Slug: "fixture", Side: "sell", Mode: domain.RollingLow},
 		{ID: "smart", Slug: "fixture", Side: "sell", Mode: domain.SmartLow},
 	}
+	for i := len(rules); i < count; i++ {
+		rules = append(rules, domain.Rule{ID: fmt.Sprintf("shared-%03d", i), Slug: "fixture", Side: "sell", Target: 50 + i%10, Execution: "hybrid"})
+	}
+	const interval = 8 * time.Second // Leave room for two confirmations using the default minimum interval.
 	for index := range rules {
 		r := &rules[index]
 		r.Enabled, r.Language, r.Platform, r.Crossplay, r.Source, r.Status = true, "en", "pc", true, "all", "ingame"
-		r.Interval, r.MinQuantity = 3*time.Second, 1
+		r.Interval, r.MinQuantity = interval, 1
 	}
 	if err := db.BootstrapRules(ctx, rules, "chat", time.Now()); err != nil {
 		t.Fatal(err)
@@ -100,13 +123,9 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	socket := ws.New("FormaWatch/test", server.Client(), time.Second, time.Millisecond)
+	socket := ws.New("FormaWatch/test", server.Client(), cfg.Realtime.ConnectTimeout.Duration, cfg.Realtime.SubscriptionDebounce.Duration)
 	socket.Endpoint = "ws" + strings.TrimPrefix(server.URL, "http")
-	rt := NewRealtime(socket, db, config.Realtime{
-		QueueCapacity: 16, CandidateTTL: config.Duration{Duration: 2 * time.Second},
-		MinimumInterval: config.Duration{Duration: 50 * time.Millisecond},
-		Coalesce:        config.Duration{Duration: 20 * time.Millisecond}, RequestsPerSecond: 3,
-	}, 3, client.PauseRemaining, log)
+	rt := NewRealtime(socket, db, cfg.Realtime, cfg.Market.RequestsPerSecond, client.PauseRemaining, log)
 	socket.OnConnected = rt.Reconnected
 	engine := monitor.Engine{Market: client, Store: db, Destination: "chat", MetadataTTL: time.Hour, Log: log}
 	done := make(chan error, 1)
@@ -155,12 +174,23 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 	ask, buy := testEvent("ask", "sell", 48), testEvent("bid", "buy", 46)
 	ask.ItemID, buy.ItemID = "item", "item"
 	events <- ask
-	events <- ask
 	events <- buy
-	eventually(t, ctx, func() bool { return rt.Stats().Queued == 3 })
+	const duplicates = 400
+	for range duplicates {
+		select {
+		case events <- ask:
+		case <-ctx.Done():
+			t.Fatal("WebSocket fixture stopped accepting events")
+		}
+	}
+	wantNotices := count - 2
+	eventually(t, ctx, func() bool {
+		m := rt.Stats()
+		return m.Queued == uint64(wantNotices) && m.Duplicate == duplicates
+	})
 	metrics := rt.Stats()
 	t.Logf("controlled confirmation=%s scheduled=%s queued=%s REST_confirmations=%d coalesced=%d duplicate=%d", metrics.ConfirmDelay, metrics.ScheduleDelay, metrics.OutboxDelay, metrics.Requests, metrics.Coalesced, metrics.Duplicate)
-	if metrics.Confirmed != 2 || metrics.Duplicate != 1 || metrics.Coalesced < 1 || calls.Load() != startCalls+2 {
+	if metrics.Confirmed != 2 || metrics.Coalesced < 1 || metrics.Failed != 0 || calls.Load() != startCalls+2 {
 		t.Fatalf("metrics=%+v requests=%d (base %d)", metrics, calls.Load(), startCalls)
 	}
 	for _, id := range []string{"low", "high", "threshold"} {
@@ -178,12 +208,14 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 	if err != nil || len(history.Points) != 1 || history.Points[0].Price != 30 {
 		t.Fatalf("event changed statistical history %+v, %v", history, err)
 	}
-	for range 3 {
+	seen := make(map[string]bool, wantNotices)
+	for range wantNotices {
 		at := time.Now()
 		n, _, err := db.Claim(ctx, "chat", at)
-		if err != nil || n.ID == 0 || !strings.Contains(n.Text, "确认来源：REST") || n.Source != "realtime" {
+		if err != nil || n.ID == 0 || !strings.Contains(n.Text, "确认来源：REST") || n.Source != "realtime" || seen[n.RuleID] {
 			t.Fatalf("notification id=%d source=%s err=%v", n.ID, n.Source, err)
 		}
+		seen[n.RuleID] = true
 		if err := db.Complete(ctx, n, "chat", "sent", 1, "", time.Time{}, time.Time{}, at); err != nil {
 			t.Fatal(err)
 		}
@@ -193,6 +225,8 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 	if n, _, err := db.Claim(ctx, "chat", time.Now()); err != nil || n.ID != 0 {
 		t.Fatalf("repeated price notification %d: %v", n.ID, err)
 	}
+	t.Logf("rules=%d subscription_groups=%d periodic_checks=%d fresh_order_requests=%d socket_frames=%d deduplicated=%d outbox_completed=%d",
+		count, socket.Status().Subscriptions, polled.Load(), calls.Load(), socket.Status().Received, metrics.Duplicate, len(seen))
 }
 
 func listing(id, side string, price int64) string {
@@ -406,5 +440,163 @@ func TestRealtimeCrossplayPauseOrderingAndStaleBatchBudget(t *testing.T) {
 	_, batch, _ = rt.nextFor(now.Add(5*time.Millisecond), nil, map[string]*scheduled{})
 	if batch != nil || rt.Stats().Requests != 0 || rt.Stats().QueueDepth != 0 {
 		t.Fatalf("stale batch consumed budget or remained queued: batch=%+v stats=%+v", batch, rt.Stats())
+	}
+}
+
+func TestHybridAlternatesBetweenDuePollingAndConfirmation(t *testing.T) {
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "fair.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	var rules []domain.Rule
+	for _, id := range []string{"a", "b", "c"} {
+		rules = append(rules, domain.Rule{ID: id, Slug: id, Enabled: true, Interval: time.Minute, Mode: domain.Threshold,
+			Execution: "hybrid", Side: "sell", Target: 10, Source: "all", Platform: "pc", Language: "en"})
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rt := NewRealtime(ws.New("test", nil, time.Second, time.Second), db, config.Realtime{
+		QueueCapacity: 8, CandidateTTL: config.Duration{Duration: time.Second}, RequestsPerSecond: .25,
+	}, 1, func() time.Duration { return 0 }, log)
+	rt.enqueue(rules[2], time.Now(), "one")
+	trace := make(chan string, 8)
+	finished := make(chan error, 1)
+	go func() {
+		finished <- RunHybrid(ctx, rules, 1, nil, db.Rules, func(_ context.Context, r []domain.Rule) error {
+			trace <- "poll:" + r[0].ID
+			return nil
+		}, nil, rt, func(_ context.Context, r []domain.Rule, _ market.Confirmation) (market.ConfirmationResult, error) {
+			trace <- "confirm:" + r[0].ID
+			return market.ConfirmationResult{}, nil
+		})
+	}()
+	defer func() { stop(); <-finished }()
+	for _, want := range []string{"poll:a", "confirm:c", "poll:b", "poll:c"} {
+		select {
+		case got := <-trace:
+			if got != want {
+				t.Fatalf("got %s, want %s", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatal("due work starved")
+		}
+	}
+}
+
+func TestHybridIndependentQueriesShareMarketBudget(t *testing.T) {
+	const ruleCount, budget = 100, 1
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(metrics.Start(t.Context(), start), 14*time.Second)
+	defer cancel()
+	metrics.SetBudget(ctx, budget)
+	db, err := storage.Open(ctx, filepath.Join(t.TempDir(), "budget.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	client := market.New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: budget}, testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"apiVersion":"2","data":[]}`)
+	}))
+	settings := config.Realtime{QueueCapacity: 128, CandidateTTL: config.Duration{Duration: 30 * time.Second},
+		Coalesce: config.Duration{Duration: 500 * time.Millisecond}, MinimumInterval: config.Duration{Duration: 5 * time.Second}, RequestsPerSecond: .25}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	rt := NewRealtime(ws.New("test", nil, time.Second, time.Second), db, settings, budget, client.PauseRemaining, log)
+	rules := make([]domain.Rule, ruleCount)
+	for i := range rules {
+		id := fmt.Sprintf("query-%03d", i)
+		rules[i] = domain.Rule{ID: id, Slug: id, Enabled: true, Interval: time.Minute, Execution: "hybrid",
+			Mode: domain.Threshold, Side: "sell", Target: 10, Source: "all", Platform: "pc", Language: "en"}
+	}
+	rules[len(rules)-1].Priority = 1
+	for _, r := range rules {
+		rt.enqueue(r, start.Add(-settings.Coalesce.Duration), r.ID)
+	}
+
+	type outcome struct {
+		kind, id string
+		at       time.Time
+		err      error
+	}
+	trace := make(chan outcome, 1)
+	check := func(ctx context.Context, rules []domain.Rule, kind string) error {
+		_, _, err := client.Orders(ctx, rules[0].Query())
+		select {
+		case trace <- outcome{kind, rules[0].ID, time.Now(), err}:
+		case <-ctx.Done():
+		}
+		return err
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- RunHybrid(ctx, rules, 1, nil, db.Rules,
+			func(ctx context.Context, rules []domain.Rule) error { return check(ctx, rules, "poll") }, nil, rt,
+			func(ctx context.Context, rules []domain.Rule, _ market.Confirmation) (market.ConfirmationResult, error) {
+				return market.ConfirmationResult{}, check(ctx, rules, "confirm")
+			})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Error(err)
+		}
+	}()
+	var first time.Time
+	var polls, confirmations int
+	for polls < 3 || confirmations < 2 {
+		select {
+		case got := <-trace:
+			if got.err != nil {
+				t.Fatal(got.err)
+			}
+			expectedSpacing := time.Duration(polls+confirmations) * time.Second
+			if first.IsZero() {
+				first = got.at
+				if got.kind != "poll" || got.id != rules[0].ID {
+					t.Fatalf("first due poll yielded to a confirmation: %+v", got)
+				}
+			} else if got.at.Sub(first)+20*time.Millisecond < expectedSpacing {
+				t.Fatalf("shared limiter allowed request %d at %s: %v", polls+confirmations+1, got.at.Sub(first), got)
+			}
+			if got.kind == "poll" {
+				polls++
+			} else {
+				confirmations++
+				if confirmations == 1 && (polls != 1 || got.id != rules[len(rules)-1].ID) {
+					t.Fatalf("confirmation starved or ignored priority: polls=%d, outcome=%+v", polls, got)
+				}
+			}
+		case <-ctx.Done():
+			t.Fatalf("due workload starved: polls=%d confirmations=%d", polls, confirmations)
+		}
+	}
+	schedule, realtime := metrics.Read(ctx).Schedule, rt.Stats()
+	if schedule.ActiveRules != ruleCount || schedule.QueryGroups != ruleCount || schedule.PendingRules == 0 ||
+		schedule.PollingRPS <= budget || realtime.QueueDepth == 0 {
+		t.Fatalf("expected ongoing overload in both queues: %+v %+v", schedule, realtime)
+	}
+	t.Logf("rules=%d groups=%d polling_demand=%.3f budget=%d polls=%d confirmations=%d pending_rules=%d candidate_groups=%d",
+		ruleCount, schedule.QueryGroups, schedule.PollingRPS, budget, polls, confirmations, schedule.PendingRules, realtime.QueueDepth)
+}
+
+func TestRealtimeEnqueuePrunesExpiredBeforeDropping(t *testing.T) {
+	rt := NewRealtime(nil, nil, config.Realtime{
+		QueueCapacity: 1, RequestsPerSecond: 1,
+		Coalesce: config.Duration{Duration: time.Millisecond}, CandidateTTL: config.Duration{Duration: 10 * time.Second},
+	}, 4, func() time.Duration { return 0 }, nil)
+	r1 := domain.Rule{ID: "r1", Slug: "item-1", Side: "sell", Source: "all", Platform: "pc", Status: "any", Target: 50, Revision: 1}
+	r2 := domain.Rule{ID: "r2", Slug: "item-2", Side: "sell", Source: "all", Platform: "pc", Status: "any", Target: 50, Revision: 1}
+	t0 := time.Now()
+	if !rt.enqueueOrder(r1, t0, "ord-old", true) {
+		t.Fatal("initial enqueue failed")
+	}
+	// After r1 expires, enqueueing a fresh r2 must sweep expired r1 instead of dropping r2.
+	if !rt.enqueueOrder(r2, t0.Add(15*time.Second), "ord-new", true) {
+		t.Fatal("fresh event dropped while expired entry occupied queue capacity")
+	}
+	stats := rt.Stats()
+	if stats.Expired != 1 || stats.Dropped != 0 || stats.QueueDepth != 1 {
+		t.Fatalf("unexpected stats after pruning expired entry: %+v", stats)
 	}
 }

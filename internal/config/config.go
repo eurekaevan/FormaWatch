@@ -84,14 +84,14 @@ type Watch struct {
 	Source          string           `toml:"order_source"`
 	Interval        *Duration        `toml:"interval"`
 	Cooldown        *Duration        `toml:"cooldown"`
-	PerTrade        int              `toml:"per_trade"`
-	WindowDays      int              `toml:"window_days"`
-	MinSamples      int              `toml:"min_samples"`
-	CoveragePercent int              `toml:"coverage_percent"`
-	CoverageHours   int              `toml:"coverage_hours"`
-	DiscountPercent int              `toml:"discount_percent"`
-	MinChange       int              `toml:"min_change"`
-	Percentile      int              `toml:"percentile"`
+	PerTrade        *int             `toml:"per_trade"`
+	WindowDays      *int             `toml:"window_days"`
+	MinSamples      *int             `toml:"min_samples"`
+	CoveragePercent *int             `toml:"coverage_percent"`
+	CoverageHours   *int             `toml:"coverage_hours"`
+	DiscountPercent *int             `toml:"discount_percent"`
+	MinChange       *int             `toml:"min_change"`
+	Percentile      *int             `toml:"percentile"`
 }
 
 type Config struct {
@@ -251,10 +251,26 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		Crossplay: value(w.Crossplay, c.Market.Crossplay), Enabled: value(w.Enabled, true),
 		MinQuantity: value(w.MinQuantity, 1), Interval: value(w.Interval, c.Monitoring.Interval).Duration,
 		Cooldown: value(w.Cooldown, c.Monitoring.Cooldown).Duration,
-		PerTrade: w.PerTrade, Execution: w.Execution, Priority: w.Priority,
-		Signal: domain.SignalPolicy{Days: w.WindowDays, MinSamples: w.MinSamples,
-			CoveragePercent: w.CoveragePercent, CoverageHours: w.CoverageHours,
-			Discount: w.DiscountPercent, MinChange: w.MinChange, Percentile: w.Percentile},
+		PerTrade: value(w.PerTrade, 0), Execution: w.Execution, Priority: w.Priority,
+		Signal: domain.SignalPolicy{Days: value(w.WindowDays, 0), MinSamples: value(w.MinSamples, 0),
+			CoveragePercent: value(w.CoveragePercent, 0), CoverageHours: value(w.CoverageHours, 0),
+			Discount: value(w.DiscountPercent, 0), MinChange: value(w.MinChange, 0), Percentile: value(w.Percentile, 0)},
+	}
+	if w.PerTrade != nil && (*w.PerTrade < 1 || *w.PerTrade > 6 || !r.WatchMode().Intelligent()) {
+		return r, errors.New("per_trade must be 1–6 and applies to intelligent monitoring")
+	}
+	for _, field := range []struct {
+		ptr  *int
+		name string
+	}{
+		{w.WindowDays, "window_days"}, {w.MinSamples, "min_samples"},
+		{w.CoveragePercent, "coverage_percent"}, {w.CoverageHours, "coverage_hours"},
+		{w.DiscountPercent, "discount_percent"}, {w.MinChange, "min_change"},
+		{w.Percentile, "percentile"},
+	} {
+		if field.ptr != nil && *field.ptr <= 0 {
+			return r, fmt.Errorf("%s must be positive", field.name)
+		}
 	}
 	if r.WatchMode() == domain.NewLow {
 		r.Side = inherit(w.Side, "sell")

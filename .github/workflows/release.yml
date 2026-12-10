@@ -32,6 +32,14 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.version == 'v0.7.0'
+        with:
+          persist-credentials: false
+      - name: Check constrained 24-hour soak evidence
+        if: inputs.version == 'v0.7.0'
+        run: bash tests/perf/verify-soak.sh docs/v0.7.0-soak.json
+
   verify:
     needs: check-ref
     uses: ./.github/workflows/ci.yml
@@ -84,6 +92,8 @@ jobs:
             RELEASE_TITLE='Telegram Interaction, Reliability & Deployment Hardening'
           elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.6.0 ]]; then
             RELEASE_TITLE='Advanced Market Analytics & Trading Intelligence'
+          elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.7.0 ]]; then
+            RELEASE_TITLE='Performance, Scalability & Observability'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \

@@ -29,6 +29,9 @@ archives:
       - docs/upgrade.md
       - docs/recovery.md
       - docs/verification.md
+      - docs/performance.md
+      - docs/diagnostics.md
+      - docs/database.md
       - formawatch.example.toml
       - deploy/*.sh
       - deploy/formawatch.toml
@@ -38,6 +41,7 @@ archives:
       - tests/deploy/schema4-fixture.sql
       - tests/deploy/schema5-fixture.sql
       - tests/deploy/schema6-fixture.sql
+      - tests/deploy/schema7-fixture.sql
       - tests/deploy/baselines.tsv
       - tests/deploy/providers.py
 checksum:

@@ -102,31 +102,34 @@ func (p SignalPolicy) SmartSignal(price, anomaly int, median, cutoff float64) (n
 }
 
 func IntelligenceNotification(item Item, r Rule, order Order, at time.Time, baseline float64, count int, coverage time.Duration, stats Distribution, cutoff float64, reason string) string {
+	icon := map[WatchMode]string{NewHigh: "📈", RollingLow: "📉", SmartLow: "🎯"}[r.WatchMode()]
 	label := map[WatchMode]string{NewHigh: "历史新高", RollingLow: "滚动低价", SmartLow: "智能低价"}[r.WatchMode()]
 	why := map[string]string{
 		"higher_bid": "高于此前记录的最高买价", "window_low": "严格低于窗口内最低卖价",
 		"entered_discount_zone": "首次进入异常低价区间", "further_drop": "异常区间内进一步降价",
 	}[reason]
-	detail := fmt.Sprintf("此前基准：%.2f p", baseline)
+	meta := fmt.Sprintf("📊 <b>此前基准</b>：<code>%.2f p</code>", baseline)
+	if r.WatchMode() == SmartLow {
+		dropPct := 0.0
+		if stats.Median > 0 {
+			dropPct = 100 * (stats.Median - float64(order.Platinum)) / stats.Median
+		}
+		meta += fmt.Sprintf("\n📈 <b>历史分布</b>：历史中位数 <code>%.2f p</code> · P10 <code>%.2f p</code> · 低于中位数 <b>%.1f%%</b>", stats.Median, stats.P10, dropPct)
+		if p := r.SignalSettings(); p.Percentile != 10 {
+			meta += fmt.Sprintf("\n🎚 <b>触发分位 P%d</b>：<code>%.2f p</code>", p.Percentile, cutoff)
+		}
+	}
 	if r.WatchMode() != NewHigh {
 		p := r.SignalSettings()
 		coveragePct := 0.0
 		if w := p.Window(); w > 0 {
 			coveragePct = 100 * float64(coverage) / float64(w)
 		}
-		detail += fmt.Sprintf("\n窗口：%d 天 · 有效样本：%d · 时间覆盖：%.1f%%", p.Days, count, coveragePct)
+		meta += fmt.Sprintf("\n🗂 <b>样本覆盖</b>：%d 天 · 有效样本 <code>%d</code> · 时间覆盖 <code>%.1f%%</code>", p.Days, count, coveragePct)
 	}
-	if r.WatchMode() == SmartLow {
-		dropPct := 0.0
-		if stats.Median > 0 {
-			dropPct = 100 * (stats.Median - float64(order.Platinum)) / stats.Median
-		}
-		detail += fmt.Sprintf("\n历史中位数：%.2f p · P10：%.2f p · 低于中位数 %.1f%%", stats.Median, stats.P10, dropPct)
-		if p := r.SignalSettings(); p.Percentile != 10 {
-			detail += fmt.Sprintf("\n配置触发分位 P%d：%.2f p", p.Percentile, cutoff)
-		}
-	}
-	return fmt.Sprintf("%s · %s\n当前挂牌价：%d p / 笔（%d 件）\n%s\n触发原因：%s\n玩家：%s（%s）\n可见库存：%d\n采集时间：%s\nhttps://warframe.market/items/%s",
-		label, singleLine(item.Name, 160), order.Platinum, r.TradeUnit(), detail, why,
-		singleLine(order.User.Name, 100), singleLine(order.User.Status, 32), order.Quantity, at.UTC().Format(time.RFC3339), r.Slug)
+	meta += fmt.Sprintf("\n👤 <b>玩家</b>：%s（%s）· 可见库存 <code>%d</code>\n🕒 <b>采集时间</b>：%s",
+		escapeHTML(singleLine(order.User.Name, 100)), escapeHTML(playerStatusLabel(order.User.Status)), order.Quantity, at.UTC().Format(time.RFC3339))
+	link := "https://warframe.market/items/" + escapeHTML(r.Slug)
+	return fmt.Sprintf("%s <b>%s · %s</b>\n💰 <b>当前挂牌价：%d p</b> / 笔（<code>%d</code> 件）\n💡 <i>%s</i>\n\n<blockquote>%s</blockquote>\n\n🔗 <a href=\"%s\">Warframe Market</a>",
+		icon, label, escapeHTML(singleLine(item.Name, 160)), order.Platinum, r.TradeUnit(), escapeHTML(why), meta, link)
 }

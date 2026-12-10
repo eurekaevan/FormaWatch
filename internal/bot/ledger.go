@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/metrics"
 	"formawatch/internal/storage"
 )
 
@@ -105,14 +106,14 @@ func (i *interaction) startTrade(ctx context.Context, r domain.Rule, kind domain
 
 func (i *interaction) tradeInputPage(notice string) error {
 	t := i.session.Trade
-	text := tradeLabel(t.Kind) + " · " + t.Item.Label() + "\n发送 件数 实际总白金 [交易时间] [-- 备注]。\n例如 2 40 2026-12-01T12:00:00+08:00 -- 游戏内确认。省略时间使用当前时间。"
+	text := fmt.Sprintf("📒 <b>%s</b> · <code>%s</code>\n<blockquote>发送：<code>件数 实际总白金 [交易时间] [-- 备注]</code>\n示例：<code>2 40 2026-12-01T12:00:00+08:00 -- 游戏内确认</code>\n<i>省略时间则使用当前时间。</i></blockquote>", esc(tradeLabel(t.Kind)), esc(t.Item.Label()))
 	if t.Kind == domain.TradeOpening || t.Kind == domain.TradeRemove {
-		text += "\n未知成本或减少库存时，金额填 ?。零白金成本填 0。"
+		text += "\n<i>未知成本或减少库存时金额填 ?，零白金成本填 0。</i>"
 	}
 	if notice != "" {
-		text += "\n" + notice
+		text += "\n\n💬 <i>" + esc(notice) + "</i>"
 	}
-	return i.view(text, "ledger-input", []choice{button("取消", "cmd cancel")})
+	return i.view(text, "ledger-input", []choice{button("✖ 取消", "cmd cancel")})
 }
 
 func (i *interaction) tradeInput(ctx context.Context, args []string) error {
@@ -167,37 +168,38 @@ func platinum(v *int64) string {
 }
 
 func (i *interaction) tradeDescription(ctx context.Context, t domain.Trade) string {
-	text := fmt.Sprintf("%s · %s\n数量 %d 件 · 总白金 %s\n交易时间 %s", tradeLabel(t.Kind), t.Item.Label(), t.Quantity, platinum(t.Platinum), i.time(ctx, t.At))
-	if t.Platinum != nil {
-		text += fmt.Sprintf(" · 单价 %.2f p/件", float64(*t.Platinum)/float64(t.Quantity))
+	body := fmt.Sprintf("数量 <code>%d</code> 件 · <b>总白金 %s</b>", t.Quantity, esc(platinum(t.Platinum)))
+	if t.Platinum != nil && t.Quantity > 0 {
+		body += fmt.Sprintf(" · 单价 <code>%.2f p/件</code>", float64(*t.Platinum)/float64(t.Quantity))
 	}
+	body += "\n交易时间 " + esc(i.time(ctx, t.At))
 	if t.Notes != "" {
-		text += "\n备注 " + t.Notes
+		body += "\n备注 " + esc(t.Notes)
 	}
-	return text
+	return fmt.Sprintf("📒 <b>%s</b> · <code>%s</code>\n<blockquote>%s</blockquote>", esc(tradeLabel(t.Kind)), esc(t.Item.Label()), body)
 }
 
 func (i *interaction) confirmTradePage(ctx context.Context) error {
 	t := i.session.Trade
 	text := i.tradeDescription(ctx, t)
-	label := "确认记录"
+	label := "✅ 确认记录"
 	if t.Revision > 0 {
-		label = "确认更正"
+		label = "✅ 确认更正"
 	}
 	if t.Voided {
-		label = "确认撤销"
-		text += "\n撤销后将重新核算库存及历史成本。原记录保留供核对。"
+		label = "🗑 确认撤销"
+		text += "\n\n⚠️ <i>撤销后将重新核算库存及历史成本，原记录保留供核对。</i>"
 	}
 	if i.session.TradeComplete {
-		text += "\n确认后同时完成监控。"
+		text += "\n<i>确认后同时完成关联监控。</i>"
 	} else if t.RuleID != "" {
-		text += "\n所关联的监控继续运行。"
+		text += "\n<i>所关联的监控将继续运行。</i>"
 	}
 	rows := [][]choice{{button(label, "ledger-confirm")}}
 	if !t.Voided {
-		rows = append(rows, []choice{button("修改输入", "ledger-edit draft")})
+		rows = append(rows, []choice{button("✏️ 修改输入", "ledger-edit draft")})
 	}
-	return i.view(text, "ledger-confirm", append(rows, []choice{button("取消", "cmd cancel")})...)
+	return i.view(text, "ledger-confirm", append(rows, []choice{button("✖ 取消", "cmd cancel")})...)
 }
 
 func (i *interaction) tradeAction(ctx context.Context, kind, arg string) error {
@@ -205,9 +207,11 @@ func (i *interaction) tradeAction(ctx context.Context, kind, arg string) error {
 	case "ledger":
 		return i.requestLedgerPage(ctx, "ledger", " ")
 	case "ledger-item":
-		return i.view("交易操作 · "+i.session.Item.Slug, "ledger-item", []choice{button("记录购入", "ledger-input buy"), button("记录出售", "ledger-input sell")},
-			[]choice{button("录入期初库存", "ledger-input opening"), button("减少库存", "ledger-input remove")},
-			[]choice{button("此商品持仓", "ledger-position item"), button("此商品交易历史", "ledger-journal item 0")}, []choice{button("返回商品", "item")})
+		return i.view("📒 <b>交易操作</b> · <code>"+esc(i.session.Item.Slug)+"</code>", "ledger-item",
+			[]choice{button("🟢 记录购入", "ledger-input buy"), button("🔵 记录出售", "ledger-input sell")},
+			[]choice{button("📦 录入期初库存", "ledger-input opening"), button("➖ 减少库存", "ledger-input remove")},
+			[]choice{button("📊 此商品持仓", "ledger-position item"), button("📜 此商品交易历史", "ledger-journal item 0")},
+			[]choice{button("⬅ 返回商品", "item")})
 	case "ledger-input":
 		return i.startTrade(ctx, i.session.Item, domain.TradeKind(arg), false)
 	case "ledger-confirm":
@@ -221,15 +225,15 @@ func (i *interaction) tradeAction(ctx context.Context, kind, arg string) error {
 			change.Complete = &storage.RuleChange{Rule: rule, Complete: true}
 		}
 		i.tradeChange = &change
-		text := "已保存交易 · " + change.Trade.Item.Label()
+		text := "✅ <b>已保存交易</b> · <code>" + esc(change.Trade.Item.Label()) + "</code>"
 		if change.Trade.Voided {
-			text = "已撤销该笔交易。"
+			text = "🗑 <b>已撤销该笔交易。</b>"
 		}
 		if change.Complete != nil {
-			text += "\n已完成监控。"
+			text += "\n<i>已完成监控。</i>"
 		}
 		i.session.Trade = domain.Trade{}
-		return i.view(text, "ledger-saved", []choice{button("我的交易", "ledger"), button("交易历史", "ledger-journal all 0")}, []choice{button("主菜单", "cmd start")})
+		return i.view(text, "ledger-saved", []choice{button("📒 我的交易", "ledger"), button("📜 交易历史", "ledger-journal all 0")}, []choice{button("🏠 主菜单", "cmd start")})
 	case "ledger-detail", "ledger-edit", "ledger-void":
 		if arg == "draft" {
 			return i.tradeInputPage("")
@@ -252,14 +256,14 @@ func (i *interaction) tradeAction(ctx context.Context, kind, arg string) error {
 			}
 			return i.tradeInputPage("输入正确的数量和金额。省略时间会保留原交易时间。")
 		}
-		text := i.tradeDescription(ctx, t) + fmt.Sprintf("\n修订 %d · 入账 %s", t.Revision, i.time(ctx, t.RecordedAt))
+		text := i.tradeDescription(ctx, t) + fmt.Sprintf("\n<i>修订 %d · 入账 %s</i>", t.Revision, esc(i.time(ctx, t.RecordedAt)))
 		var rows [][]choice
 		if t.Voided {
-			text += "\n已撤销"
+			text += "\n🗑 <b>已撤销</b>"
 		} else {
-			rows = append(rows, []choice{button("更正", "ledger-edit "+arg), button("撤销", "ledger-void "+arg)})
+			rows = append(rows, []choice{button("✏️ 更正", "ledger-edit "+arg), button("🗑 撤销", "ledger-void "+arg)})
 		}
-		return i.view(text, "ledger-detail", append(rows, []choice{button("交易历史", "ledger-journal all 0"), button("我的交易", "ledger")})...)
+		return i.view(text, "ledger-detail", append(rows, []choice{button("📜 交易历史", "ledger-journal all 0"), button("📒 我的交易", "ledger")})...)
 	case "ledger-refresh":
 		i.session.ScreenPool, i.session.ScreenSide, i.session.ScreenFilter = "holdings", "buy", screenFilter{Sort: "fresh"}
 		return i.screenAction(ctx, "screen-refresh", "")
@@ -278,30 +282,31 @@ func (i *interaction) tradeAction(ctx context.Context, kind, arg string) error {
 }
 
 func (i *interaction) tradeJournal(ctx context.Context, mode string, page int) error {
-	trades, err := i.bot.Store.Trades(ctx, i.key)
-	if err != nil {
-		return err
-	}
-	itemID := ""
+	position := ""
 	if mode == "item" {
-		itemID, err = i.resolveItemID(ctx, i.session.Item.Slug)
+		itemID, err := i.resolveItemID(ctx, i.session.Item.Slug)
 		if err != nil {
 			return err
 		}
+		position = positionKey(i.session.Item, itemID)
 	}
 	cutoff := time.Time{}
 	if days, ok := parseInt(mode); ok {
 		cutoff = i.now.AddDate(0, 0, -days)
 	}
-	trades = slices.DeleteFunc(trades, func(t domain.Trade) bool {
-		return t.At.Before(cutoff) || mode == "item" && !matchesPosition(t.Item, i.session.Item, itemID)
-	})
-	slices.Reverse(trades)
 	const size = 7
-	last := max(0, (len(trades)-1)/size)
-	page = max(0, min(page, last))
+	// Persisted trade timestamps are in milliseconds. Round a sub-millisecond
+	// lower bound up so rows immediately before it still stay excluded.
+	if cutoff.After(cutoff.Truncate(time.Millisecond)) {
+		cutoff = cutoff.Truncate(time.Millisecond).Add(time.Millisecond)
+	}
+	trades, count, page, err := i.bot.Store.TradePage(ctx, i.key, cutoff, position, page, size)
+	if err != nil {
+		return err
+	}
+	last := max(0, (count-1)/size)
 	var rows [][]choice
-	for _, t := range trades[page*size : min(len(trades), (page+1)*size)] {
+	for _, t := range trades {
 		label := fmt.Sprintf("%s · %s · %d 件 · %s", tradeLabel(t.Kind), t.Item.Slug, t.Quantity, platinum(t.Platinum))
 		if t.Voided {
 			label = "已撤销 · " + label
@@ -310,9 +315,12 @@ func (i *interaction) tradeJournal(ctx context.Context, mode string, page int) e
 	}
 	rows = append(rows, pager(page, last, "ledger-journal "+mode+" "))
 	if mode != "item" {
-		rows = append(rows, []choice{button("7 天", "ledger-journal 7 0"), button("30 天", "ledger-journal 30 0"), button("90 天", "ledger-journal 90 0"), button("全部", "ledger-journal all 0")})
+		rows = append(rows, []choice{button(markSelected(mode == "7", "7 天"), "ledger-journal 7 0"),
+			button(markSelected(mode == "30", "30 天"), "ledger-journal 30 0"),
+			button(markSelected(mode == "90", "90 天"), "ledger-journal 90 0"),
+			button(markSelected(mode == "all" || mode == "", "全部"), "ledger-journal all 0")})
 	}
-	return i.view(fmt.Sprintf("真实交易历史 · %d 笔 · 第 %d/%d 页", len(trades), page+1, last+1), "ledger-journal", append(rows, []choice{button("我的交易", "ledger")})...)
+	return i.view(fmt.Sprintf("📜 <b>真实交易历史</b> · <code>%d</code> 笔 · 第 <code>%d/%d</code> 页", count, page+1, last+1), "ledger-journal", append(rows, []choice{button("📒 我的交易", "ledger")})...)
 }
 
 func (i *interaction) resolveItemID(ctx context.Context, slug string) (string, error) {
@@ -330,17 +338,25 @@ func (i *interaction) resolveItemID(ctx context.Context, slug string) (string, e
 	return cached.ID, nil
 }
 
-func matchesPosition(item domain.PositionItem, r domain.Rule, itemID string) bool {
-	want := domain.PositionItem{ItemID: itemID, Slug: r.Slug, Rank: r.Rank, Charges: r.Charges, AmberStars: r.AmberStars, CyanStars: r.CyanStars, Subtype: r.Subtype}
-	return item.Key() == want.Key()
+func positionKey(r domain.Rule, itemID string) string {
+	return (domain.PositionItem{ItemID: itemID, Rank: r.Rank, Charges: r.Charges, AmberStars: r.AmberStars, CyanStars: r.CyanStars, Subtype: r.Subtype}).Key()
 }
 
 func (i *interaction) positionPage(ctx context.Context, target string) error {
-	trades, err := i.bot.Store.Trades(ctx, i.key)
+	if target == "item" {
+		itemID, err := i.resolveItemID(ctx, i.session.Item.Slug)
+		if err != nil {
+			return err
+		}
+		target = positionKey(i.session.Item, itemID)
+	}
+	trades, err := i.bot.Store.PositionTrades(ctx, i.key, target)
 	if err != nil {
 		return err
 	}
+	rebuilt := metrics.Time(ctx, metrics.Ledger)
 	book, err := domain.RebuildLedger(trades, false)
+	rebuilt()
 	if err != nil {
 		return err
 	}
@@ -352,48 +368,42 @@ func (i *interaction) positionPage(ctx context.Context, target string) error {
 	if err != nil {
 		return err
 	}
-	itemID := ""
-	if target == "item" {
-		itemID, err = i.resolveItemID(ctx, i.session.Item.Slug)
-		if err != nil {
-			return err
-		}
-	}
 	for _, pos := range book.Positions {
-		if target == "item" && !matchesPosition(pos.Item, i.session.Item, itemID) || target != "item" && target != pos.Item.Key() {
-			continue
-		}
 		value, err := i.positionValues(ctx, r, []domain.Position{pos})
 		if err != nil {
 			return err
 		}
 		val := value[0]
-		text := pos.Item.Label() + fmt.Sprintf("\n库存 %d 件 · 剩余已知成本 %d p · 未知成本 %d 件\n已实现收益（已知成本出售）%+d p · 成本未知出售 %d 笔", pos.Quantity, pos.KnownCost, pos.UnknownQuantity, pos.Realized, pos.UnknownSales)
+		summary := fmt.Sprintf("库存 <b>%d 件</b> · 剩余已知成本 <code>%d p</code> · 未知成本 <code>%d</code> 件\n已实现收益（已知成本出售）<b>%+d p</b> · 成本未知出售 <code>%d</code> 笔",
+			pos.Quantity, pos.KnownCost, pos.UnknownQuantity, pos.Realized, pos.UnknownSales)
 		if pos.Quantity > pos.UnknownQuantity {
-			text += fmt.Sprintf("\n已知成本件均价 %.2f p", float64(pos.KnownCost)/float64(pos.Quantity-pos.UnknownQuantity))
+			summary += fmt.Sprintf("\n已知成本件均价 <code>%.2f p</code>", float64(pos.KnownCost)/float64(pos.Quantity-pos.UnknownQuantity))
 		}
+		text := "📊 <b>持仓详情</b> · <code>" + esc(pos.Item.Label()) + "</code>\n\n<blockquote>" + summary + "</blockquote>"
 		if pos.Quantity > 0 {
-			text += "\n参考估值按单件挂牌价乘持仓件数；可见报价仅覆盖样本。"
+			var quoteLines []string
 			for _, quote := range []struct {
 				label string
 				ref   storage.ReferenceQuote
 			}{{"卖方报价", val.ask}, {"买方报价", val.bid}} {
 				if quote.ref.Price == nil {
-					text += "\n" + quote.label + "未知"
+					quoteLines = append(quoteLines, quote.label+"：<i>未知</i>")
 					continue
 				}
 				amount := int64(*quote.ref.Price) * pos.Quantity
-				text += fmt.Sprintf("\n%s %d p/件 · 参考值 %d p · %s", quote.label, *quote.ref.Price, amount, i.time(ctx, quote.ref.At))
+				line := fmt.Sprintf("%s <code>%d p/件</code> · 参考值 <b>%d p</b> · %s", quote.label, *quote.ref.Price, amount, esc(i.time(ctx, quote.ref.At)))
 				if i.now.Sub(quote.ref.At) > domain.QuoteFreshness {
-					text += " · 已过期"
+					line += " · ⚠️ 已过期"
 				} else if pos.UnknownQuantity == 0 {
-					text += fmt.Sprintf(" · 未实现参考变化 %+d p", amount-pos.KnownCost)
+					line += fmt.Sprintf(" · 未实现变化 <b>%+d p</b>", amount-pos.KnownCost)
 				}
+				quoteLines = append(quoteLines, line)
 			}
+			text += "\n\n<b>💰 市场参考估值</b>\n<blockquote>" + strings.Join(quoteLines, "\n") + "</blockquote>\n<i>按单件挂牌价乘持仓件数估算，可见报价仅覆盖样本。</i>"
 		}
-		return i.view(text, "ledger-position", []choice{button("交易历史", "ledger-journal all 0"), button("查看持仓", "ledger-positions cost 0")}, []choice{button("我的交易", "ledger")})
+		return i.view(text, "ledger-position", []choice{button("📜 交易历史", "ledger-journal all 0"), button("📊 查看持仓", "ledger-positions cost 0")}, []choice{button("📒 我的交易", "ledger")})
 	}
-	return i.view("当前交易变体没有账本记录。", "ledger-position", []choice{button("我的交易", "ledger"), button("返回商品", "item")})
+	return i.view("📒 <b>当前交易变体没有账本记录。</b>", "ledger-position", []choice{button("📒 我的交易", "ledger"), button("⬅ 返回商品", "item")})
 }
 
 type positionValue struct {
@@ -456,7 +466,9 @@ func (i *interaction) portfolioPage(ctx context.Context, order string, page int)
 	if err != nil {
 		return err
 	}
+	rebuilt := metrics.Time(ctx, metrics.Ledger)
 	book, err := domain.RebuildLedger(trades, false)
+	rebuilt()
 	if err != nil {
 		return err
 	}
@@ -512,8 +524,12 @@ func (i *interaction) portfolioPage(ctx context.Context, order string, page int)
 		}
 		return fmt.Sprintf("%d p · 覆盖 %d 件", value, count)
 	}
-	text := fmt.Sprintf("我的交易 · %d 个持仓变体\n实际购入 %d p · 实际出售 %d p\n剩余已知成本 %d p · 已实现收益 %+d p（完整已知成本出售）\n未知成本 %d 件 · 成本未知出售 %d 笔\n新鲜卖价参考 %s\n新鲜买价参考 %s\n缺少新鲜卖价 %d 件 · 参考未实现变化 %s",
-		len(active), bought, sold, cost, pnl, unknown, unknownSales, valueLabel(askValue, askCovered, false), valueLabel(bidValue, bidCovered, false), missing, valueLabel(unrealized, unrealizedCovered, true))
+	realCard := fmt.Sprintf("实际购入 %d p · 实际出售 %d p\n剩余已知成本 %d p · <b>已实现收益 %+d p</b>（完整已知成本出售）\n未知成本 <code>%d</code> 件 · 成本未知出售 <code>%d</code> 笔",
+		bought, sold, cost, pnl, unknown, unknownSales)
+	refCard := fmt.Sprintf("新鲜卖价参考 <code>%s</code>\n新鲜买价参考 <code>%s</code>\n缺少新鲜卖价 <code>%d</code> 件 · 参考未实现变化 <b>%s</b>",
+		esc(valueLabel(askValue, askCovered, false)), esc(valueLabel(bidValue, bidCovered, false)), missing, esc(valueLabel(unrealized, unrealizedCovered, true)))
+	text := fmt.Sprintf("📒 <b>我的交易</b> · <code>%d</code> 个持仓变体\n\n<b>💼 真实成交账本</b>\n<blockquote>%s</blockquote>\n\n<b>💰 市场参考估值</b>\n<blockquote>%s</blockquote>",
+		len(active), realCard, refCard)
 	var rows [][]choice
 	if order != "" {
 		value := func(v positionValue) int64 {
@@ -543,16 +559,28 @@ func (i *interaction) portfolioPage(ctx context.Context, order string, page int)
 			rows = append(rows, []choice{button(fmt.Sprintf("%s · %d 件", pos.Item.Label(), pos.Quantity), "ledger-position "+pos.Item.Key())})
 		}
 		rows = append(rows, pager(page, last, "ledger-positions "+order+" "))
-		rows = append(rows, []choice{button("成本", "ledger-positions cost 0"), button("估值", "ledger-positions value 0"), button("收益", "ledger-positions pnl 0"), button("最近交易", "ledger-positions date 0"), button("名称", "ledger-positions name 0")})
+		rows = append(rows, []choice{
+			button(markSelected(order == "cost", "成本"), "ledger-positions cost 0"),
+			button(markSelected(order == "value", "估值"), "ledger-positions value 0"),
+			button(markSelected(order == "pnl", "收益"), "ledger-positions pnl 0"),
+			button(markSelected(order == "date", "最近交易"), "ledger-positions date 0"),
+			button(markSelected(order == "name", "名称"), "ledger-positions name 0"),
+		})
 	}
-	return i.view(text, "ledger", append(rows, []choice{button("查看持仓", "ledger-positions cost 0"), button("交易历史", "ledger-journal all 0"), button("搜索商品录入", "cmd search")}, []choice{button("收益统计", "ledger-stats 30"), button("刷新估值", "ledger-refresh")}, []choice{button("交易 CSV", "ledger-export trades"), button("持仓 CSV", "ledger-export positions"), button("成本 CSV", "ledger-export allocations"), button("收益 CSV", "ledger-export pnl")}, []choice{button("主菜单", "cmd start")})...)
+	return i.view(text, "ledger", append(rows,
+		[]choice{button("📊 查看持仓", "ledger-positions cost 0"), button("📜 交易历史", "ledger-journal all 0"), button("🔍 搜索商品录入", "cmd search")},
+		[]choice{button("📈 收益统计", "ledger-stats 30"), button("🔄 刷新估值", "ledger-refresh")},
+		[]choice{button("📥 交易 CSV", "ledger-export trades"), button("📥 持仓 CSV", "ledger-export positions"), button("📥 成本 CSV", "ledger-export allocations"), button("📥 收益 CSV", "ledger-export pnl")},
+		[]choice{button("🏠 主菜单", "cmd start")})...)
 }
 
 func (i *interaction) renderLedgerExport(notice string) error {
 	if notice == "" {
-		notice = i.analysisText
+		notice = "📥 <b>交易导出</b>\n" + esc(i.analysisText)
+	} else {
+		notice = "📥 <b>交易导出</b>\n⏳ <i>" + esc(notice) + "</i>"
 	}
-	return i.view(notice, "ledger-export", []choice{button("我的交易", "ledger"), button("主菜单", "cmd start")})
+	return i.view(notice, "ledger-export", []choice{button("📒 我的交易", "ledger"), button("🏠 主菜单", "cmd start")})
 }
 
 func (i *interaction) loadLedgerExport(ctx context.Context) {
@@ -566,7 +594,9 @@ func (i *interaction) loadLedgerExport(ctx context.Context) {
 		i.analysisText = "导出上限为 10000 笔交易。"
 		return
 	}
+	rebuilt := metrics.Time(ctx, metrics.Ledger)
 	book, err := domain.RebuildLedger(trades, true)
+	rebuilt()
 	if err != nil {
 		i.bot.Log.Warn("ledger_export_rebuild_failed", "error", err)
 		return
@@ -630,7 +660,9 @@ func (i *interaction) ledgerStats(ctx context.Context, period string) error {
 	if err != nil {
 		return err
 	}
+	rebuilt := metrics.Time(ctx, metrics.Ledger)
 	book, err := domain.RebuildLedger(trades, true)
+	rebuilt()
 	if err != nil {
 		return err
 	}
@@ -677,25 +709,35 @@ func (i *interaction) ledgerStats(ctx context.Context, period string) error {
 			totalQuantity += a.Quantity
 		}
 	}
-	text := fmt.Sprintf("账本收益 · %s\n购入 %d 笔 · %d p\n出售 %d 笔 · %d p\n确定已实现收益 %+d p · 对应成本 %d p\n成本未知出售 %d 笔", label, buys, bought, sells, sold, pnl, cost, unknown)
+	body := fmt.Sprintf("🟢 购入 <code>%d</code> 笔 · <code>%d p</code>\n🔵 出售 <code>%d</code> 笔 · <code>%d p</code>\n💰 <b>确定已实现收益 %+d p</b> · 对应成本 <code>%d p</code>\n❓ 成本未知出售 <code>%d</code> 笔", buys, bought, sells, sold, pnl, cost, unknown)
 	if cost > 0 {
-		text += fmt.Sprintf("\n已知成本出售收益率 %+.1f%%", 100*float64(pnl)/float64(cost))
+		body += fmt.Sprintf("\n📊 已知成本出售收益率 <b>%+.1f%%</b>", 100*float64(pnl)/float64(cost))
 	} else {
-		text += "\n已知成本出售收益率无法计算"
+		body += "\n📊 <i>已知成本出售收益率无法计算</i>"
 	}
 	if totalQuantity > 0 {
-		text += fmt.Sprintf("\n售出件数加权持有时间 %.1f 小时", holdingSeconds/float64(totalQuantity)/3600)
+		body += fmt.Sprintf("\n⏱ 售出件数加权持有时间 <code>%.1f 小时</code>", holdingSeconds/float64(totalQuantity)/3600)
 	}
+	text := fmt.Sprintf("📈 <b>账本收益统计</b> · <code>%s</code>\n\n<blockquote>%s</blockquote>", esc(label), body)
 	var days []string
 	for day := range byDate {
 		days = append(days, day)
 	}
 	slices.Sort(days)
 	slices.Reverse(days)
-	for _, day := range days[:min(7, len(days))] {
-		text += fmt.Sprintf("\n%s · %+d p", day, byDate[day])
+	if len(days) > 0 {
+		var dayLines []string
+		for _, day := range days[:min(7, len(days))] {
+			dayLines = append(dayLines, fmt.Sprintf("<code>%s</code> │ <b>%+d p</b>", day, byDate[day]))
+		}
+		text += "\n\n<b>📅 近期每日收益</b>\n<blockquote>" + strings.Join(dayLines, "\n") + "</blockquote>"
 	}
-	return i.view(text, "ledger-stats", []choice{button("7 天", "ledger-stats 7"), button("30 天", "ledger-stats 30"), button("90 天", "ledger-stats 90"), button("全部", "ledger-stats all")}, []choice{button("我的交易", "ledger")})
+	return i.view(text, "ledger-stats",
+		[]choice{button(markSelected(period == "7", "7 天"), "ledger-stats 7"),
+			button(markSelected(period == "30", "30 天"), "ledger-stats 30"),
+			button(markSelected(period == "90", "90 天"), "ledger-stats 90"),
+			button(markSelected(period == "all", "全部"), "ledger-stats all")},
+		[]choice{button("📒 我的交易", "ledger")})
 }
 
 func (i *interaction) requestLedgerPage(ctx context.Context, kind, arg string) error {
@@ -737,5 +779,5 @@ func (i *interaction) renderLedgerPage(notice string) error {
 	if notice == "" {
 		notice = "读取交易账本失败。"
 	}
-	return i.view(notice, "ledger-loading", []choice{button("主菜单", "cmd start")})
+	return i.view("📒 <b>我的交易</b>\n⏳ <i>"+esc(notice)+"</i>", "ledger-loading", []choice{button("🏠 主菜单", "cmd start")})
 }

@@ -29,7 +29,7 @@ func (s *Store) QueueMarketAlert(ctx context.Context, destination string, now, u
 		return nil
 	}
 	at := now.UnixMilli()
-	text := fmt.Sprintf("FormaWatch · Warframe Market API 返回 HTTP 403。已暂停请求，%s 之后将低频试探恢复。", until.UTC().Format(time.RFC3339))
+	text := fmt.Sprintf("⚠️ <b>FormaWatch · 市场访问受限（HTTP 403）</b>\n\n<blockquote>Warframe Market API 返回 HTTP 403，已自动暂停请求。\n🕒 <b>试探恢复时间</b>：<code>%s</code> 之后低频试探恢复。</blockquote>", until.UTC().Format(time.RFC3339))
 	_, err := s.db.ExecContext(ctx, `INSERT INTO notifications (text,destination,state,created_at,updated_at,next_attempt,expires_at)
 		SELECT ?,?,'queued',?,?,?,? WHERE NOT EXISTS
 		(SELECT 1 FROM notifications WHERE rule_id IS NULL AND destination=? AND state IN ('queued','sending'))`,

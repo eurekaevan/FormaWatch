@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[A-Za-z0-9_-]+$`)
@@ -51,7 +53,7 @@ func market(ctx context.Context, client *http.Client) error {
 	req.Header.Set("Platform", "pc")
 	req.Header.Set("Crossplay", "true")
 	req.Header.Set("Language", "en")
-	req.Header.Set("User-Agent", "FormaWatch/0.6.0")
+	req.Header.Set("User-Agent", "FormaWatch/0.7.0")
 	var result struct {
 		Version string          `json:"apiVersion"`
 		Error   json.RawMessage `json:"error"`
@@ -89,7 +91,7 @@ func telegram(ctx context.Context, client *http.Client) error {
 	mode := info.Mode().Perm()
 	stat, hasStat := info.Sys().(*syscall.Stat_t)
 	trustedOwner := hasStat && (stat.Uid == 0 || int(stat.Uid) == os.Geteuid())
-	private := mode&0077 == 0 || managed && trustedOwner && mode == 0440
+	private := mode&0077 == 0 || managed && trustedOwner && mode == 0440 && credentialACL(file)
 	if !private {
 		return errors.New("credential file must be regular and private")
 	}
@@ -116,6 +118,50 @@ func telegram(ctx context.Context, client *http.Client) error {
 	}
 	fmt.Println("Telegram getMe HTTP 200 ok=true")
 	return nil
+}
+
+// systemd can grant the service UID read access to a root-owned credential
+// with a POSIX ACL. The mode displays the ACL mask as the group bits.
+func credentialACL(file *os.File) bool {
+	const (
+		headerSize = 4
+		entrySize  = 8
+		noID       = ^uint32(0)
+	)
+	attr, err := syscall.BytePtrFromString("system.posix_acl_access")
+	if err != nil {
+		return false
+	}
+	var acl [headerSize + 5*entrySize]byte
+	n, _, errno := syscall.Syscall6(
+		syscall.SYS_FGETXATTR,
+		file.Fd(),
+		uintptr(unsafe.Pointer(attr)),
+		uintptr(unsafe.Pointer(&acl[0])),
+		uintptr(len(acl)),
+		0, 0,
+	)
+	if errno != 0 || int(n) != len(acl) || binary.LittleEndian.Uint32(acl[:headerSize]) != 2 {
+		return false
+	}
+	for i, want := range []struct {
+		tag, permission uint16
+		id              uint32
+	}{
+		{0x01, 4, noID},
+		{0x02, 4, uint32(os.Geteuid())},
+		{0x04, 0, noID},
+		{0x10, 4, noID},
+		{0x20, 0, noID},
+	} {
+		entry := acl[headerSize+i*entrySize:]
+		if binary.LittleEndian.Uint16(entry) != want.tag ||
+			binary.LittleEndian.Uint16(entry[2:]) != want.permission ||
+			binary.LittleEndian.Uint32(entry[4:]) != want.id {
+			return false
+		}
+	}
+	return true
 }
 
 func probe(client *http.Client, req *http.Request, result any) error {

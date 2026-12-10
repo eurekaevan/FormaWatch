@@ -73,12 +73,12 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		i.session.ItemFilters, i.session.RuleReturn = nil, ""
 		return i.nextAttribute(ctx, item)
 	case "clear-search":
-		return i.view("清除最近搜索和访问记录？", "clear-search", []choice{button("确认清除", "clear-search-confirm"), button("返回", "collection search 0")})
+		return i.view("🗑 <b>清除最近搜索和访问记录？</b>", "clear-search", []choice{button("✅ 确认清除", "clear-search-confirm"), button("⬅ 返回", "collection search 0")})
 	case "clear-search-confirm":
 		for _, group := range []string{"search", "visit"} {
 			i.collections = append(i.collections, storage.CollectionChange{Kind: group, Clear: true})
 		}
-		return i.view("已清除最近搜索和访问记录。", "collection", []choice{button("搜索商品", "cmd search"), button("主菜单", "cmd start")})
+		return i.view("✅ <b>已清除最近搜索和访问记录。</b>", "collection", []choice{button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
 	}
 	return nil
 }
@@ -112,7 +112,7 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 	if len(entries) == 0 && page > 0 {
 		return i.collectionPage(ctx, group, page-1)
 	}
-	title := map[string]string{"favorite": "收藏商品", "search": "最近搜索", "visit": "最近访问"}[group]
+	title := map[string]string{"favorite": "⭐ <b>收藏商品</b>", "search": "🕘 <b>最近搜索</b>", "visit": "👁 <b>最近访问</b>"}[group]
 	var rows [][]choice
 	validEntries := make([]storage.CollectionEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -139,7 +139,7 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 		validEntries = append(validEntries, entry)
 		row := []choice{button(label, "collection-open "+group+" "+strconv.Itoa(idx))}
 		if group == "favorite" {
-			row = append(row, button("取消收藏", "collection-remove favorite "+strconv.Itoa(idx)))
+			row = append(row, button("✖ 取消收藏", "collection-remove favorite "+strconv.Itoa(idx)))
 		}
 		rows = append(rows, row)
 	}
@@ -156,7 +156,9 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 		}
 	}
 	if len(validEntries) == 0 {
-		title += "\n暂无记录。"
+		title += "\n\n<i>暂无记录。</i>"
+	} else {
+		title += fmt.Sprintf("\n<i>第 %d 页 · 点击下方条目快速打开：</i>", page+1)
 	}
 	last := page
 	if more {
@@ -164,8 +166,10 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 	}
 	rows = append(rows, pager(page, last, "collection "+group+" "))
 	if group != "favorite" {
-		rows = append(rows, []choice{button("最近搜索", "collection search 0"), button("最近访问", "collection visit 0"), button("清除历史", "clear-search")})
+		rows = append(rows, []choice{button(markSelected(group == "search", "最近搜索"), "collection search 0"),
+			button(markSelected(group == "visit", "最近访问"), "collection visit 0"),
+			button("🗑 清除历史", "clear-search")})
 	}
-	rows = append(rows, []choice{button("搜索商品", "cmd search"), button("主菜单", "cmd start")})
+	rows = append(rows, []choice{button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
 	return i.view(title, "collection", rows...)
 }

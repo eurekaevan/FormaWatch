@@ -264,7 +264,7 @@ max_retries = 0
 
 [database]
 path = "$db"
-retention_days = 31
+retention_days = $(( ${old_schema:-0} >= 7 ? 120 : 31 ))
 
 [market]
 order_source = "all"
@@ -343,7 +343,8 @@ enable_due_digest() {
     # Choose a local date that stays inside the current digest period during the restart.
     if [[ $(date -u +%H) == 23 ]]; then zone=Etc/GMT-1; offset=1; fi
     sql "INSERT INTO digest_preferences(bot,user_id,cadence,zone,minute,pool,enabled)
-        VALUES ('987654321',42,'daily','$zone',strftime('%H','now','+$offset hours')*60+strftime('%M','now'),'favorite',1)"
+        VALUES ('987654321',42,'daily','$zone',strftime('%H','now','+$offset hours')*60+strftime('%M','now'),'favorite',1)
+        ON CONFLICT(bot,user_id) DO UPDATE SET cadence=excluded.cadence,zone=excluded.zone,minute=excluded.minute,pool=excluded.pool,enabled=1"
 }
 
 printf '\nInstall verified %s with the custom configuration\n' "${baseline_tag:-v$target_version}"
@@ -401,6 +402,28 @@ fi
 if (( old_schema >= 6 )); then
     sqlite3 -bail "$db" < "$fixture_dir/schema6-fixture.sql"
 fi
+fixture_digest() {
+    sqlite3 -readonly -bail -quote "$1" "
+        SELECT series,collected_at,price,listings,observation_source FROM price_samples WHERE api_version='fixture-v060' ORDER BY series,collected_at;
+        SELECT id,position_key,item,kind,quantity,platinum,traded_at,revision,voided FROM trades WHERE id LIKE 'scale-trade-%' ORDER BY seq;
+        SELECT c.* FROM trade_corrections c JOIN trades t ON t.seq=c.trade_seq WHERE t.id='scale-trade-00000' ORDER BY c.revision;
+        SELECT cadence,zone,minute,pool,enabled,revision FROM digest_preferences WHERE bot='987654321' AND user_id=42;
+        SELECT period,preference_revision,state,attempts,message_id FROM digest_deliveries WHERE period='fixture-v060';
+        SELECT id,config,active,revision FROM rules WHERE id LIKE 'scale-%' ORDER BY id;
+    " | sha256sum
+}
+existing_trades=0
+existing_digests=0
+if (( old_schema >= 7 )); then
+    existing_trades=10000
+    existing_digests=1
+    # Seed the large historical write offline. The independent WAL-liveness
+    # stage below still writes on the running database immediately before upgrade.
+    systemctl stop "$unit"
+    sqlite3 -bail "$db" < "$fixture_dir/schema7-fixture.sql"
+    schema7_digest=$(fixture_digest "$db")
+    systemctl start "$unit"
+fi
 sql -readonly 'PRAGMA journal_mode' | grep -Fxq wal
 sha256sum -- "$conf/formawatch.toml" "$conf/credentials/telegram_token" "$conf/credentials/telegram_chat_id" \
     "$dropin/acceptance.conf" > "$work/config.sha256"
@@ -447,6 +470,16 @@ check_fixture() {
         assert_eq 'realtime|realtime' "$(sql -readonly "SELECT e.observation_source,n.observation_source FROM low_price_events e JOIN notifications n ON n.low_event_id=e.id WHERE n.text='fixture-sent'")"
         assert_eq 'reconciliation|reconciliation' "$(sql -readonly "SELECT e.observation_source,n.observation_source FROM price_events e JOIN notifications n ON n.price_event_id=e.id WHERE e.summary='fixture-high-event'")"
     fi
+    if (( old_schema >= 7 )); then
+        assert_eq "$schema7_digest" "$(fixture_digest "$db")"
+        assert_eq '10000|100|10000|14000|34000|0' "$(sql -readonly "SELECT count(*),count(DISTINCT position_key),
+            sum(CASE WHEN kind IN ('buy','opening') THEN quantity ELSE 0 END),
+            sum(CASE WHEN kind='buy' THEN platinum ELSE 0 END),
+            sum(CASE WHEN kind='sell' THEN platinum ELSE 0 END),
+            sum(CASE WHEN kind IN ('buy','opening') THEN quantity ELSE -quantity END)
+            FROM trades WHERE id LIKE 'scale-trade-%'")"
+        assert_eq 103680 "$(sql -readonly "SELECT count(*) FROM price_samples WHERE api_version='fixture-v060'")"
+    fi
     assert_eq 1 "$(sql -readonly "SELECT value FROM service_state WHERE key='rules_bootstrapped'")"
     assert_eq ok "$(sql -readonly 'PRAGMA integrity_check')"
     assert_eq '' "$(sql -readonly 'PRAGMA foreign_key_check')"
@@ -458,7 +491,7 @@ target_info=$(env -u CREDENTIALS_DIRECTORY \
     FORMAWATCH_TELEGRAM_CHAT_ID_FILE="$conf/credentials/telegram_chat_id" \
     "$candidate/formawatch" preflight --config "$conf/formawatch.toml")
 target_schema=$(awk -F= '$1 == "target_schema" { print $2 }' <<< "$target_info")
-[[ $target_schema =~ ^[0-9]+$ && $target_schema -gt $old_schema ]] || fail 'target must support a schema newer than the baseline'
+[[ $target_schema =~ ^[0-9]+$ && $target_schema -ge $old_schema ]] || fail 'target cannot open the baseline schema'
 
 printf '\nB. Failed preflight protects the running installation\n'
 old_main_pid=$(systemctl show "$unit" -p MainPID --value)
@@ -479,19 +512,21 @@ old_healthy
 "${preflight[@]}"
 assert_eq "$old_main_pid" "$(systemctl show "$unit" -p MainPID --value)"
 
-printf '\nC. A post-preflight migration failure rolls back to Schema %s\n' "$old_schema"
-collision=price_samples
-if (( old_schema >= 5 )); then collision=rule_observations; fi
-if (( old_schema >= 6 )); then collision=trades; fi
-printf '%s\n' "$collision" > "$control/break-migration"
-chmod 0644 -- "$control/break-migration"
-expect_failure "${upgrade[@]}"
-old_healthy
-assert_eq "$collision" "$(sql -readonly "SELECT name FROM sqlite_schema WHERE name='$collision'")"
-journalctl -u "$unit" --no-pager -o cat > "$work/migration-journal.log"
-grep -Fq "$collision already exists" "$work/migration-journal.log" || fail 'the new daemon did not reach the injected migration collision'
-sql "DROP TABLE $collision"
-check_fixture
+if (( target_schema > old_schema )); then
+    printf '\nC. A post-preflight migration failure rolls back to Schema %s\n' "$old_schema"
+    collision=price_samples
+    if (( old_schema >= 5 )); then collision=rule_observations; fi
+    if (( old_schema >= 6 )); then collision=trades; fi
+    printf '%s\n' "$collision" > "$control/break-migration"
+    chmod 0644 -- "$control/break-migration"
+    expect_failure "${upgrade[@]}"
+    old_healthy
+    assert_eq "$collision" "$(sql -readonly "SELECT name FROM sqlite_schema WHERE name='$collision'")"
+    journalctl -u "$unit" --no-pager -o cat > "$work/migration-journal.log"
+    grep -Fq "$collision already exists" "$work/migration-journal.log" || fail 'the new daemon did not reach the injected migration collision'
+    sql "DROP TABLE $collision"
+    check_fixture
+fi
 
 printf '\nD. A start failure after migration and READY restores the old release\n'
 # Keep each injected failure independent of previous systemd start attempts.
@@ -531,8 +566,8 @@ interrupt_upgrade() {
         sleep 2
         [[ ! -e $work/websocket-requests ]] || fail 'WebSocket handshake escaped the maintenance gate'
         assert_eq 'queued|0|1' "$(sql -readonly "SELECT state,next_attempt,attempts FROM notifications WHERE text='fixture-pending'")"
-        assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM trades')"
-        assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM digest_deliveries')"
+        assert_eq "$existing_trades" "$(sql -readonly 'SELECT count(*) FROM trades')"
+        assert_eq "$existing_digests" "$(sql -readonly 'SELECT count(*) FROM digest_deliveries')"
         [[ ! -s $work/sent ]] || fail 'Telegram notification escaped the maintenance gate'
         assert_eq "$(< "$control/held-post-requests")" "$(stat -c %s "$work/requests")"
         mv -- "$work/trade-fixture" "$work/held-trade-fixture"
@@ -605,8 +640,13 @@ assert_eq 1 "$(getent passwd formawatch | wc -l | tr -d ' ')"
 committed_manifest=$(grep -l -x 'status=committed' "$backup"/*/manifest)
 [[ $committed_manifest == "$backup/"* && -f $committed_manifest ]] || fail 'expected one committed upgrade backup'
 upgrade_backup=${committed_manifest%/manifest}/database
+assert_eq "$(sed -n 's/^backup_time=//p' "$committed_manifest")" "$(runuser -u formawatch -- cat "$conf/.backup-status")"
+assert_eq 700 "$(stat -c %a "$backup")"
 assert_eq "$old_schema" "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA user_version')"
 assert_eq 804 "$(sqlite3 -readonly -bail "$upgrade_backup" "SELECT value FROM service_state WHERE key='fixture-final-wal-commit'")"
+if (( old_schema >= 7 )); then
+    assert_eq "$schema7_digest" "$(fixture_digest "$upgrade_backup")"
+fi
 assert_eq ok "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA integrity_check')"
 assert_eq '' "$(sqlite3 -readonly -bail "$upgrade_backup" 'PRAGMA foreign_key_check')"
 assert_eq 700 "$(stat -c %a "$backup")"
@@ -646,6 +686,59 @@ cpu_pct=$(awk -v ticks="$((cpu_end - cpu_start))" -v hz="$(getconf CLK_TCK)" \
 printf 'Ready fixture (one active rule): %s KiB RSS, %s%% of one CPU over %d ms, DB %s bytes + WAL %s bytes\n' \
     "$rss_kib" "$cpu_pct" "$((sample_end - sample_start))" "$db_bytes" "$wal_bytes"
 
+if (( old_schema >= 7 )); then
+    printf 'Large fixture DB backup: %s bytes\n' "$(stat -c %s "$upgrade_backup")"
+    python3 - "$upgrade_backup" "$db" <<'PY_FIFO'
+from collections import defaultdict, deque
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+def validate(path):
+    lots = defaultdict(deque)
+    pnl, cost_allocated, known_sales, unknown_sales = 0, 0, 0, 0
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT position_key,kind,quantity,platinum FROM trades
+            WHERE id LIKE 'scale-trade-%' AND voided=0 ORDER BY traded_at,seq
+        """)
+        for position, kind, quantity, platinum in rows:
+            queue = lots[position]
+            if kind in ("buy", "opening"):
+                queue.append([quantity, platinum, 0])
+                continue
+            known, unknown = 0, 0
+            while quantity:
+                size, basis, consumed = queue[0]
+                part = min(quantity, size - consumed)
+                if basis is None:
+                    unknown += part
+                else:
+                    known += basis * (consumed + part) // size - basis * consumed // size
+                consumed += part
+                quantity -= part
+                if consumed == size:
+                    queue.popleft()
+                else:
+                    queue[0][2] = consumed
+            cost_allocated += known
+            if kind == "sell":
+                if unknown:
+                    unknown_sales += 1
+                else:
+                    known_sales += 1
+                    pnl += platinum - known
+    assert len(lots) == 100 and not any(lots.values())
+    assert (pnl, cost_allocated, known_sales, unknown_sales) == (16000, 14000, 2000, 2000)
+    return pnl, cost_allocated, known_sales, unknown_sales
+
+before, after = map(validate, sys.argv[1:])
+assert before == after
+print(f"FIFO fixtures before and after: PnL {after[0]}, assigned cost {after[1]}, known/unknown sales {after[2]}/{after[3]}")
+PY_FIFO
+fi
+
 printf '\nH. Reinstalling the same release keeps the running process and backup\n'
 "${upgrade[@]}"
 assert_eq "$new_main_pid" "$(systemctl show "$unit" -p MainPID --value)"
@@ -663,7 +756,7 @@ if (( old_schema >= 6 )); then
     queue_trade_command
     views="$work/trade-fixture/views.jsonl"
     wait_for 25 grep -Fqs '确认记录' "$views"
-    assert_eq 0 "$(sql -readonly 'SELECT count(*) FROM trades')"
+    assert_eq "$existing_trades" "$(sql -readonly 'SELECT count(*) FROM trades')"
     python3 - "$work/trade-fixture" <<'PY'
 import json
 from pathlib import Path
@@ -689,7 +782,7 @@ PY
         [[ $(sql -readonly "SELECT next_id || ':' || (SELECT count(*) FROM bot_replies WHERE bot='987654321' AND update_id BETWEEN 7242 AND 7244) FROM bot_offsets WHERE bot='987654321'") == 7245:0 ]]
     }
     wait_for 25 trade_processed
-    trade_query="SELECT bot,user_id,kind,quantity,platinum,voided,json_extract(item,'$.ItemID'),json_extract(item,'$.Rank') FROM trades"
+    trade_query="SELECT bot,user_id,kind,quantity,platinum,voided,json_extract(item,'$.ItemID'),json_extract(item,'$.Rank') FROM trades WHERE json_extract(item,'$.ItemID')='acceptance-item'"
     assert_eq '987654321|42|buy|2|41|0|acceptance-item|0' "$(sql -readonly "$trade_query")"
     mv -- "$work/trade-fixture" "$work/completed-trade-fixture"
 fi
@@ -700,6 +793,7 @@ bash "$candidate/deploy/install.sh" rollback --yes 2> "$work/rollback-warning.lo
     fail 'manual rollback failed'
 }
 grep -Fq 'Trade records added since the upgrade will be kept' "$work/rollback-warning.log"
+[[ ! -e $conf/.backup-status ]] || fail 'committed rollback retained the backup timestamp'
 old_healthy
 assert_eq 804 "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-final-wal-commit'")"
 assert_eq '' "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
@@ -710,7 +804,12 @@ assert_eq ok "$(sqlite3 -readonly -bail "$manual_backup" 'PRAGMA integrity_check
 assert_eq 940 "$(sqlite3 -readonly -bail "$manual_backup" "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
 if (( old_schema >= 6 )); then
     assert_eq '987654321|42|buy|2|41|0|acceptance-item|0' "$(sqlite3 -readonly -bail "$manual_backup" "$trade_query")"
-    assert_eq 0 "$(sql -readonly "SELECT count(*) FROM sqlite_schema WHERE name='trades'")"
+    if (( old_schema >= 7 )); then
+        assert_eq '' "$(sql -readonly "$trade_query")"
+        assert_eq "$schema7_digest" "$(fixture_digest "$manual_backup")"
+    else
+        assert_eq 0 "$(sql -readonly "SELECT count(*) FROM sqlite_schema WHERE name='trades'")"
+    fi
 fi
 check_fixture
 sha256sum -c -- "$work/config.sha256"

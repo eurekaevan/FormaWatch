@@ -16,34 +16,35 @@ func (i *interaction) intelligenceMenu() error {
 	if i.bot.Config.Database.RetentionDays < 7 {
 		days = 1
 	}
-	return i.view("智能监控 · "+i.session.Item.Slug+"\n创建监控时沿用当前交易属性。", "intelligence-menu",
-		[]choice{button(fmt.Sprintf("滚动低价 · %d 天", days), "signal-start rolling_low"), button("智能低价", "signal-start smart_low")},
-		[]choice{button("历史新高 · 买单", "signal-start new_high"), button("高级设置", "signal-settings")},
-		[]choice{button("返回商品", "item")})
+	return i.view("🧠 <b>智能监控</b> · <code>"+esc(i.session.Item.Slug)+"</code>\n<i>创建监控时沿用当前交易属性与默认过滤。</i>", "intelligence-menu",
+		[]choice{button(fmt.Sprintf("📉 滚动低价 · %d 天", days), "signal-start rolling_low"), button("🎯 智能低价", "signal-start smart_low")},
+		[]choice{button("📈 历史新高 · 买单", "signal-start new_high"), button("⚙️ 高级设置", "signal-settings")},
+		[]choice{button("⬅ 返回商品", "item")})
 }
 
 func (i *interaction) intelligenceSettings(ctx context.Context) error {
 	r := i.session.Draft
 	if !r.WatchMode().Intelligent() {
-		return i.view("选择监控类型", "intelligence-settings",
-			[]choice{button("滚动低价", "signal-config rolling_low"), button("智能低价", "signal-config smart_low"),
-				button("历史新高", "signal-config new_high")},
-			[]choice{button("返回", "intelligence-menu")})
+		return i.view("🧠 <b>选择智能监控类型</b>", "intelligence-settings",
+			[]choice{button("📉 滚动低价", "signal-config rolling_low"), button("🎯 智能低价", "signal-config smart_low"),
+				button("📈 历史新高", "signal-config new_high")},
+			[]choice{button("⬅ 返回", "intelligence-menu")})
 	}
-	text := modeLabel(r) + "\n" + filterDescription(r) + fmt.Sprintf(" · 每笔 %d 件", r.TradeUnit())
+	body := fmt.Sprintf("%s · 每笔 <code>%d</code> 件", esc(filterDescription(r)), r.TradeUnit())
 	var rows [][]choice
 	if r.WatchMode() != domain.NewHigh {
 		p := r.SignalSettings()
-		text += fmt.Sprintf("\n窗口 %d 天 · 至少 %d 个样本", p.Days, p.MinSamples)
+		body += fmt.Sprintf("\n窗口 <code>%d 天</code> · 至少 <code>%d</code> 个样本", p.Days, p.MinSamples)
 		if r.WatchMode() == domain.SmartLow {
-			text += fmt.Sprintf(" · 中位数折价 %d%% · P%d · 最小降价 %d p", p.Discount, p.Percentile, p.MinChange)
-			rows = append(rows, []choice{button("Conservative 25%", "signal-field discount_percent=25"),
-				button("Balanced 15%", "signal-field discount_percent=15"), button("Sensitive 10%", "signal-field discount_percent=10")})
+			body += fmt.Sprintf(" · 中位数折价 <b>%d%%</b> · <code>P%d</code> · 最小降价 <code>%d p</code>", p.Discount, p.Percentile, p.MinChange)
+			rows = append(rows, []choice{button(markSelected(p.Discount == 25, "Conservative 25%"), "signal-field discount_percent=25"),
+				button(markSelected(p.Discount == 15, "Balanced 15%"), "signal-field discount_percent=15"),
+				button(markSelected(p.Discount == 10, "Sensitive 10%"), "signal-field discount_percent=10")})
 		}
 		var windows []choice
 		for _, days := range []int{1, 7, 30} {
 			if days <= i.bot.Config.Database.RetentionDays {
-				windows = append(windows, button(fmt.Sprintf("%d 天", days), fmt.Sprintf("signal-field window_days=%d", days)))
+				windows = append(windows, button(markSelected(p.Days == days, fmt.Sprintf("%d 天", days)), fmt.Sprintf("signal-field window_days=%d", days)))
 			}
 		}
 		if len(windows) > 0 {
@@ -57,11 +58,12 @@ func (i *interaction) intelligenceSettings(ctx context.Context) error {
 	if item.BulkTradable != nil && *item.BulkTradable {
 		var units []choice
 		for unit := 1; unit <= 6; unit++ {
-			units = append(units, button(fmt.Sprintf("%d 件/笔", unit), fmt.Sprintf("signal-field per_trade=%d", unit)))
+			units = append(units, button(markSelected(r.TradeUnit() == unit, fmt.Sprintf("%d 件/笔", unit)), fmt.Sprintf("signal-field per_trade=%d", unit)))
 		}
 		rows = append(rows, units)
 	}
-	rows = append(rows, []choice{button("创建监控", "signal-save"), button("输入参数", "signal-input"), button("返回", "intelligence-menu")})
+	text := "⚙️ <b>" + esc(modeLabel(r)) + " · 参数配置</b>\n<blockquote>" + body + "</blockquote>"
+	rows = append(rows, []choice{button("✅ 创建监控", "signal-save"), button("✏️ 输入参数", "signal-input"), button("⬅ 返回", "intelligence-menu")})
 	return i.view(text, "intelligence-settings", rows...)
 }
 
@@ -106,7 +108,7 @@ func (i *interaction) signalAction(ctx context.Context, kind, arg string) error 
 		}
 		return i.intelligenceSettings(ctx)
 	case "signal-input":
-		return i.view(signalHelp, "signal-input", backCancel("signal-config-back"))
+		return i.view("✏️ <b>输入智能监控参数</b>\n<blockquote>"+esc(signalHelp)+"</blockquote>", "signal-input", backCancel("signal-config-back"))
 	case "signal-field":
 		return i.signalFields(ctx, []string{arg})
 	case "signal-save":
@@ -137,9 +139,9 @@ func (i *interaction) saveSignal(ctx context.Context) error {
 	fresh := r
 	fresh.Revision = 1
 	i.resolveRule = func(existing domain.Rule) {
-		_ = i.ruleConfirmation(existing, "已有等价监控 · "+lifecycleLabel(existing), false)
+		_ = i.ruleConfirmation(existing, "📌 <b>已有等价监控</b> · "+esc(lifecycleLabel(existing)), false)
 	}
-	return i.ruleConfirmation(fresh, modeLabel(r)+"监控已创建。\n"+signalStatus(r, storage.StrategyState{}), true)
+	return i.ruleConfirmation(fresh, "✅ <b>"+esc(modeLabel(r))+"监控已创建</b>\n<blockquote>"+esc(signalStatus(r, storage.StrategyState{}))+"</blockquote>", true)
 }
 
 func (i *interaction) signalDetails(ctx context.Context, r domain.Rule, state storage.StrategyState) string {

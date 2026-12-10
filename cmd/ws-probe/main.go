@@ -38,7 +38,7 @@ func main() {
 	httpClient := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	client := ws.New("FormaWatch/0.6.0 (public protocol probe)", httpClient, 10*time.Second, time.Second)
+	client := ws.New("FormaWatch/0.7.0 (public protocol probe)", httpClient, 10*time.Second, time.Second)
 	client.SetSubscriptions([]ws.Subscription{{Platform: *platform, Crossplay: *crossplay}})
 	done := make(chan struct{})
 	events := make(chan ws.Event, 1)
@@ -75,6 +75,13 @@ func main() {
 				os.Exit(1)
 			}
 		case <-done:
+			select {
+			case e := <-events:
+				fmt.Printf("valid order side=%s item_id_present=%t platform=%s crossplay_present=%t status_present=%t rank_present=%t per_trade_present=%t\n",
+					e.Side, e.ItemID != "", e.User.Platform, e.User.Crossplay != nil, e.User.Status != "", e.Rank != nil, e.PerTrade != nil)
+				return
+			default:
+			}
 			s := client.Status()
 			fmt.Fprintf(os.Stderr, "probe ended without an event (acknowledged=%t received=%d invalid=%d)\n", !s.LastConnected.IsZero(), s.Received, s.Invalid)
 			os.Exit(1)

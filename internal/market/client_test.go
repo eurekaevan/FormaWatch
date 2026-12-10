@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,6 +88,101 @@ func TestMarketFailures(t *testing.T) {
 				t.Fatalf("%d requests, want %d", calls.Load(), tc.calls)
 			}
 		})
+	}
+}
+
+func TestMarketRestRecoversAfterTransportFailure(t *testing.T) {
+	for _, fault := range []string{"truncated TCP response", "stalled response"} {
+		t.Run(fault, func(t *testing.T) {
+			var calls atomic.Int64
+			cancelled := make(chan struct{}, 2)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) > 2 {
+					_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[`+order+`]}`)
+					return
+				}
+				if fault == "stalled response" {
+					<-r.Context().Done()
+					cancelled <- struct{}{}
+					return
+				}
+				// net/http closes the connection when the response ends before Content-Length.
+				w.Header().Set("Content-Length", "200")
+				_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[`)
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+			defer cancel()
+			settings := config.HTTP{ConnectTimeout: config.Duration{Duration: time.Second}, RequestTimeout: config.Duration{Duration: 350 * time.Millisecond},
+				MaxRetries: 1, RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: time.Second}}
+			httpClient := httpx.NewClient(settings)
+			defer httpClient.CloseIdleConnections()
+			client := New(server.URL, "test", settings, config.Market{RequestsPerSecond: 3}, httpClient)
+			q := domain.Query{Slug: "test", Source: "all"}
+			orders, version, err := client.Orders(ctx, q)
+			assertKind(t, err, httpx.Network)
+			if orders != nil || version != "" || calls.Load() != 2 || client.Health().Failures != 2 {
+				t.Fatalf("failed requests appeared successful or retried beyond the budget: orders=%+v version=%q calls=%d health=%+v",
+					orders, version, calls.Load(), client.Health())
+			}
+			if fault == "stalled response" {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("wrong stalled response error: %v", err)
+				}
+				for range 2 {
+					select {
+					case <-cancelled:
+					case <-ctx.Done():
+						t.Fatal("timed-out requests remained open on the server")
+					}
+				}
+			}
+			orders, version, err = client.Orders(ctx, q)
+			if err != nil || version != "test" || len(orders) != 1 || orders[0].ID != "o1" || calls.Load() != 3 || client.Health().Error != "" {
+				t.Fatalf("transport recovery: orders=%+v version=%q calls=%d health=%+v err=%v", orders, version, calls.Load(), client.Health(), err)
+			}
+		})
+	}
+}
+
+func TestMarketRecoversAfterDNSFailure(t *testing.T) {
+	var responses atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		responses.Add(1)
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[`+order+`]}`)
+	}))
+	defer server.Close()
+
+	var attempts atomic.Int64
+	dialer := &net.Dialer{Timeout: time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if attempts.Add(1) <= 2 {
+				return nil, &net.DNSError{Err: "resolver timeout", Name: "market.test", IsTimeout: true}
+			}
+			return dialer.DialContext(ctx, network, address)
+		},
+	}
+	defer transport.CloseIdleConnections()
+	settings := config.HTTP{MaxRetries: 1, RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: time.Second}}
+	client := New(server.URL, "test", settings, config.Market{RequestsPerSecond: 3},
+		&http.Client{Transport: transport, Timeout: 2 * time.Second})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	q := domain.Query{Slug: "test", Source: "all"}
+	orders, version, err := client.Orders(ctx, q)
+	assertKind(t, err, httpx.Network)
+	health := client.Health()
+	if health.Error != "network (DNS)" || orders != nil || version != "" || attempts.Load() != 2 ||
+		responses.Load() != 0 || health.Failures != 2 {
+		t.Fatalf("DNS outage: orders=%v version=%q attempts=%d responses=%d health=%+v err=%v",
+			orders, version, attempts.Load(), responses.Load(), health, err)
+	}
+	orders, version, err = client.Orders(ctx, q)
+	if err != nil || len(orders) != 1 || orders[0].ID != "o1" || version != "test" ||
+		attempts.Load() != 3 || responses.Load() != 1 || client.Health().Error != "" {
+		t.Fatalf("DNS recovery: orders=%v version=%q attempts=%d responses=%d health=%+v err=%v",
+			orders, version, attempts.Load(), responses.Load(), client.Health(), err)
 	}
 }
 

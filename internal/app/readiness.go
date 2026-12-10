@@ -10,6 +10,7 @@ import (
 
 	"formawatch/internal/market"
 	"formawatch/internal/market/ws"
+	"formawatch/internal/metrics"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
@@ -58,7 +59,8 @@ func (s Service) reportHealth(ctx context.Context, local string, store *storage.
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	last, telegramStatus := "", "disabled"
-	var nextProbe time.Time
+	var nextProbe, nextReport time.Time
+	var reportFailed bool
 	for ctx.Err() == nil {
 		dbCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_, err := store.Schema(dbCtx)
@@ -105,6 +107,27 @@ func (s Service) reportHealth(ctx context.Context, local string, store *storage.
 				s.Log.Warn("systemd_status_failed", "error", err)
 			}
 			last = status
+		}
+		if ctx.Err() == nil && !s.DryRun && time.Now().After(nextReport) {
+			nextReport = time.Now().Add(15 * time.Second)
+			readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			database, dbErr := store.Diagnostics(readCtx)
+			outbox, outboxErr := store.Health(readCtx)
+			cancel()
+			report := runtimeReport{Observed: time.Now(), Version: s.Version, Local: local, Telegram: telegramStatus, Database: databaseStatus,
+				Runtime: metrics.ReadRuntime(), Metrics: metrics.Read(ctx), Market: health, MarketPause: m.PauseRemaining(),
+				Socket: wsStatus, SQLite: database, Outbox: outbox}
+			if dbErr != nil || outboxErr != nil {
+				report.Database = "diagnostics query failed"
+			}
+			if realtime != nil {
+				report.Realtime = realtime.Stats()
+			}
+			err := writeRuntimeReport(s.Config.Database.Path+".runtime.json", report)
+			if err != nil && !reportFailed {
+				s.Log.Warn("runtime_diagnostics_write_failed", "error", err)
+			}
+			reportFailed = err != nil
 		}
 		select {
 		case <-ctx.Done():

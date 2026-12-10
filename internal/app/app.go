@@ -20,6 +20,7 @@ import (
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
 	"formawatch/internal/market/ws"
+	"formawatch/internal/metrics"
 	"formawatch/internal/monitor"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
@@ -36,16 +37,25 @@ type Service struct {
 }
 
 func (s Service) Run(ctx context.Context, once bool) error {
-	path := s.Config.Database.Path
+	origPath := s.Config.Database.Path
+	path := origPath
+	var pausedUntil time.Time
 	started := time.Now()
+	ctx = metrics.Start(ctx, started)
+	metrics.SetBudget(ctx, s.Config.Market.RequestsPerSecond)
 	if s.DryRun {
-		rules, exists, err := storage.PreviewRules(ctx, path)
+		rules, exists, err := storage.PreviewRules(ctx, origPath)
 		if err != nil {
 			return err
 		}
 		if exists {
 			s.Rules = rules
 		}
+		until, _, err := storage.ReadOnlyPausedUntil(ctx, origPath)
+		if err != nil {
+			return fmt.Errorf("read market pause: %w", err)
+		}
+		pausedUntil = until
 		dir, err := os.MkdirTemp("", "formawatch-preview-")
 		if err != nil {
 			return fmt.Errorf("create dry-run directory: %w", err)
@@ -96,13 +106,13 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	if err != nil {
 		return fmt.Errorf("read market pause: %w", err)
 	}
+	if pausedUntil.After(until) {
+		until = pausedUntil
+	}
 	marketClient.RestorePause(until)
 	engine := monitor.Engine{
 		Store: store, Market: marketClient, Log: s.Log, MetadataTTL: s.Config.Market.MetadataTTL.Duration,
 		Destination: destination, DryRun: s.DryRun,
-	}
-	if err := s.prune(ctx, store); err != nil {
-		return err
 	}
 	changed := make(chan struct{}, 1)
 	var realtime *scheduler.Realtime
@@ -115,8 +125,14 @@ func (s Service) Run(ctx context.Context, once bool) error {
 	if sender != nil && s.Config.Telegram.Interactive {
 		controller = &bot.Bot{Config: s.Config, Store: store, Market: marketClient, Out: sender,
 			Log: s.Log, Version: s.Version, Destination: destination, Started: started, Changed: changed, Refresh: make(chan struct{}, 1), Realtime: realtime}
+		if s.MaintenanceMarker != "" {
+			controller.BackupStatusPath = filepath.Join(filepath.Dir(s.MaintenanceMarker), ".backup-status")
+		}
 	}
 	if once {
+		if err := s.prune(ctx, store); err != nil {
+			return err
+		}
 		err := scheduler.Run(ctx, rules, s.Config.Monitoring.Workers, true, engine.CheckManual)
 		if sender != nil && ctx.Err() == nil {
 			err = errors.Join(err, s.dispatchWithBot(ctx, store, sender, destination, true, controller, nil))
@@ -206,6 +222,7 @@ func (s Service) telegram(client *http.Client) (*telegram.Client, string, error)
 }
 
 func (s Service) prune(ctx context.Context, store *storage.Store) error {
+	defer metrics.Time(ctx, metrics.Retention)()
 	now := time.Now()
 	before := now.AddDate(0, 0, -s.Config.Database.RetentionDays)
 	orderBefore := before
@@ -227,14 +244,17 @@ func (s Service) prune(ctx context.Context, store *storage.Store) error {
 func (s Service) retentionLoop(ctx context.Context, store *storage.Store) {
 	ticker := time.NewTicker(24 * time.Hour)
 	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if err := s.prune(ctx, store); err != nil && ctx.Err() == nil {
+	for ctx.Err() == nil {
+		if err := s.prune(ctx, store); err != nil {
+			if ctx.Err() == nil {
 				s.Log.Warn("retention_failed", "error", err)
 			}
+		} else if err := store.MaintenanceDone(ctx); err != nil && ctx.Err() == nil {
+			s.Log.Warn("passive_checkpoint_failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
 		}
 	}
 }
@@ -262,14 +282,16 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 		if lockErr != nil {
 			dbErr = lockErr
 		} else {
-			defer unlock()
 			store, openErr := storage.Open(ctx, s.Config.Database.Path)
 			if openErr != nil {
 				dbErr = openErr
 			} else {
-				defer func() { _ = store.Close() }()
 				s.Log.Info("sqlite_ok", "journal_mode", "wal")
+				if closeErr := store.Close(); closeErr != nil {
+					dbErr = closeErr
+				}
 			}
+			unlock()
 		}
 	}
 	if stored, hasStored, err := storage.PreviewRules(ctx, s.Config.Database.Path); err == nil && hasStored {
@@ -316,7 +338,7 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			}
 		}
 		if telegramErr == nil && sendTest {
-			_, telegramErr = sender.Send(ctx, "FormaWatch v"+s.Version+" · Telegram 连通性测试")
+			_, telegramErr = sender.Send(ctx, "✅ <b>FormaWatch</b> <code>v"+s.Version+"</code>\n<blockquote>Telegram 连通性测试成功，推送与富文本排版正常。</blockquote>")
 			if telegramErr == nil {
 				s.Log.Info("telegram_test_sent")
 			}

@@ -1,16 +1,16 @@
-# 从 v0.5.5 升级到 v0.6.0
+# 从 v0.6.0 升级到 v0.7.0
 
 目标为运行 systemd 247+（推荐 252+）的 Linux AMD64 或 ARM64 VPS（兼容 Ubuntu 22.04+、Debian 11+、RHEL 9+ 等主流 LTS 发行版）。v0.5.0 与 v0.5.5 均使用 Schema 6，正式 v0.4.0（Schema 5）和 v0.3.0（Schema 4）均可连续迁移到 Schema 7。现有 TOML、Telegram 凭据、动态规则、价格历史和通知状态继续使用。安装器从现有 TOML 解析数据库路径，并保留服务停用、启用及自定义 systemd drop-in 状态。升级入口核对服务身份及标准二进制、TOML 与凭据路径。自定义 SQLite 路径须为绝对路径、允许服务用户写入、被 systemd 沙箱允许，并能安全恢复主文件与 WAL/SHM。将自定义的沙箱路径放在 systemd drop-in，发行包会更新主 Unit。
 
-v0.6.0 追加交易账本和简报 Schema。定期简报默认关闭，机会筛选默认读取本地缓存。旧规则的 `trade_price` 与完成状态保留供查阅。需要纳入真实账本的旧交易请按实际数量、时间和总白金手工录入。
+v0.7.0 继续使用 Schema 7。原有 TOML、凭据、自定义数据库路径和 systemd drop-in 可直接沿用。安装器仍会在停止服务后创建一致性备份，并验证应用就绪后提交升级。
 
 ## 取得并校验发行包
 
-从 [项目正式 Release](https://github.com/eurekaevan/FormaWatch/releases) 下载目标架构的 `formawatch_0.6.0_linux_amd64.tar.gz` 或 `formawatch_0.6.0_linux_arm64.tar.gz`，并从同一发行来源取得 `checksums.txt`。进入这些文件所在的专用目录：
+从 [项目正式 Release](https://github.com/eurekaevan/FormaWatch/releases) 下载目标架构的 `formawatch_0.7.0_linux_amd64.tar.gz` 或 `formawatch_0.7.0_linux_arm64.tar.gz`，并从同一发行来源取得 `checksums.txt`。进入这些文件所在的专用目录：
 
 ```bash
 sha256sum --check --strict --ignore-missing checksums.txt
-tar -xzf formawatch_0.6.0_linux_amd64.tar.gz
+tar -xzf formawatch_0.7.0_linux_amd64.tar.gz
 ./formawatch version
 ```
 
@@ -19,8 +19,8 @@ ARM64 使用对应文件名。SHA256 用于检测下载错误和归档内容不�
 ## 预检及升级
 
 ```bash
-sudo bash deploy/install.sh preflight --archive formawatch_0.6.0_linux_amd64.tar.gz --checksums checksums.txt
-sudo bash deploy/install.sh upgrade --archive formawatch_0.6.0_linux_amd64.tar.gz --checksums checksums.txt
+sudo bash deploy/install.sh preflight --archive formawatch_0.7.0_linux_amd64.tar.gz --checksums checksums.txt
+sudo bash deploy/install.sh upgrade --archive formawatch_0.7.0_linux_amd64.tar.gz --checksums checksums.txt
 ```
 
 如果解压目录中只有一份当前架构的归档且同目录含 `checksums.txt`，检测到已有安装时也可使用 `sudo bash deploy/install.sh`。本地开发构建请以非生产配置直接运行 `go build ./cmd/formawatch` 生成的程序。正式升级入口核对归档、校验和、架构及版本，拒绝意外降级。

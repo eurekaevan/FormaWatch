@@ -127,7 +127,14 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 		p.Zone = value
 	default:
 		group, field, _ := strings.Cut(kind, "/")
-		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "interval", "cooldown", "source"}, field) {
+		if group != "watch" && group != "quote" {
+			return i.say("偏好分组无效。")
+		}
+		allowedFields := []string{"platform", "crossplay", "status", "min_quantity", "interval", "cooldown", "source"}
+		if group == "quote" {
+			allowedFields = []string{"platform", "crossplay", "status", "min_quantity", "source"}
+		}
+		if !slices.Contains(allowedFields, field) {
 			return i.say("偏好字段无效。")
 		}
 		list := &p.Watch
@@ -159,10 +166,10 @@ func (i *interaction) preferenceValue(ctx context.Context, kind, value string) e
 	return i.preferenceView(ctx, "偏好已保存。")
 }
 
-func preferenceRow(group, field, label string, values ...string) []choice {
+func preferenceRow(group, field, label, current string, values ...string) []choice {
 	var row []choice
 	for _, v := range values {
-		row = append(row, button(v, "pref-set "+group+"/"+field+" "+v))
+		row = append(row, button(markSelected(current == v, v), "pref-set "+group+"/"+field+" "+v))
 	}
 	return append(row, button(label, "pref-input "+group+"/"+field))
 }
@@ -184,29 +191,32 @@ func (i *interaction) preferenceView(ctx context.Context, notice string) error {
 	if locale == "" {
 		locale = i.bot.Config.Telegram.DefaultLocale
 	}
-	title := "偏好设置"
+	title := "⚙️ <b>偏好设置</b>"
 	if locale == "en" {
-		title = "Settings"
+		title = "⚙️ <b>Settings</b>"
 	}
 	if notice != "" {
-		title += " · " + notice
+		title += " · <i>" + esc(notice) + "</i>"
 	}
-	text := fmt.Sprintf("%s\n显示语言 %s · 时区 %s\n监控默认 · %s · 周期 %s · 冷却 %s\n报价默认 · %s",
-		title, locale, i.location(ctx), filterDescription(watch), watch.Interval, watch.Cooldown, filterDescription(quote))
 	discount := p.SmartDiscount
 	if discount == 0 {
 		discount = 15
 	}
-	text += fmt.Sprintf("\n智能低价默认折价 %d%%", discount)
+	body := fmt.Sprintf("🌐 <b>显示语言</b>：<code>%s</code> · <b>时区</b>：<code>%s</code>\n🔔 <b>监控默认</b>：%s\n⏱ <b>周期</b>：<code>%s</code> · <b>冷却</b>：<code>%s</code>\n💰 <b>报价默认</b>：%s\n🎯 <b>智能低价默认折价</b>：<code>%d%%</code>",
+		esc(locale), esc(i.location(ctx).String()), esc(filterDescription(watch)), esc(watch.Interval.String()), esc(watch.Cooldown.String()), esc(filterDescription(quote)), discount)
+	text := title + "\n\n<blockquote>" + body + "</blockquote>"
+	intervalStr := watch.Interval.String()
 	return i.view(text, "settings",
-		[]choice{button("简体中文", "locale zh-hans"), button("English", "locale en"), button("时区", "pref-input zone")},
-		preferenceRow("watch", "interval", "自定义周期", "30s", "60s", "2m"),
-		[]choice{button("监控过滤", "pref-group watch"), button("报价过滤", "pref-group quote")},
-		[]choice{button("通知冷却", "pref-input watch/cooldown"), button("刷新目录", "refresh")},
-		[]choice{button("实时监控", "realtime-settings")},
-		[]choice{button("Conservative", "pref-set smart-discount 25"), button("Balanced", "pref-set smart-discount 15"),
-			button("Sensitive", "pref-set smart-discount 10")},
-		[]choice{button("恢复默认值", "pref-confirm"), button("主菜单", "cmd start")})
+		[]choice{button(markSelected(locale == "zh-hans", "简体中文"), "locale zh-hans"),
+			button(markSelected(locale == "en", "English"), "locale en"),
+			button("🕒 时区", "pref-input zone")},
+		preferenceRow("watch", "interval", "✏️ 自定义周期", intervalStr, "30s", "60s", "2m"),
+		[]choice{button("🎛 监控过滤", "pref-group watch"), button("💰 报价过滤", "pref-group quote")},
+		[]choice{button("🔕 通知冷却", "pref-input watch/cooldown"), button("🔄 刷新目录", "refresh"), button("⚡ 实时监控", "realtime-settings")},
+		[]choice{button(markSelected(discount == 25, "Conservative 25%"), "pref-set smart-discount 25"),
+			button(markSelected(discount == 15, "Balanced 15%"), "pref-set smart-discount 15"),
+			button(markSelected(discount == 10, "Sensitive 10%"), "pref-set smart-discount 10")},
+		[]choice{button("↩ 恢复默认值", "pref-confirm"), button("🏠 主菜单", "cmd start")})
 }
 
 func (i *interaction) preferenceGroup(ctx context.Context, group string) error {
@@ -218,12 +228,22 @@ func (i *interaction) preferenceGroup(ctx context.Context, group string) error {
 	if err != nil {
 		return err
 	}
-	return i.view("默认过滤\n"+filterDescription(r), "settings",
-		preferenceRow(group, "platform", "平台", "pc", "xbox", "ps4", "switch", "mobile"),
-		[]choice{button("开启跨平台", "pref-set "+group+"/crossplay true"), button("关闭跨平台", "pref-set "+group+"/crossplay false")},
-		[]choice{button("游戏内", "pref-set "+group+"/status ingame"), button("在线", "pref-set "+group+"/status online"), button("不限状态", "pref-set "+group+"/status any"), button("离线", "pref-set "+group+"/status offline")},
-		[]choice{button("最低库存", "pref-input "+group+"/min_quantity"), button("完整可见订单", "pref-set "+group+"/source all"), button("有限样本", "pref-set "+group+"/source top")},
-		[]choice{button("返回", "cmd settings"), button("主菜单", "cmd start")})
+	title := "🎛 <b>监控默认过滤</b>"
+	if group == "quote" {
+		title = "💰 <b>报价默认过滤</b>"
+	}
+	return i.view(title+"\n<blockquote>"+esc(filterDescription(r))+"</blockquote>", "settings",
+		preferenceRow(group, "platform", "平台", r.Platform, "pc", "xbox", "ps4", "switch", "mobile"),
+		[]choice{button(markSelected(r.Crossplay, "开启跨平台"), "pref-set "+group+"/crossplay true"),
+			button(markSelected(!r.Crossplay, "关闭跨平台"), "pref-set "+group+"/crossplay false")},
+		[]choice{button(markSelected(r.Status == "ingame", "游戏内"), "pref-set "+group+"/status ingame"),
+			button(markSelected(r.Status == "online", "在线"), "pref-set "+group+"/status online"),
+			button(markSelected(r.Status == "any", "不限状态"), "pref-set "+group+"/status any"),
+			button(markSelected(r.Status == "offline", "离线"), "pref-set "+group+"/status offline")},
+		[]choice{button("📦 最低库存", "pref-input "+group+"/min_quantity"),
+			button(markSelected(r.Source == "all", "完整可见订单"), "pref-set "+group+"/source all"),
+			button(markSelected(r.Source == "top", "有限样本"), "pref-set "+group+"/source top")},
+		[]choice{button("⬅ 返回", "cmd settings"), button("🏠 主菜单", "cmd start")})
 }
 
 func (i *interaction) withDefaultExecution(ctx context.Context, r domain.Rule) domain.Rule {
@@ -254,7 +274,8 @@ func (i *interaction) realtimeSettings(ctx context.Context) error {
 	}
 	state := "Disabled"
 	rows := [][]choice{
-		{button("默认周期", "pref-set execution polling"), button("默认混合", "pref-set execution hybrid")},
+		{button(markSelected(execution == "polling", "默认周期"), "pref-set execution polling"),
+			button(markSelected(execution == "hybrid", "默认混合"), "pref-set execution hybrid")},
 	}
 	if i.bot.Realtime != nil {
 		enabled, err := i.bot.Store.RealtimeEnabled(ctx)
@@ -266,18 +287,20 @@ func (i *interaction) realtimeSettings(ctx context.Context) error {
 		}
 		if enabled {
 			state = string(i.bot.Realtime.Socket.Status().State)
-			rows = append(rows, []choice{button("关闭实时连接", "realtime-toggle off")})
+			rows = append(rows, []choice{button("⏹ 关闭实时连接", "realtime-toggle off")})
 		} else {
-			rows = append(rows, []choice{button("启用实时连接", "realtime-toggle on")})
+			rows = append(rows, []choice{button("▶ 启用实时连接", "realtime-toggle on")})
 		}
 	}
 	preview := "关闭"
 	if p.RealtimePreview {
 		preview = "开启"
-		rows = append(rows, []choice{button("关闭机会预览", "pref-set realtime-preview off")})
+		rows = append(rows, []choice{button("👁 关闭机会预览", "pref-set realtime-preview off")})
 	} else {
-		rows = append(rows, []choice{button("开启机会预览", "pref-set realtime-preview on")})
+		rows = append(rows, []choice{button("👁 开启机会预览", "pref-set realtime-preview on")})
 	}
-	rows = append(rows, []choice{button("返回偏好设置", "cmd settings")})
-	return i.view(fmt.Sprintf("实时监控 · %s\n新规则默认 %s · 机会预览 %s\n混合模式加速阈值、新低和新高。滚动低价、智能低价与离线订单采用周期检查。\n总开关影响本服务所有规则，需要 TOML 允许连接。", state, execution, preview), "settings", rows...)
+	rows = append(rows, []choice{button("⬅ 返回偏好设置", "cmd settings")})
+	text := fmt.Sprintf("⚡ <b>实时监控</b> · <code>%s</code>\n\n<blockquote>新规则默认 %s · 机会预览 %s</blockquote>\n\n<i>混合模式加速阈值、新低和新高；滚动低价、智能低价与离线订单采用周期检查。总开关影响本服务所有规则，需要 TOML 允许连接。</i>",
+		esc(state), esc(execution), preview)
+	return i.view(text, "settings", rows...)
 }

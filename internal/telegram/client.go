@@ -16,6 +16,7 @@ import (
 var (
 	ErrEditUnavailable = errors.New("message cannot be edited")
 	ErrCallbackExpired = errors.New("callback query expired")
+	errParseEntities   = errors.New("telegram parse entities error")
 )
 
 type Client struct {
@@ -95,7 +96,7 @@ func (c *Client) request(ctx context.Context, method string, req *http.Request, 
 		}
 		if outcome == nil {
 			c.availability.Store(1)
-		} else if !errors.Is(outcome, ErrEditUnavailable) && !errors.Is(outcome, ErrCallbackExpired) {
+		} else if !errors.Is(outcome, ErrEditUnavailable) && !errors.Is(outcome, ErrCallbackExpired) && !errors.Is(outcome, errParseEntities) {
 			c.availability.Store(-1)
 		}
 	}()
@@ -140,6 +141,13 @@ func (c *Client) request(ctx context.Context, method string, req *http.Request, 
 		description := strings.TrimPrefix(strings.ToLower(envelope.Description), "bad request: ")
 		if strings.Contains(description, "query is too old") || strings.Contains(description, "query id is invalid") {
 			return ErrCallbackExpired
+		}
+	}
+	if (method == "sendMessage" || method == "editMessageText" || method == "sendPhoto" || method == "sendDocument") &&
+		(status == http.StatusBadRequest || envelope.Code == http.StatusBadRequest) {
+		description := strings.TrimPrefix(strings.ToLower(envelope.Description), "bad request: ")
+		if strings.Contains(description, "can't parse entities") {
+			return errParseEntities
 		}
 	}
 	if (method == "editMessageText" || method == "editMessageReplyMarkup") &&

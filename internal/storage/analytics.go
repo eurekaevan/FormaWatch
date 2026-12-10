@@ -9,6 +9,7 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 )
 
 const analysisBucket = domain.PriceBucket
@@ -30,20 +31,31 @@ type PriceSample struct {
 	Listings           int
 }
 
+// ceilMilli rounds a timestamp up to the smallest millisecond >= t so that
+// millisecond-precision SQLite filters match [from, to) at nanosecond resolution.
+func ceilMilli(t time.Time) int64 {
+	ms := t.UnixMilli()
+	if t.Nanosecond()%1e6 != 0 {
+		return ms + 1
+	}
+	return ms
+}
+
 // SamplePage exports raw observations, including empty successful responses.
 func (s *Store) SamplePage(ctx context.Context, r domain.Rule, from, to time.Time) ([]PriceSample, time.Time, error) {
+	defer metrics.Time(ctx, metrics.SQLiteQuery)()
 	const limit = 3000
 	if !from.Before(to) || to.Sub(from) > 90*24*time.Hour {
 		return nil, time.Time{}, fmt.Errorf("price export range must be positive and at most 90 days")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT series,collected_at,price,listings,api_version,observation_source FROM (
+	rows, err := s.reader.QueryContext(ctx, `SELECT series,collected_at,price,listings,api_version,observation_source FROM (
 		SELECT * FROM (SELECT * FROM price_samples WHERE series=?1 AND collected_at>=?3 AND collected_at<?4
 			ORDER BY collected_at DESC LIMIT ?5)
 		UNION ALL
 		SELECT * FROM (SELECT * FROM price_samples WHERE series=?2 AND collected_at>=?3 AND collected_at<?4
 			ORDER BY collected_at DESC LIMIT ?5)
 	) ORDER BY collected_at DESC,series LIMIT ?5`,
-		r.SeriesKey("buy"), r.SeriesKey("sell"), from.UnixMilli(), to.UnixMilli(), limit+1)
+		r.SeriesKey("buy"), r.SeriesKey("sell"), ceilMilli(from), ceilMilli(to), limit+1)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
@@ -79,7 +91,10 @@ type seriesReader interface {
 // ReadSeries returns the last valid price per UTC half-hour bucket, with real
 // timestamps and raw observation counts. The interval is [from,to).
 func (s *Store) ReadSeries(ctx context.Context, series string, from, to time.Time) (SeriesHistory, error) {
-	return readSeries(ctx, s.db, series, from, to)
+	defer metrics.Time(ctx, metrics.SQLiteQuery)()
+	result, err := readSeries(ctx, s.reader, series, from, to)
+	recordSQLiteLock(ctx, err)
+	return result, err
 }
 
 func readSeries(ctx context.Context, db seriesReader, series string, from, to time.Time) (SeriesHistory, error) {
@@ -93,7 +108,7 @@ func readSeries(ctx context.Context, db seriesReader, series string, from, to ti
 		FROM price_samples WHERE series=?1 AND collected_at>=?2 AND collected_at<?3 GROUP BY collected_at/?4) counts
 	LEFT JOIN price_samples first_sample ON first_sample.series=?1 AND first_sample.collected_at=counts.first
 	LEFT JOIN price_samples last_sample ON last_sample.series=?1 AND last_sample.collected_at=counts.last
-	ORDER BY counts.last`, series, from.UnixMilli(), to.UnixMilli(), analysisBucket.Milliseconds())
+	ORDER BY counts.last`, series, ceilMilli(from), ceilMilli(to), analysisBucket.Milliseconds())
 	if err != nil {
 		return result, err
 	}
@@ -146,9 +161,9 @@ func (s *Store) PriceEventPoints(ctx context.Context, series string, from, to ti
 	if !from.Before(to) || to.Sub(from) > 90*24*time.Hour {
 		return nil, fmt.Errorf("price event range must be positive and at most 90 days")
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.collected_at,e.price FROM price_events e
+	rows, err := s.reader.QueryContext(ctx, `SELECT e.collected_at,e.price FROM price_events e
 		JOIN (SELECT max(id) AS id FROM price_events WHERE series=? AND collected_at>=? AND collected_at<?
-		GROUP BY collected_at/?) last ON e.id=last.id ORDER BY e.collected_at`, series, from.UnixMilli(), to.UnixMilli(), analysisBucket.Milliseconds())
+		GROUP BY collected_at/?) last ON e.id=last.id ORDER BY e.collected_at`, series, ceilMilli(from), ceilMilli(to), analysisBucket.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -169,16 +184,17 @@ func (s *Store) PriceEventPoints(ctx context.Context, series string, from, to ti
 // returns the latest valid price per bucket without treating empty responses
 // as zero. Legacy rows are only reported as present, never used here.
 func (s *Store) AnalyticalSeries(ctx context.Context, series string, from, to time.Time, manual bool) ([]domain.PricePoint, domain.DataQuality, error) {
+	defer metrics.Time(ctx, metrics.SQLiteQuery)()
 	if !from.Before(to) || to.Sub(from) > 120*24*time.Hour {
 		return nil, domain.DataQuality{}, fmt.Errorf("analysis range must be positive and at most 120 days")
 	}
 	const window = `series=?1 AND collected_at>=?2 AND collected_at<?3`
-	rows, err := s.db.QueryContext(ctx, `WITH bins AS (
+	rows, err := s.reader.QueryContext(ctx, `WITH bins AS (
 		SELECT max(collected_at) last,count(*) valid FROM price_samples WHERE `+window+`
 		AND price>0 AND (observation_source='scheduled' OR (?5 AND observation_source='manual')) GROUP BY collected_at/?4
 	) SELECT bins.last,p.price,bins.valid,0 FROM bins JOIN price_samples p ON p.series=?1 AND p.collected_at=bins.last
 	UNION ALL SELECT NULL,NULL,0,EXISTS(SELECT 1 FROM price_samples WHERE `+window+` AND observation_source='legacy')
-	ORDER BY 1`, series, from.UnixMilli(), to.UnixMilli(), domain.PriceBucket.Milliseconds(), manual)
+	ORDER BY 1`, series, ceilMilli(from), ceilMilli(to), domain.PriceBucket.Milliseconds(), manual)
 	if err != nil {
 		return nil, domain.DataQuality{}, err
 	}
@@ -219,6 +235,7 @@ type ReferenceQuote struct {
 }
 
 func (s *Store) ReferenceQuotes(ctx context.Context, keys []string, from, to time.Time) (map[string]ReferenceQuote, error) {
+	defer metrics.Time(ctx, metrics.SQLiteQuery)()
 	result := make(map[string]ReferenceQuote, len(keys))
 	if len(keys) == 0 {
 		return result, nil
@@ -227,9 +244,9 @@ func (s *Store) ReferenceQuotes(ctx context.Context, keys []string, from, to tim
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.series,p.price,p.collected_at,p.observation_source FROM (SELECT DISTINCT value AS series FROM json_each(?)) j
+	rows, err := s.reader.QueryContext(ctx, `SELECT p.series,p.price,p.collected_at,p.observation_source FROM (SELECT DISTINCT value AS series FROM json_each(?)) j
 	JOIN price_samples p ON p.series=j.series AND p.collected_at=(SELECT collected_at FROM price_samples
-	WHERE series=j.series AND collected_at>=? AND collected_at<=? ORDER BY collected_at DESC LIMIT 1)`, string(raw), from.UnixMilli(), to.UnixMilli())
+	WHERE series=j.series AND collected_at>=? AND collected_at<=? ORDER BY collected_at DESC LIMIT 1)`, string(raw), ceilMilli(from), to.UnixMilli())
 	if err != nil {
 		return nil, err
 	}

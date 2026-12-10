@@ -111,7 +111,7 @@ func (c *Client) SendKeyboard(ctx context.Context, chat int64, text string, keys
 }
 
 func (c *Client) send(ctx context.Context, chat, text string, keys Keyboard) (int64, error) {
-	payload := map[string]any{"chat_id": chat, "text": text, "link_preview_options": map[string]bool{"is_disabled": true}}
+	payload := map[string]any{"chat_id": chat, "text": text, "parse_mode": "HTML", "link_preview_options": map[string]bool{"is_disabled": true}}
 	if len(keys) > 0 {
 		payload["reply_markup"] = markup{keys}
 	}
@@ -119,6 +119,10 @@ func (c *Client) send(ctx context.Context, chat, text string, keys Keyboard) (in
 		ID int64 `json:"message_id"`
 	}
 	err := c.call(ctx, "sendMessage", payload, &result)
+	if errors.Is(err, errParseEntities) {
+		delete(payload, "parse_mode")
+		err = c.call(ctx, "sendMessage", payload, &result)
+	}
 	if err == nil && result.ID <= 0 {
 		err = c.protocolError()
 	}
@@ -126,9 +130,15 @@ func (c *Client) send(ctx context.Context, chat, text string, keys Keyboard) (in
 }
 
 func (c *Client) EditText(ctx context.Context, chat, id int64, text string, keys Keyboard) error {
+	payload := map[string]any{"chat_id": chat, "message_id": id, "text": text, "parse_mode": "HTML",
+		"link_preview_options": map[string]bool{"is_disabled": true}, "reply_markup": markup{nonNil(keys)}}
 	var result any
-	return c.call(ctx, "editMessageText", map[string]any{"chat_id": chat, "message_id": id, "text": text,
-		"link_preview_options": map[string]bool{"is_disabled": true}, "reply_markup": markup{nonNil(keys)}}, &result)
+	err := c.call(ctx, "editMessageText", payload, &result)
+	if errors.Is(err, errParseEntities) {
+		delete(payload, "parse_mode")
+		err = c.call(ctx, "editMessageText", payload, &result)
+	}
+	return err
 }
 func (c *Client) EditMarkup(ctx context.Context, chat, id int64, keys Keyboard) error {
 	var result any

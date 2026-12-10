@@ -53,10 +53,10 @@ for arch in amd64 arm64; do
     for required in \
         README.md LICENSE licenses/golang.org-x-image.txt licenses/github.com-coder-websocket.txt CHANGELOG.md formawatch.example.toml \
         docs/analytics.md docs/market-intelligence.md docs/new-low.md docs/recovery.md docs/realtime.md \
-        docs/telegram.md docs/trading.md docs/upgrade.md docs/verification.md \
+        docs/telegram.md docs/trading.md docs/upgrade.md docs/verification.md docs/performance.md docs/diagnostics.md docs/database.md \
         deploy/formawatch.service deploy/formawatch.sysusers.conf deploy/formawatch.toml \
         tests/deploy/providers.py tests/deploy/schema4-fixture.sql tests/deploy/schema5-fixture.sql \
-        tests/deploy/schema6-fixture.sql tests/deploy/baselines.tsv; do
+        tests/deploy/schema6-fixture.sql tests/deploy/schema7-fixture.sql tests/deploy/baselines.tsv; do
         [[ -f "$path/$required" ]] || fail "$archive is missing $required."
         case $(stat -c %a "$path/$required") in
             444|644) ;;

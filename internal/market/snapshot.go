@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"formawatch/internal/domain"
+	"formawatch/internal/metrics"
 )
 
 const (
@@ -89,8 +90,10 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 	state := &c.snapshots
 	early := trigger.IsEarly()
 	if state.flights == nil {
+		metrics.Inc(ctx, metrics.MarketCacheMiss)
 		return c.loadSnapshot(ctx, q, trigger)
 	}
+	miss := false
 	for {
 		state.Lock()
 		if v, ok := state.cache[q]; ok && !v.noReuse && !fresh && !early && state.ttl > 0 && time.Since(v.At) < state.ttl {
@@ -100,7 +103,14 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 			}
 			state.Unlock()
 			v.Cached = true
+			if !miss {
+				metrics.Inc(ctx, metrics.MarketCacheHit)
+			}
 			return v, nil
+		}
+		if !miss {
+			metrics.Inc(ctx, metrics.MarketCacheMiss)
+			miss = true
 		}
 		if existing := state.flights[q]; existing != nil {
 			state.Unlock()
@@ -123,18 +133,32 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 				if existing.err == nil && !early && trigger.Source != "" {
 					sample.Source = trigger.Source
 				}
+				metrics.Inc(ctx, metrics.MarketCoalesced)
 				return sample, existing.err
 			}
 		}
 		flight := &orderFlight{done: make(chan struct{}), early: early, idle: ctx.Value(idleRequest{}) != nil}
 		state.flights[q] = flight
 		state.Unlock()
-		flight.snapshot, flight.err = c.loadSnapshot(ctx, q, trigger)
-		flight.leaderCtxErr = ctx.Err()
+		c.runSnapshotFlight(ctx, q, trigger, flight)
+		return flight.snapshot, flight.err
+	}
+}
+
+var errSnapshotInterrupted = errors.New("market snapshot interrupted")
+
+func (c *Client) runSnapshotFlight(ctx context.Context, q domain.Query, trigger Confirmation, flight *orderFlight) {
+	state := &c.snapshots
+	flight.err = errSnapshotInterrupted
+	flight.leaderCtxErr = context.Canceled
+	// Release coalesced callers even when the worker's panic handler needs to
+	// unwind the leader. An interrupted flight is eligible for an independent retry.
+	defer func() {
 		state.Lock()
+		defer state.Unlock()
 		if flight.err == nil {
 			cached := flight.snapshot
-			cached.noReuse = early
+			cached.noReuse = trigger.IsEarly()
 			if _, exists := state.cache[q]; !exists && len(state.cache) >= 128 {
 				oldest, found := domain.Query{}, false
 				var at time.Time
@@ -149,9 +173,9 @@ func (c *Client) snapshot(ctx context.Context, q domain.Query, fresh bool, trigg
 		}
 		delete(state.flights, q)
 		close(flight.done)
-		state.Unlock()
-		return flight.snapshot, flight.err
-	}
+	}()
+	flight.snapshot, flight.err = c.loadSnapshot(ctx, q, trigger)
+	flight.leaderCtxErr = ctx.Err()
 }
 
 // LastSnapshot provides a previously successful sample for stale UI display.
@@ -199,11 +223,11 @@ func (s Snapshot) Notice(text, orderID string) string {
 	switch s.ObservationSource() {
 	case Realtime:
 		if _, seen := s.Confirmation.OrderIDs[orderID]; seen {
-			return "⚡ 实时发现 · " + text + "\n发现来源：实时新订单\n确认来源：REST 市场快照"
+			return "⚡ <b>实时发现</b> · <i>发现来源：实时新订单 · 确认来源：REST 市场快照</i>\n" + text
 		}
-		return text + "\n触发来源：实时事件触发检查\n确认来源：REST 市场快照"
+		return text + "\n<i>⚡ 触发来源：实时事件触发检查 · 确认来源：REST 市场快照</i>"
 	case Reconciliation:
-		return text + "\n触发来源：实时连接恢复校准\n确认来源：REST 市场快照"
+		return text + "\n<i>🔄 触发来源：实时连接恢复校准 · 确认来源：REST 市场快照</i>"
 	}
 	return text
 }

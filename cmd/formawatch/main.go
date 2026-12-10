@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version = "0.6.0"
+	version = "0.7.0"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -31,7 +31,7 @@ func main() {
 
 func execute(args []string) int {
 	usage := func(w io.Writer) {
-		fmt.Fprintln(w, "Usage: formawatch {run|check|validate|doctor|preflight|db-check|db-backup|version} [options]")
+		fmt.Fprintln(w, "Usage: formawatch {run|check|validate|doctor|diagnostics|preflight|db-check|db-backup|version} [options]")
 	}
 	if len(args) == 0 {
 		usage(os.Stderr)
@@ -51,7 +51,7 @@ func execute(args []string) int {
 		return 0
 	case "db-check", "db-backup":
 		return databaseCommand(command, args[1:])
-	case "run", "check", "validate", "doctor", "preflight":
+	case "run", "check", "validate", "doctor", "diagnostics", "preflight":
 	default:
 		usage(os.Stderr)
 		return 2
@@ -61,10 +61,13 @@ func execute(args []string) int {
 	flags.Usage = func() { usage(os.Stderr); flags.PrintDefaults() }
 	path := flags.String("config", "formawatch.toml", "TOML configuration file")
 	dry := flags.Bool("dry-run", false, "preview results without sending Telegram messages")
-	var sendTest bool
+	var sendTest, asJSON bool
 	var marker string
 	if command == "run" {
 		flags.StringVar(&marker, "maintenance-marker", "", "wait for removal of this file before scheduling or contacting external services")
+	}
+	if command == "diagnostics" {
+		flags.BoolVar(&asJSON, "json", false, "emit machine-readable diagnostics")
 	}
 	if command == "doctor" {
 		flags.BoolVar(&sendTest, "telegram-test", false, "send one Telegram smoke-test message")
@@ -110,9 +113,13 @@ func execute(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: *dry, MaintenanceMarker: marker}
-	if command == "doctor" {
+	switch command {
+	case "doctor":
 		err = service.Doctor(ctx, sendTest)
-	} else {
+	case "diagnostics":
+		build := fmt.Sprintf("%s %s %s", commit, date, runtime.Version())
+		err = service.Diagnostics(ctx, os.Stdout, asJSON, build, runtime.GOOS+"/"+runtime.GOARCH)
+	default:
 		err = service.Run(ctx, command == "check")
 	}
 	if err != nil {

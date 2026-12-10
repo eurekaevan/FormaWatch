@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"sort"
 	"time"
@@ -64,9 +65,10 @@ func ReplaySignals(ctx context.Context, input []PricePoint, variants []ReplayOpt
 		}
 		valid = append(valid, point)
 	}
+	var history replayHistory
 	results := make([]ReplayResult, 0, len(variants))
 	for _, o := range variants {
-		result, err := replayOne(ctx, valid, o)
+		result, err := replayOne(ctx, valid, o, &history)
 		if err != nil {
 			return nil, err
 		}
@@ -75,7 +77,89 @@ func ReplaySignals(ctx context.Context, input []PricePoint, variants []ReplayOpt
 	return results, nil
 }
 
-func replayOne(ctx context.Context, points []PricePoint, o ReplayOptions) (ReplayResult, error) {
+type replayWindow struct{ first, end, days, percentile int }
+
+type replayQuantiles struct{ median, cutoff float64 }
+
+type replayHistory struct {
+	values []int
+	ranks  []int
+	smart  map[replayWindow][]replayQuantiles
+}
+
+// smartWindow keeps exact price counts in a Fenwick tree and shares the
+// results when variants differ only in settings that consume the quantiles.
+func (h *replayHistory) smartWindow(ctx context.Context, points []PricePoint, key replayWindow, window time.Duration) ([]replayQuantiles, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached, ok := h.smart[key]; ok {
+		return cached, nil
+	}
+	if h.smart == nil {
+		h.smart = make(map[replayWindow][]replayQuantiles)
+		values := make([]int, len(points))
+		for i, point := range points {
+			values[i] = point.Price
+		}
+		slices.Sort(values)
+		h.values = slices.Compact(values)
+		h.ranks = make([]int, len(points))
+		for i, point := range points {
+			rank, _ := slices.BinarySearch(h.values, point.Price)
+			h.ranks[i] = rank + 1
+		}
+	}
+	tree := make([]int, len(h.values)+1)
+	topBit := 1 << (bits.Len(uint(len(h.values))) - 1)
+	add := func(rank, delta int) {
+		for rank < len(tree) {
+			tree[rank] += delta
+			rank += rank & -rank
+		}
+	}
+	atRank := func(rank int) float64 {
+		pos := 0
+		for step := topBit; step > 0; step >>= 1 {
+			next := pos + step
+			if next < len(tree) && tree[next] <= rank {
+				rank -= tree[next]
+				pos = next
+			}
+		}
+		return float64(h.values[pos])
+	}
+	quantileAt := func(count int, percentile float64) float64 {
+		index := float64(count-1) * percentile
+		i := int(index)
+		value := atRank(i)
+		if index == float64(i) {
+			return value
+		}
+		return value + (index-float64(i))*(atRank(i+1)-value)
+	}
+	stats := make([]replayQuantiles, key.end-key.first)
+	left := key.first
+	p := float64(key.percentile) / 100
+	for i := key.first; i < key.end; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		boundary := points[i].At.Add(-window)
+		for left < i && points[left].At.Before(boundary) {
+			add(h.ranks[left], -1)
+			left++
+		}
+		if count := i - left; count != 0 {
+			stats[i-key.first] = replayQuantiles{quantileAt(count, .5), quantileAt(count, p)}
+		}
+		add(h.ranks[i], 1)
+	}
+	h.smart[key] = stats
+	return stats, nil
+}
+
+func replayOne(ctx context.Context, points []PricePoint, o ReplayOptions, cache *replayHistory) (ReplayResult, error) {
 	r := ReplayResult{Options: o}
 	if !o.From.Before(o.To) || o.To.Sub(o.From) > 90*24*time.Hour || o.WarmFrom.After(o.From) || o.To.Sub(o.WarmFrom) > 120*24*time.Hour ||
 		math.IsNaN(o.MinCoverage) || o.MinCoverage < 0 || o.MinCoverage > 1 {
@@ -112,7 +196,18 @@ func replayOne(ctx context.Context, points []PricePoint, o ReplayOptions) (Repla
 	left := first
 	var deviation float64
 	var deviationCount int
-	var prices []float64
+	var lows []int
+	var smart []replayQuantiles
+	if mode == RollingLow {
+		lows = make([]int, 0, end-first)
+	}
+	if mode == SmartLow && first < end {
+		var err error
+		smart, err = cache.smartWindow(ctx, points, replayWindow{first, end, policy.Days, policy.Percentile}, policy.Window())
+		if err != nil {
+			return r, err
+		}
+	}
 	for index := first; index < end; index++ {
 		if err := ctx.Err(); err != nil {
 			return r, err
@@ -169,29 +264,30 @@ func replayOne(ctx context.Context, points []PricePoint, o ReplayOptions) (Repla
 			if !ready && mode == SmartLow {
 				anomaly = 0
 			}
-			if ready && mode == RollingLow {
-				low := history[0].Price
-				for _, p := range history[1:] {
-					low = min(low, p.Price)
+			if mode == RollingLow {
+				for len(lows) > 0 && lows[0] < left {
+					lows = lows[1:]
 				}
-				baseline = float64(low)
-				if point.Price < low {
-					reason = "window_low"
-				} else {
-					suppressed = point.Price == low
+				if ready {
+					low := points[lows[0]].Price
+					baseline = float64(low)
+					if point.Price < low {
+						reason = "window_low"
+					} else {
+						suppressed = point.Price == low
+					}
 				}
+				for len(lows) > 0 && points[lows[len(lows)-1]].Price >= point.Price {
+					lows = lows[:len(lows)-1]
+				}
+				lows = append(lows, index)
 			}
 			if ready && mode == SmartLow {
-				prices = prices[:0]
-				for _, p := range history {
-					prices = append(prices, float64(p.Price))
-				}
-				slices.Sort(prices)
-				baseline = quantile(prices, .5)
-				cut := quantile(prices, float64(policy.Percentile)/100)
+				stats := smart[index-first]
+				baseline = stats.median
 				previous := anomaly
-				anomaly, reason = policy.SmartSignal(point.Price, anomaly, baseline, cut)
-				_, eligible := policy.SmartSignal(point.Price, 0, baseline, cut)
+				anomaly, reason = policy.SmartSignal(point.Price, anomaly, baseline, stats.cutoff)
+				_, eligible := policy.SmartSignal(point.Price, 0, baseline, stats.cutoff)
 				suppressed = previous > 0 && anomaly == previous && eligible != ""
 			}
 		default:
@@ -200,6 +296,9 @@ func replayOne(ctx context.Context, points []PricePoint, o ReplayOptions) (Repla
 		if ready && inside {
 			r.Ready++
 			if baseline > 0 {
+				if r.Baseline == nil {
+					r.Baseline = make([]PricePoint, 0, r.Evaluated)
+				}
 				r.Baseline = append(r.Baseline, PricePoint{At: point.At, Price: int(baseline + .5)})
 			}
 		}

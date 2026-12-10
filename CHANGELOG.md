@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.7.0 · Performance, Scalability & Observability
+
+- 滚动回放使用精确 Type 7 分位数和增量最低价，并复用相同窗口的统计。冻结的 v0.6.0 参考实现验证了信号、基准、抑制和后续挂牌统计。
+- SQLite 历史、导出与账本读取使用独立的只读连接。交易历史按页读取，单标的持仓从对应原始交易重建。市场数据保留使用有界批次和被动 WAL checkpoint。
+- 重型交互分析使用单 worker 和有界队列。混合调度在周期任务和符合预算的候选确认之间交替。
+- 新增 `diagnostics` 文本和 JSON 输出，扩展 Telegram `/status` 性能、存储、任务与异常诊断。任务页显示任务类型及运行或排队时长。
+- 追加正式 v0.6.0 AMD64、ARM64 升级基线。Schema 保持 7。发行验收状态见 [验证报告](docs/verification.md)。
+
 ## v0.6.0 · Advanced Market Analytics & Trading Intelligence
 
 - 基于周期采样、覆盖度与新鲜 REST 快照计算可解释的买入与出售机会评分。

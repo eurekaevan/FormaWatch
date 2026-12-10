@@ -63,6 +63,13 @@ func (t Telegram) validate() error {
 
 func (c Config) Rule(w Watch) (domain.Rule, error) { return c.rule(w) }
 
+func optInt(v int) *int {
+	if v == 0 {
+		return nil
+	}
+	return &v
+}
+
 func (c Config) ValidateRule(r domain.Rule) error {
 	if r.Platform == "" || r.Language == "" || r.Source == "" || r.Status == "" || r.Side == "" {
 		return errors.New("rule requires explicit platform, language, order_source, seller_status and side")
@@ -70,8 +77,8 @@ func (c Config) ValidateRule(r domain.Rule) error {
 	_, err := c.rule(Watch{Mode: r.Mode, ID: r.ID, Slug: r.Slug, Side: r.Side, Target: r.Target, Enabled: &r.Enabled, Rank: r.Rank,
 		Charges: r.Charges, AmberStars: r.AmberStars, CyanStars: r.CyanStars, Subtype: r.Subtype, MinQuantity: &r.MinQuantity, Status: r.Status, Platform: r.Platform, Language: r.Language, Crossplay: &r.Crossplay,
 		Source: r.Source, Interval: &Duration{r.Interval}, Cooldown: &Duration{r.Cooldown},
-		PerTrade: r.PerTrade, Execution: r.Execution, Priority: r.Priority, WindowDays: r.Signal.Days, MinSamples: r.Signal.MinSamples,
-		CoveragePercent: r.Signal.CoveragePercent, CoverageHours: r.Signal.CoverageHours,
-		DiscountPercent: r.Signal.Discount, MinChange: r.Signal.MinChange, Percentile: r.Signal.Percentile})
+		PerTrade: optInt(r.PerTrade), Execution: r.Execution, Priority: r.Priority, WindowDays: optInt(r.Signal.Days), MinSamples: optInt(r.Signal.MinSamples),
+		CoveragePercent: optInt(r.Signal.CoveragePercent), CoverageHours: optInt(r.Signal.CoverageHours),
+		DiscountPercent: optInt(r.Signal.Discount), MinChange: optInt(r.Signal.MinChange), Percentile: optInt(r.Signal.Percentile)})
 	return err
 }

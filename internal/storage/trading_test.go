@@ -2,9 +2,11 @@ package storage
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -330,7 +332,7 @@ func TestDigestPersistencePriorityAndUncertainDelivery(t *testing.T) {
 }
 
 func BenchmarkLedgerReadAndRebuild(b *testing.B) {
-	for _, count := range []int{10, 100, 1000} {
+	for _, count := range []int{10, 100, 1000, 10000} {
 		b.Run(fmt.Sprintf("%d-trades", count), func(b *testing.B) {
 			s, err := Open(b.Context(), filepath.Join(b.TempDir(), "bench.db"))
 			if err != nil {
@@ -367,6 +369,87 @@ func BenchmarkLedgerReadAndRebuild(b *testing.B) {
 				if _, err = domain.RebuildLedger(trades, true); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+func BenchmarkLedgerHistoricalChanges(b *testing.B) {
+	for _, count := range []int{10, 100, 1000, 10000} {
+		b.Run(fmt.Sprintf("%d-trades", count), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "changes.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = s.Close() })
+			key := BotKey{Bot: "bench", User: 1}
+			start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			now := start.Add(time.Hour)
+			target := domain.PositionItem{ItemID: "item-0", Slug: "item_0"}
+			kinds := []domain.TradeKind{domain.TradeBuy, domain.TradeBuy, domain.TradeSell, domain.TradeSell}
+			quantities := []int{3, 2, 4, 1}
+			values := []int{30, 24, 68, 19}
+			if err := s.transaction(ctx, func(tx *sql.Tx) error {
+				for n := range count {
+					id := n / 4 % min(100, count/4)
+					item := domain.PositionItem{ItemID: fmt.Sprintf("item-%d", id), Slug: fmt.Sprintf("item_%d", id)}
+					raw, err := json.Marshal(item)
+					if err != nil {
+						return err
+					}
+					part := n % 4
+					if _, err := tx.ExecContext(ctx, `INSERT INTO trades(id,bot,user_id,position_key,item,kind,quantity,platinum,traded_at,recorded_at)
+						VALUES(?,?,?,?,?,?,?,?,?,?)`, fmt.Sprint(n), key.Bot, key.User, item.Key(), string(raw), kinds[part],
+						quantities[part], values[part], start.UnixMilli()+int64(n), now.UnixMilli()); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				b.Fatal(err)
+			}
+			backfill := domain.Trade{ID: "backfill", Item: target, Kind: domain.TradeBuy, Quantity: 1, Platinum: new(int64(7)), At: start.Add(-time.Second)}
+			correction, err := s.Trade(ctx, key, "0")
+			if err != nil {
+				b.Fatal(err)
+			}
+			correction.Platinum = new(int64(33))
+			for _, workload := range []struct {
+				name  string
+				trade domain.Trade
+			}{{"backfill", backfill}, {"correction", correction}} {
+				b.Run(workload.name, func(b *testing.B) {
+					b.ReportAllocs()
+					for b.Loop() {
+						if err := s.SaveTrade(ctx, key, TradeChange{Trade: workload.trade}, now); err != nil {
+							b.Fatal(err)
+						}
+						b.StopTimer()
+						// Restore the fixture and audit table outside the timed durable write.
+						saved, err := s.Trade(ctx, key, workload.trade.ID)
+						if err != nil || saved.Revision != workload.trade.Revision+1 {
+							b.Fatalf("revision=%d: %v", saved.Revision, err)
+						}
+						err = s.transaction(ctx, func(tx *sql.Tx) error {
+							if workload.trade.Revision == 0 {
+								_, err := tx.ExecContext(ctx, `DELETE FROM trades WHERE id=? AND bot=? AND user_id=?`, workload.trade.ID, key.Bot, key.User)
+								return err
+							}
+							if _, err := tx.ExecContext(ctx, `DELETE FROM trade_corrections WHERE trade_seq=(SELECT seq FROM trades WHERE id=? AND bot=? AND user_id=?)`,
+								workload.trade.ID, key.Bot, key.User); err != nil {
+								return err
+							}
+							_, err := tx.ExecContext(ctx, `UPDATE trades SET platinum=?, revision=1 WHERE id=? AND bot=? AND user_id=?`,
+								values[0], workload.trade.ID, key.Bot, key.User)
+							return err
+						})
+						if err != nil {
+							b.Fatal(err)
+						}
+						b.StartTimer()
+					}
+				})
 			}
 		})
 	}
@@ -439,5 +522,90 @@ func TestDigestScheduleRevisionReplacesOnlyUnattemptedDelivery(t *testing.T) {
 	}
 	if n, err := s.ClaimDigest(ctx, key.Bot, "dest", now); err != nil || n.ID != 0 {
 		t.Fatal(n, err)
+	}
+}
+
+func TestTradePageAndPositionRespectUserTimeAndCorrections(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	key := BotKey{Bot: "bot", User: 42}
+	a, b := domain.PositionItem{ItemID: "a", Slug: "a"}, domain.PositionItem{ItemID: "b", Slug: "b"}
+	for n := range 9 {
+		item := a
+		if n%2 == 0 {
+			item = b
+		}
+		owner := key
+		if n == 8 {
+			owner.User++
+		}
+		draft := domain.Trade{ID: fmt.Sprintf("trade-%d", n), Item: item, Kind: domain.TradeOpening, Quantity: 1, At: now.Add(time.Duration(n/3-3) * time.Hour)}
+		if err := s.SaveTrade(ctx, owner, TradeChange{Trade: draft}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trades, count, page, err := s.TradePage(ctx, key, now.Add(-2*time.Hour), "", 0, 3)
+	if err != nil || count != 5 || page != 0 || len(trades) != 3 || trades[0].ID != "trade-7" || trades[2].ID != "trade-5" {
+		t.Fatalf("page: %d/%d %#v %v", page, count, trades, err)
+	}
+	correction, err := s.Trade(ctx, key, "trade-7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	correction.At, correction.Item = now.Add(-4*time.Hour), b
+	if err := s.SaveTrade(ctx, key, TradeChange{Trade: correction}, now); err != nil {
+		t.Fatal(err)
+	}
+	trades, count, page, err = s.TradePage(ctx, key, time.Time{}, b.Key(), 400, 3)
+	if err != nil || count != 5 || page != 1 || len(trades) != 2 || trades[0].ID != "trade-0" || trades[1].ID != "trade-7" {
+		t.Fatalf("corrected page: %d/%d %#v %v", page, count, trades, err)
+	}
+	all, err := s.Trades(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := domain.RebuildLedger(all, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := s.PositionTrades(ctx, key, b.Key())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := domain.RebuildLedger(scoped, false)
+	if err != nil || len(got.Positions) != 1 || !reflect.DeepEqual(got.Positions[0], want.Positions[0]) {
+		t.Fatalf("scoped ledger=%+v, full=%+v, %v", got, want, err)
+	}
+	// size <= 0 must not panic or return unbounded rows.
+	for _, badSize := range []int{0, -5} {
+		if rows, cnt, pg, err := s.TradePage(ctx, key, time.Time{}, "", 0, badSize); err != nil || rows != nil || cnt != 0 || pg != 0 {
+			t.Fatalf("TradePage(size=%d) = %v %d %d %v", badSize, rows, cnt, pg, err)
+		}
+	}
+	// SaveTrade forwards Complete.TradePrice to the completed rule.
+	rule := domain.Rule{ID: "sell-rule", Slug: "a", Mode: domain.Threshold, Side: "buy", Target: 10, Source: "all", Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Enabled: true, Interval: time.Minute, Revision: 1}
+	if err := s.BootstrapRules(ctx, []domain.Rule{rule}, "", now); err != nil {
+		t.Fatal(err)
+	}
+	tradePrice := 25
+	sale := domain.Trade{ID: "sale-price", RuleID: rule.ID, Item: a, Kind: domain.TradeSell, Quantity: 1, Platinum: new(int64(25)), At: now}
+	if err := s.SaveTrade(ctx, key, TradeChange{Trade: sale, Complete: &RuleChange{Rule: rule, Complete: true, TradePrice: &tradePrice}}, now); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := s.Rule(ctx, rule.ID, false)
+	if err != nil || completed.TradePrice == nil || *completed.TradePrice != 25 {
+		t.Fatalf("SaveTrade dropped Complete.TradePrice: %+v %v", completed, err)
+	}
+	// Extreme timestamps outside int64 UnixNano range must clamp without wrap-around.
+	if _, _, err := s.Alerts(ctx, "all", time.Time{}, 0, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.PriceAlertCount(ctx, time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
 	}
 }

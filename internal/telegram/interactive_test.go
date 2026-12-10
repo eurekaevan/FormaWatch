@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -116,5 +117,52 @@ func TestTelegramAuditRegressions(t *testing.T) {
 	}
 	if err := noColon.GetMe(t.Context()); err == nil || noColon.Availability() != "unavailable" {
 		t.Fatalf("non-bot getMe failed to set unavailable: err=%v avail=%s", err, noColon.Availability())
+	}
+}
+
+func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
+	var modes []string
+	c := New(testhttp.URL, "1:secret", "42", testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/bot1:secret/sendMessage", "/bot1:secret/editMessageText":
+			var body struct {
+				ParseMode string `json:"parse_mode"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			modes = append(modes, body.ParseMode)
+			if body.ParseMode == "HTML" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unsupported start tag \"seller\""}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":7}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	if id, err := c.Send(t.Context(), "legacy <Seller>"); err != nil || id != 7 || c.Availability() != "ok" {
+		t.Fatalf("HTML fallback Send failed: id=%d err=%v avail=%s", id, err, c.Availability())
+	}
+	if err := c.EditText(t.Context(), 42, 7, "legacy <Seller>", nil); err != nil {
+		t.Fatalf("HTML fallback EditText failed: %v", err)
+	}
+	if strings.Join(modes, ",") != "HTML,,HTML," {
+		t.Fatalf("unexpected parse_mode retry sequence: %v", modes)
+	}
+
+	// FitHTML preserves tags, entities, UTF-16 limit, and auto-closes open tags.
+	src := "<b>标题</b>\n<blockquote>🔥 &lt;Seller&gt; " + strings.Repeat("价", 60) + "</blockquote>"
+	fitted := FitHTML(src, 60, "…")
+	if UTF16Len(fitted) > 60 {
+		t.Fatalf("FitHTML exceeded limit: utf16=%d text=%q", UTF16Len(fitted), fitted)
+	}
+	if !strings.HasSuffix(fitted, "</blockquote>…") || !strings.Contains(fitted, "&lt;Seller&gt;") {
+		t.Fatalf("FitHTML broke tag or entity balance: %q", fitted)
+	}
+	if Escape("<Seller> & I'd") != "&lt;Seller&gt; &amp; I'd" {
+		t.Fatalf("unexpected Escape output: %q", Escape("<Seller> & I'd"))
+	}
+	if StripHTML("<code>/w &lt;Seller&gt; Hi!</code>") != "/w <Seller> Hi!" {
+		t.Fatalf("unexpected StripHTML output: %q", StripHTML("<code>/w &lt;Seller&gt; Hi!</code>"))
 	}
 }

@@ -24,9 +24,15 @@ func (c *Client) upload(ctx context.Context, chat int64, method, field, filename
 	if len(data) == 0 || len(data) > 2<<20 {
 		return errors.New("attachment must be 1 byte to 2 MiB")
 	}
-	if runes := []rune(caption); len(runes) > 1024 {
-		caption = string(runes[:1023]) + "…"
+	caption = FitHTML(caption, 1024, "…")
+	err := c.uploadOnce(ctx, chat, method, field, filename, caption, "HTML", data)
+	if errors.Is(err, errParseEntities) {
+		err = c.uploadOnce(ctx, chat, method, field, filename, caption, "", data)
 	}
+	return err
+}
+
+func (c *Client) uploadOnce(ctx context.Context, chat int64, method, field, filename, caption, parseMode string, data []byte) error {
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	if err := writer.WriteField("chat_id", strconv.FormatInt(chat, 10)); err != nil {
@@ -34,6 +40,11 @@ func (c *Client) upload(ctx context.Context, chat int64, method, field, filename
 	}
 	if err := writer.WriteField("caption", caption); err != nil {
 		return err
+	}
+	if parseMode != "" {
+		if err := writer.WriteField("parse_mode", parseMode); err != nil {
+			return err
+		}
 	}
 	part, err := writer.CreateFormFile(field, filename)
 	if err != nil {

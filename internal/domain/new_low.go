@@ -69,24 +69,24 @@ func NewLowNotification(item Item, o Order, initial, previous int, collected tim
 	if zh == "" {
 		zh = "简体中文名称暂无"
 	}
-	status := map[string]string{"ingame": "游戏内在线", "online": "网站在线", "offline": "离线"}[o.User.Status]
-	if status == "" {
-		status = singleLine(o.User.Status, 32)
-	}
-	player := singleLine(o.User.Name, 100)
+	status := escapeHTML(playerStatusLabel(o.User.Status))
+	player := escapeHTML(singleLine(o.User.Name, 100))
 	perTrade := ""
 	if quantity := max(o.PerTrade, 1); quantity > 1 {
 		perTrade = fmt.Sprintf("（每笔 %d 件）", quantity)
 	}
-	rank := ""
+	meta := fmt.Sprintf("📌 <b>价格基准</b>：此前观测最低 <code>%d p</code> · 初始监控 <code>%d p</code>\n👤 <b>卖家</b>：%s（%s）\n📦 <b>库存</b>：%d%s",
+		previous, initial, player, status, o.Quantity, perTrade)
 	if o.Rank != nil {
-		rank = fmt.Sprintf("\nRank：%d", *o.Rank)
+		meta += fmt.Sprintf("\n⭐ <b>Rank</b>：%d", *o.Rank)
 	}
+	meta += "\n🕒 <b>采集时间</b>：" + collected.UTC().Format(time.RFC3339)
 	whisper := TradeCommand(en, o)
 	if whisper != "" {
-		whisper = "\n" + whisper
+		whisper = "\n<code>" + escapeHTML(whisper) + "</code>"
 	}
-	return fmt.Sprintf("新低价 · %s / %s\n本轮最低挂牌价：%d p / 笔\n此前观测最低价：%d p\n初始监控价：%d p\n本次跌幅：%s\n累计跌幅：%s\n卖家：%s（%s）\n库存：%d%s%s\n采集时间：%s\nhttps://warframe.market/items/%s%s",
-		zh, en, o.Platinum, previous, initial, PriceDrop(previous, o.Platinum), PriceDrop(initial, o.Platinum),
-		player, status, o.Quantity, perTrade, rank, collected.UTC().Format(time.RFC3339), item.Slug, whisper)
+	link := "https://warframe.market/items/" + escapeHTML(item.Slug)
+	return fmt.Sprintf("📉 <b>新低价 · %s / %s</b>\n💰 <b>本轮最低挂牌价：%d p</b> / 笔\n📊 <b>本次跌幅</b>：<code>%s</code> · <b>累计跌幅</b>：<code>%s</code>\n\n<blockquote>%s</blockquote>\n\n🔗 <a href=\"%s\">Warframe Market</a>%s",
+		escapeHTML(zh), escapeHTML(en), o.Platinum, PriceDrop(previous, o.Platinum), PriceDrop(initial, o.Platinum),
+		meta, link, whisper)
 }

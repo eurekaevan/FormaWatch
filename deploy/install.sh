@@ -30,6 +30,7 @@ sysusers=/etc/sysusers.d/formawatch.conf
 backups=/var/backups/formawatch
 active="$backups/active"
 latest="$backups/latest"
+backup_status="$conf_dir/.backup-status"
 lock=/run/formawatch-install.lock
 timeout=90
 keep=3
@@ -76,7 +77,7 @@ get_version() {
 # advancing the durable manifest. Keep owner/mode when restoring a saved file.
 atomic_copy() {
     local tmp
-    tmp=$(mktemp -- "$2.XXXXXXXX")
+    tmp=$(mktemp -- "$2.XXXXXXXX") || return 1
     if ! { cp --preserve=mode,ownership,timestamps -- "$1" "$tmp" && sync -- "$tmp" && mv -fT -- "$tmp" "$2"; }; then
         rm -f -- "$tmp"
         return 1
@@ -86,7 +87,7 @@ atomic_copy() {
 
 atomic_text() {
     local tmp
-    tmp=$(mktemp -- "$1.XXXXXXXX")
+    tmp=$(mktemp -- "$1.XXXXXXXX") || return 1
     if ! { printf '%s\n' "$2" > "$tmp" && chmod "${3:-0600}" -- "$tmp" && sync -- "$tmp" && mv -fT -- "$tmp" "$1"; }; then
         rm -f -- "$tmp"
         return 1
@@ -94,7 +95,7 @@ atomic_text() {
     sync -f -- "${1%/*}"
 }
 
-remove_durable() { rm -f -- "$1"; sync -f -- "${1%/*}"; }
+remove_durable() { rm -f -- "$1" && sync -f -- "${1%/*}"; }
 
 # The old binary has no maintenance flag. Across a reboot or SIGKILL, this
 # condition prevents systemd from auto-starting a partially replaced pair.
@@ -481,19 +482,22 @@ check_backup() {
 isolate_database() {
     local failed="$1/failed-database" temp part dst
     if exists "$failed"; then safe_dir "$failed"; return 0; fi
-    temp=$(mktemp -d -- "$1/.failed-db.XXXXXXXX")
-    if ! {
-        for part in "$db" "$db-wal" "$db-shm"; do
-            if exists "$part"; then
-                safe_file "$part" "$service_uid" 0077
-                dst="$temp/database${part#"$db"}"
-                run_service cat -- "$part" > "$dst"
-                chmod 0600 -- "$dst"
+    for part in "$db" "$db-wal" "$db-shm"; do
+        if exists "$part"; then
+            safe_file "$part" "$service_uid" 0077
+        fi
+    done
+    temp=$(mktemp -d -- "$1/.failed-db.XXXXXXXX") || return 1
+    for part in "$db" "$db-wal" "$db-shm"; do
+        if exists "$part"; then
+            dst="$temp/database${part#"$db"}"
+            if ! { run_service cat -- "$part" > "$dst" && chmod 0600 -- "$dst"; }; then
+                rm -rf -- "$temp" || true
+                return 1
             fi
-        done
-        sync -f -- "$temp"
-        mv -T -- "$temp" "$failed"
-    }; then
+        fi
+    done
+    if ! { sync -f -- "$temp" && mv -T -- "$temp" "$failed"; }; then
         rm -rf -- "$temp" || true
         return 1
     fi
@@ -554,7 +558,15 @@ finish_transaction() {
     local dir=$1 status=$2 operation saved_stage
     operation=$(field "$dir/manifest" operation)
     if [[ $status == committed ]]; then
-        if [[ $operation == upgrade ]]; then atomic_text "$latest" "${dir##*/}"; else remove_durable "$latest"; fi
+        if [[ $operation == upgrade ]]; then
+            atomic_text "$latest" "${dir##*/}"
+            atomic_text "$backup_status" "$(field "$dir/manifest" backup_time)" 0644 ||
+                printf 'Could not publish the upgrade backup time.\n' >&2
+        else
+            remove_durable "$latest"
+            remove_durable "$backup_status" ||
+                printf 'Could not clear the upgrade backup time.\n' >&2
+        fi
     fi
     if exists "$guard"; then release_systemd_start; fi
     remove_durable "$marker"

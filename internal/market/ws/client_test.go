@@ -21,6 +21,44 @@ var pcOrders = Subscription{Platform: "pc", Crossplay: true}
 
 const validOrder = `{"id":"order-1","itemId":"item-1","type":"sell","platinum":40,"quantity":2,"perTrade":1,"rank":0,"charges":1,"amberStars":2,"cyanStars":3,"subtype":"intact","visible":true,"createdAt":"2026-12-09T00:00:00Z","updatedAt":"2026-12-09T00:00:00Z","user":{"platform":"pc","crossplay":true,"status":"ingame"}}`
 
+func FuzzNewOrderFrame(f *testing.F) {
+	frame := func(payload string) []byte {
+		return []byte(`{"route":"` + newOrder + `","payload":` + payload + `}`)
+	}
+	f.Add(frame(validOrder))
+	f.Add(frame(strings.Replace(validOrder, `"quantity":2`, `"quantity":10000`, 1)))
+	f.Add(frame(`null`))
+	f.Add([]byte(`{"route":`))
+
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		if len(raw) > 16<<10 {
+			t.Skip()
+		}
+		var env envelope
+		if json.Unmarshal(raw, &env) != nil || env.Route != newOrder {
+			return
+		}
+		var event Event
+		if json.Unmarshal(env.Payload, &event) != nil || !event.valid() {
+			return
+		}
+		if !event.Visible || event.ID == "" || event.Platinum <= 0 || event.Quantity <= 0 ||
+			event.CreatedAt.IsZero() || event.UpdatedAt.Before(event.CreatedAt) {
+			t.Fatal("invalid listing accepted as a realtime candidate")
+		}
+		encoded, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var roundTrip Event
+		if err := json.Unmarshal(encoded, &roundTrip); err != nil || !roundTrip.valid() ||
+			event.ID != roundTrip.ID || event.ItemID != roundTrip.ItemID || event.Side != roundTrip.Side ||
+			event.Platinum != roundTrip.Platinum || event.Quantity != roundTrip.Quantity {
+			t.Fatal("round trip changed the validated listing")
+		}
+	})
+}
+
 func fixtureClient(server *httptest.Server) *Client {
 	c := New("FormaWatch/test", server.Client(), time.Second, 5*time.Millisecond)
 	c.Endpoint = server.URL + "/socket"
@@ -548,5 +586,72 @@ func TestProtectErrorImmediateCloseAndIDLessCmdError(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "rejected") || time.Since(start) > time.Second {
 			t.Fatalf("id-less cmd error waited or failed wrongly: err=%v elapsed=%s", err, time.Since(start))
 		}
+	})
+}
+
+func TestCloseGracefullyUnresponsivePeerAndDegradedEscalation(t *testing.T) {
+	t.Run("unresponsive peer aborts close within timeout", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			socket, err := acceptFixture(w, r)
+			if err != nil {
+				return
+			}
+			defer func() { _ = socket.CloseNow() }()
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			req, err := expectCommand(ctx, socket, subscribe, pcOrders)
+			if err != nil {
+				return
+			}
+			_ = wsjson.Write(ctx, socket, envelope{Route: subscribe + ":ok", ID: req.ID})
+			// Deliberately stop reading so the server never responds to the client's Close frame.
+			<-release
+		}))
+		defer server.Close()
+		c := fixtureClient(server)
+		c.SetSubscriptions([]Subscription{pcOrders})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(ctx, func(Event) {}, nil)
+		}()
+		waitStatus(t, c, func(s Status) bool { return s.State == Connected })
+		start := time.Now()
+		cancel()
+		await(t, done)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("closeGracefully stalled for %s against unresponsive peer", elapsed)
+		}
+	})
+
+	t.Run("transient failures start Reconnecting and escalate to Degraded", func(t *testing.T) {
+		var attempts atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer server.Close()
+		c := fixtureClient(server)
+		c.SetSubscriptions([]Subscription{pcOrders})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c.Run(ctx, func(Event) {}, nil)
+		}()
+		first := waitStatus(t, c, func(s Status) bool { return s.State == Reconnecting })
+		if first.Error == "" {
+			t.Fatalf("expected error in Reconnecting status: %+v", first)
+		}
+		degraded := waitStatus(t, c, func(s Status) bool { return s.State == Degraded })
+		if attempts.Load() < 3 || degraded.Reconnects < 2 {
+			t.Fatalf("degraded too early: attempts=%d status=%+v", attempts.Load(), degraded)
+		}
+		cancel()
+		await(t, done)
 	})
 }

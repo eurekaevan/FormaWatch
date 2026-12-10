@@ -38,11 +38,50 @@ func (s *Store) Trades(ctx context.Context, key BotKey) ([]domain.Trade, error) 
 }
 
 func (s *Store) ExportTrades(ctx context.Context, key BotKey, limit int) ([]domain.Trade, error) {
-	return loadTrades(ctx, s.db, `WHERE bot=? AND user_id=?`, key.Bot, key.User, limit)
+	return loadTrades(ctx, s.reader, `WHERE bot=? AND user_id=?`, key.Bot, key.User, limit)
+}
+
+func (s *Store) PositionTrades(ctx context.Context, key BotKey, position string) ([]domain.Trade, error) {
+	return loadTrades(ctx, s.reader, `WHERE bot=? AND user_id=? AND voided=0 AND position_key=?`, key.Bot, key.User, position, -1)
+}
+
+// TradePage retains numbered navigation and clamps stale page numbers in the
+// same read snapshot used for the rows.
+func (s *Store) TradePage(ctx context.Context, key BotKey, from time.Time, position string, page, size int) ([]domain.Trade, int, int, error) {
+	if size <= 0 {
+		return nil, 0, 0, nil
+	}
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	condition := ` WHERE bot=? AND user_id=? AND traded_at>=?`
+	args := []any{key.Bot, key.User, ceilMilli(from)}
+	if position != "" {
+		condition += ` AND position_key=?`
+		args = append(args, position)
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM trades`+condition, args...).Scan(&count); err != nil {
+		return nil, 0, 0, err
+	}
+	page = max(0, min(page, (count-1)/size))
+	// Find page keys in the history index before loading full records.
+	// This bounds JSON decoding and table reads even near the end of a journal.
+	rows, err := tx.QueryContext(ctx, `SELECT `+tradeColumns+` FROM trades WHERE seq IN (
+		SELECT seq FROM trades`+condition+` ORDER BY traded_at DESC,seq DESC LIMIT ? OFFSET ?
+	) ORDER BY traded_at DESC,seq DESC`, append(args, size, page*size)...)
+	trades, err := readTradeRows(rows, err)
+	return trades, count, page, err
 }
 
 func loadTrades(ctx context.Context, db seriesReader, condition string, args ...any) ([]domain.Trade, error) {
 	rows, err := db.QueryContext(ctx, `SELECT `+tradeColumns+` FROM trades `+condition+` ORDER BY traded_at,seq LIMIT ?`, args...)
+	return readTradeRows(rows, err)
+}
+
+func readTradeRows(rows *sql.Rows, err error) ([]domain.Trade, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +178,7 @@ func saveTrade(ctx context.Context, tx *sql.Tx, key BotKey, change TradeChange, 
 		if t.Kind != want || t.Item.Slug != rule.Slug || position.Key() != t.Item.Key() {
 			return false, domain.ErrTradeInvalid
 		}
-		if err = changeRule(ctx, tx, RuleChange{Rule: rule, Complete: true}, now); err != nil {
+		if err = changeRule(ctx, tx, RuleChange{Rule: rule, Complete: true, TradePrice: change.Complete.TradePrice}, now); err != nil {
 			return false, err
 		}
 		return true, nil

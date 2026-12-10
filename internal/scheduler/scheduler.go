@@ -9,6 +9,7 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 )
 
 type scheduled struct {
@@ -47,6 +48,7 @@ func RunHybrid(ctx context.Context, rules []domain.Rule, workers int, changed <-
 
 func run(ctx context.Context, rules []domain.Rule, workers int, once bool, changed <-chan struct{}, load func(context.Context) ([]domain.Rule, error), work Check, ready func() error, rt *Realtime, early EarlyCheck) error {
 	jobs := update(nil, rules)
+	capacity := pollingCapacity(jobs)
 	active := make(map[domain.Query]running)
 	results := make(chan result, workers)
 	timer := time.NewTimer(time.Hour)
@@ -74,6 +76,7 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 		}
 		retryAt = time.Time{}
 		jobs = update(jobs, current)
+		capacity = pollingCapacity(jobs)
 		if err := rt.reload(ctx, current); err != nil {
 			rt.log.Warn("realtime_index_reload_failed", "error", err)
 			retryAt = time.Now().Add(time.Second)
@@ -87,6 +90,7 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 			}
 		}
 	}
+	preferEarly := false
 	for ctx.Err() == nil {
 		select {
 		case <-changed:
@@ -97,7 +101,12 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 			reload()
 		}
 		var first *scheduled
+		now := time.Now()
+		capacity.PendingRules, capacity.RunningChecks = 0, len(active)
 		for _, job := range jobs {
+			if !job.done && !job.busy && !job.next.After(now) {
+				capacity.PendingRules++
+			}
 			if _, busy := active[job.rule.Query()]; job.busy || job.done || busy {
 				continue
 			}
@@ -105,34 +114,13 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 				first = job
 			}
 		}
-		now := time.Now()
-		if first != nil && len(active) < workers && !first.next.After(now) {
-			query := first.rule.Query()
-			task, cancel := context.WithCancel(ctx)
-			batch := running{cancel: cancel, ctx: task}
-			var due []domain.Rule
-			for _, job := range jobs {
-				if job.busy || job.done || job.next.After(now) || job.rule.Query() != query {
-					continue
-				}
-				job.busy = true
-				batch.jobs = append(batch.jobs, job)
-				due = append(due, job.rule)
-			}
-			slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
-			active[query] = batch
-			go func() {
-				err := work(task, due)
-				rt.updateProfiles(task, due)
-				results <- result{query, time.Now(), err}
-			}()
-			continue
-		}
+		metrics.SetSchedule(ctx, capacity)
+		periodicDue := first != nil && len(active) < workers && !first.next.After(now)
 		if first == nil && len(active) == 0 && once {
 			return runErr
 		}
 		deadline := retryAt
-		if rt != nil && len(active) < workers {
+		if rt != nil && len(active) < workers && (!periodicDue || preferEarly) {
 			earlyRunning := false
 			for _, batch := range active {
 				earlyRunning = earlyRunning || batch.early
@@ -152,6 +140,8 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 						}
 					}
 					if len(due) > 0 {
+						preferEarly = false
+						metrics.Observe(ctx, metrics.EarlySchedule, now.Sub(pending.Received))
 						slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
 						task, cancel := context.WithDeadline(ctx, pending.expires)
 						batch.ctx, batch.cancel = task, cancel
@@ -159,6 +149,9 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 						go func() {
 							report, err := early(task, due, pending.Confirmation)
 							rt.checked(pending.Confirmation, report, err)
+							if !report.ConfirmedAt.IsZero() {
+								metrics.Observe(task, metrics.EarlyConfirm, report.ConfirmedAt.Sub(pending.Received))
+							}
 							profileCtx, stopProfile := context.WithTimeout(ctx, 5*time.Second)
 							rt.updateProfiles(profileCtx, due)
 							stopProfile()
@@ -168,6 +161,36 @@ func run(ctx context.Context, rules []domain.Rule, workers int, once bool, chang
 					continue
 				}
 			}
+		}
+		if periodicDue {
+			preferEarly = true
+			delay := now.Sub(first.next)
+			metrics.Observe(ctx, metrics.ScheduleDelay, delay)
+			if delay >= first.rule.Interval {
+				metrics.Inc(ctx, metrics.SchedulesOverInterval)
+			}
+			query := first.rule.Query()
+			task, cancel := context.WithCancel(ctx)
+			batch := running{cancel: cancel, ctx: task}
+			var due []domain.Rule
+			for _, job := range jobs {
+				if job.busy || job.done || job.next.After(now) || job.rule.Query() != query {
+					continue
+				}
+				job.busy = true
+				batch.jobs = append(batch.jobs, job)
+				due = append(due, job.rule)
+			}
+			slices.SortFunc(due, func(a, b domain.Rule) int { return strings.Compare(a.ID, b.ID) })
+			active[query] = batch
+			go func() {
+				checkDone := metrics.Time(task, metrics.ScheduledCheck)
+				err := work(task, due)
+				checkDone()
+				rt.updateProfiles(task, due)
+				results <- result{query, time.Now(), err}
+			}()
+			continue
 		}
 		if first != nil && len(active) < workers && (deadline.IsZero() || first.next.Before(deadline)) {
 			deadline = first.next
@@ -228,4 +251,26 @@ func update(old map[string]*scheduled, rules []domain.Rule) map[string]*schedule
 		jobs[rule.ID] = job
 	}
 	return jobs
+}
+
+// Polling demand with perfect sharing is the fastest check per query group.
+func pollingCapacity(jobs map[string]*scheduled) metrics.Schedule {
+	state := metrics.Schedule{ActiveRules: len(jobs)}
+	intervals := make(map[domain.Query]time.Duration)
+	for _, job := range jobs {
+		interval := job.rule.Interval
+		if interval <= 0 {
+			continue
+		}
+		q := job.rule.Query()
+		if old := intervals[q]; old == 0 || interval < old {
+			intervals[q] = interval
+		}
+		state.UnsharedRPS += 1 / interval.Seconds()
+	}
+	state.QueryGroups = len(intervals)
+	for _, interval := range intervals {
+		state.PollingRPS += 1 / interval.Seconds()
+	}
+	return state
 }

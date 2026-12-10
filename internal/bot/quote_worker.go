@@ -2,18 +2,21 @@ package bot
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"formawatch/internal/metrics"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
 
 type runningQuote struct {
-	generation string
-	cancel     context.CancelFunc
+	generation, kind    string
+	queuedAt, startedAt time.Time
+	cancel              context.CancelFunc
 }
 
 func (b *Bot) registerQuote(key storage.BotKey, job runningQuote) {
@@ -36,9 +39,36 @@ func (b *Bot) cancelQuote(key storage.BotKey, generation string) {
 	}
 }
 
-func (b *Bot) enqueueQuote(task quoteTask) bool {
+func (b *Bot) markAnalysisWork(task quoteTask, startedAt time.Time) {
+	b.quoteMu.Lock()
+	defer b.quoteMu.Unlock()
+	job, ok := b.quoteJobs[task.page.key]
+	if !ok || job.generation != task.page.result.Generation {
+		return
+	}
+	job.startedAt = startedAt
+	if startedAt.IsZero() {
+		job.kind = ""
+	}
+	b.quoteJobs[task.page.key] = job
+}
+
+func (b *Bot) enqueueQuote(task quoteTask) (accepted bool) {
+	defer func() {
+		if task.heavy() && !accepted {
+			metrics.Add(task.ctx, metrics.JobsQueued, -1)
+			metrics.Inc(task.ctx, metrics.JobRejected)
+		}
+	}()
+	if task.heavy() {
+		metrics.Add(task.ctx, metrics.JobsQueued, 1)
+	}
+	queue := b.quotes
+	if task.heavy() && b.analysis != nil {
+		queue = b.analysis
+	}
 	select {
-	case b.quotes <- task:
+	case queue <- task:
 		return true
 	default:
 	}
@@ -46,9 +76,13 @@ func (b *Bot) enqueueQuote(task quoteTask) bool {
 	reclaimed := false
 	for drain := true; drain; {
 		select {
-		case queued := <-b.quotes:
+		case queued := <-queue:
 			if queued.ctx != nil && queued.ctx.Err() != nil {
 				reclaimed = true
+				if queued.heavy() {
+					metrics.Add(queued.ctx, metrics.JobsQueued, -1)
+					metrics.Inc(queued.ctx, metrics.JobCancelled)
+				}
 				continue
 			}
 			live = append(live, queued)
@@ -57,16 +91,15 @@ func (b *Bot) enqueueQuote(task quoteTask) bool {
 		}
 	}
 	for _, queued := range live {
-		select {
-		case b.quotes <- queued:
-		default:
-		}
+		// Telegram's update loop is the only producer and has just
+		// reclaimed these slots. Workers can only free more slots.
+		queue <- queued
 	}
-	if !reclaimed {
+	if !reclaimed && len(live) >= cap(queue) {
 		return false
 	}
 	select {
-	case b.quotes <- task:
+	case queue <- task:
 		return true
 	default:
 		return false
@@ -74,27 +107,33 @@ func (b *Bot) enqueueQuote(task quoteTask) bool {
 }
 
 type quoteTask struct {
-	ctx    context.Context
-	page   interaction
-	update int64
-	notice string
+	ctx       context.Context
+	page      interaction
+	update    int64
+	notice    string
+	mediaSent bool
+}
+
+func (task quoteTask) heavy() bool {
+	return task.page.analysisKind != "" && task.page.analysisKind != "depth"
 }
 
 func (b *Bot) startQuoteWorkers(ctx context.Context) (chan quoteTask, func()) {
 	ctx, cancel := context.WithCancel(ctx)
 	b.quotes = make(chan quoteTask, 8)
+	b.analysis = make(chan quoteTask, 4)
 	b.quoteMu.Lock()
 	b.quoteJobs = make(map[storage.BotKey]runningQuote)
 	b.quoteMu.Unlock()
 	results := make(chan quoteTask, 4)
 	var workers sync.WaitGroup
-	for range 3 {
+	for _, queue := range []chan quoteTask{b.quotes, b.quotes, b.quotes, b.analysis} {
 		workers.Go(func() {
 			for {
 				select {
 				case <-ctx.Done():
 					return
-				case task := <-b.quotes:
+				case task := <-queue:
 					b.runQuoteTask(ctx, task, results)
 				}
 			}
@@ -113,7 +152,13 @@ func (b *Bot) startQuoteWorkers(ctx context.Context) (chan quoteTask, func()) {
 			job.cancel()
 		}
 		workers.Wait()
+		for len(b.analysis) > 0 {
+			task := <-b.analysis
+			metrics.Add(task.ctx, metrics.JobsQueued, -1)
+			metrics.Inc(task.ctx, metrics.JobCancelled)
+		}
 		b.quotes = nil
+		b.analysis = nil
 		b.quoteMu.Lock()
 		b.quoteJobs = nil
 		b.quoteMu.Unlock()
@@ -121,9 +166,11 @@ func (b *Bot) startQuoteWorkers(ctx context.Context) (chan quoteTask, func()) {
 }
 
 func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- quoteTask) {
+	resultReady := false
 	defer func() {
 		if r := recover(); r != nil {
-			b.Log.Error("quote_worker_panic", "panic", r)
+			metrics.Inc(task.ctx, metrics.JobPanics)
+			b.Log.Error("quote_worker_panic", "panic_type", fmt.Sprintf("%T", r))
 			task.notice = "处理请求时发生异常，请稍后重试。"
 			select {
 			case results <- task:
@@ -131,6 +178,19 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 			}
 		}
 	}()
+	if task.heavy() {
+		b.markAnalysisWork(task, time.Now())
+		defer b.markAnalysisWork(task, time.Time{})
+		metrics.Add(task.ctx, metrics.JobsQueued, -1)
+		metrics.Add(task.ctx, metrics.JobsRunning, 1)
+		defer metrics.Add(task.ctx, metrics.JobsRunning, -1)
+		defer metrics.Time(task.ctx, metrics.AnalyticsJob)()
+		defer func() {
+			if !resultReady && task.ctx.Err() == context.Canceled {
+				metrics.Inc(task.ctx, metrics.JobCancelled)
+			}
+		}()
+	}
 	if task.ctx.Err() != nil {
 		b.cancelQuote(task.page.key, task.page.result.Generation)
 		return
@@ -155,11 +215,22 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 	}
 	if task.page.analysisKind != "" {
 		task.page.loadAnalysis(task.ctx)
+		if len(task.page.analysisMedia) > 0 && task.ctx.Err() == nil {
+			current, err := b.Store.CurrentAnalysis(task.ctx, task.page.key, task.page.result.Generation, time.Now())
+			switch {
+			case err != nil && task.ctx.Err() == nil:
+				b.Log.Warn("analysis_attachment_current_check_failed", "error", err)
+				task.notice = "读取状态失败，附件未发送。"
+			case current:
+				task.mediaSent = task.page.sendAnalysisMedia(task.ctx)
+			}
+		}
 	} else if task.page.orderRequested {
 		task.page.loadOrders(task.ctx)
 	} else {
 		task.page.loadItemQuote(task.ctx, task.page.quoteFresh)
 	}
+	resultReady = task.ctx.Err() == nil
 	select {
 	case results <- task:
 	case <-ctx.Done():
@@ -177,9 +248,7 @@ func (b *Bot) finishQuote(ctx context.Context, task quoteTask, notice string) er
 	i.result.NewMessage = false
 	oldToken, oldActions := i.session.Token, i.session.Actions
 	if i.analysisKind != "" {
-		if notice == "" && i.sendAnalysisMedia(ctx) {
-			i.result.NewMessage = true
-		}
+		i.result.NewMessage = task.mediaSent
 		err = i.renderAnalysis(ctx, notice)
 	} else if i.orderRequested {
 		err = i.renderOrders(ctx, notice)

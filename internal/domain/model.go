@@ -218,22 +218,40 @@ func TradeCommand(name string, o Order) string {
 		o.User.Name, verb, max(o.PerTrade, 1), singleLine(name, 120), rank, o.Platinum)
 }
 
+var htmlReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+
+func escapeHTML(s string) string { return htmlReplacer.Replace(s) }
+
+func playerStatusLabel(status string) string {
+	switch status {
+	case "ingame":
+		return "游戏内在线"
+	case "online":
+		return "网站在线"
+	case "offline":
+		return "离线"
+	default:
+		return singleLine(status, 32)
+	}
+}
+
 func Notification(item Item, r Rule, o Order, collected time.Time) string {
-	name := singleLine(item.Name, 160)
-	player := singleLine(o.User.Name, 100)
+	name := escapeHTML(singleLine(item.Name, 160))
+	player := escapeHTML(singleLine(o.User.Name, 100))
+	status := escapeHTML(playerStatusLabel(o.User.Status))
 	side := "卖单"
 	if o.Side == "buy" {
 		side = "买单"
 	}
-	rank := ""
-	if o.Rank != nil {
-		rank = fmt.Sprintf("\nMod Rank：%d", *o.Rank)
-	}
 	perTrade := ""
-	quantity := max(o.PerTrade, 1)
-	if quantity > 1 {
+	if quantity := max(o.PerTrade, 1); quantity > 1 {
 		perTrade = fmt.Sprintf("（每笔 %d 件）", quantity)
 	}
+	meta := fmt.Sprintf("👤 <b>玩家</b>：%s（%s）\n📦 <b>库存</b>：%d%s", player, status, o.Quantity, perTrade)
+	if o.Rank != nil {
+		meta += fmt.Sprintf("\n⭐ <b>Mod Rank</b>：%d", *o.Rank)
+	}
+	meta += "\n🕒 <b>采集时间</b>：" + collected.UTC().Format(time.RFC3339)
 	delta := o.Platinum - r.Target
 	percent := 100 * float64(delta) / math.Max(1, float64(r.Target))
 	whisperName := item.EnglishName
@@ -242,11 +260,11 @@ func Notification(item Item, r Rule, o Order, collected time.Time) string {
 	}
 	whisper := TradeCommand(whisperName, o)
 	if whisper != "" {
-		whisper = "\n" + whisper
+		whisper = "\n<code>" + escapeHTML(whisper) + "</code>"
 	}
-	return fmt.Sprintf("%s · %s\n挂牌价：%d p / 笔\n目标价：%d p / 笔\n价差：%+d p（%+.1f%%）\n玩家：%s（%s）\n库存：%d%s%s\nhttps://warframe.market/items/%s%s\n采集时间：%s",
-		name, side, o.Platinum, r.Target, delta, percent, player, singleLine(o.User.Status, 32),
-		o.Quantity, perTrade, rank, item.Slug, whisper, collected.UTC().Format(time.RFC3339))
+	link := "https://warframe.market/items/" + escapeHTML(item.Slug)
+	return fmt.Sprintf("🔔 <b>%s · %s达标</b>\n💰 <b>挂牌价：%d p</b> / 笔（目标 <code>%d p</code> · <b>%+d p / %+.1f%%</b>）\n\n<blockquote>%s</blockquote>\n\n🔗 <a href=\"%s\">Warframe Market</a>%s",
+		name, side, o.Platinum, r.Target, delta, percent, meta, link, whisper)
 }
 
 func singleLine(s string, limit int) string {

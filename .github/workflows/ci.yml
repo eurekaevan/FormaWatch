@@ -47,12 +47,25 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - run: go mod verify
       - run: go vet -mod=readonly ./...
-      - run: go test -mod=readonly -race -count=1 -timeout=3m ./...
+      - run: go test -mod=readonly -race -count=1 -timeout=5m ./...
+      - name: Record a bounded benchmark sample
+        env:
+          FW_BENCH_COUNT: 1
+          FW_BENCH_TIME: 1x
+          FW_BENCH_PROFILES: 0
+        run: bash tests/perf/benchmark.sh "$RUNNER_TEMP/formawatch-perf"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formawatch-performance
+          path: ${{ runner.temp }}/formawatch-perf/
+          if-no-files-found: error
       - name: Check shell syntax
         run: |
-          for script in deploy/*.sh tests/deploy/*.sh; do
+          for script in deploy/*.sh tests/deploy/*.sh tests/perf/*.sh; do
             bash -n "$script"
           done
+      - name: Test the soak evidence gate
+        run: bash tests/perf/verify-soak-test.sh
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.14.0
@@ -111,6 +124,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { baseline: v0.6.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
+          - { baseline: v0.6.0, arch: arm64, other_arch: amd64, runner: ubuntu-24.04-arm }
           - { baseline: v0.5.5, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }
           - { baseline: v0.5.5, arch: arm64, other_arch: amd64, runner: ubuntu-24.04-arm }
           - { baseline: v0.4.0, arch: amd64, other_arch: arm64, runner: ubuntu-24.04 }

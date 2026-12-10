@@ -97,7 +97,7 @@ type History struct {
 func (s *Store) History(ctx context.Context, r domain.Rule, since time.Time) (History, error) {
 	var h History
 	// Compare one homogeneous rule profile; old snapshots have the same JSON fields.
-	rows, err := s.db.QueryContext(ctx, `SELECT collected_at,quote_json FROM listing_snapshots WHERE rule_id=? AND collected_at>=?
+	rows, err := s.reader.QueryContext(ctx, `SELECT collected_at,quote_json FROM listing_snapshots WHERE rule_id=? AND collected_at>=?
  AND market_source=? AND json_extract(rule_config,'$.Slug')=? AND json_extract(rule_config,'$.Platform')=?
  AND json_extract(rule_config,'$.Crossplay')=? AND json_extract(rule_config,'$.Rank') IS ?
  AND json_extract(rule_config,'$.Side')=? AND json_extract(rule_config,'$.Status')=?
@@ -166,13 +166,20 @@ func (s *Store) History(ctx context.Context, r domain.Rule, since time.Time) (Hi
 
 type Health struct {
 	Active, Paused, Sent, Failed int
+	Pending, PendingReplies      int
+	OldestPending                time.Time
 }
 
 func (s *Store) Health(ctx context.Context) (Health, error) {
 	var h Health
+	var oldest sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM rules WHERE removed=0 AND active=1),
  (SELECT count(*) FROM rules WHERE removed=0 AND active=0 AND completed_at IS NULL), (SELECT count(*) FROM notifications WHERE state='sent'),
- (SELECT count(*) FROM notifications WHERE state IN ('failed','uncertain'))`).Scan(&h.Active, &h.Paused, &h.Sent, &h.Failed)
+ (SELECT count(*) FROM notifications WHERE state IN ('failed','uncertain')),
+ (SELECT count(*) FROM notifications WHERE state IN ('queued','sending')),
+ (SELECT min(created_at) FROM notifications WHERE state IN ('queued','sending')),
+ (SELECT count(*) FROM bot_replies)`).Scan(&h.Active, &h.Paused, &h.Sent, &h.Failed, &h.Pending, &oldest, &h.PendingReplies)
+	h.OldestPending = nullableTime(oldest)
 	return h, err
 }
 func (s *Store) RuleOutcome(ctx context.Context, id string) (string, time.Time, error) {

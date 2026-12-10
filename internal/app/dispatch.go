@@ -9,6 +9,7 @@ import (
 	"formawatch/internal/bot"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
@@ -21,13 +22,29 @@ func (s Service) dispatch(ctx context.Context, store *storage.Store, sender *tel
 func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, sender *telegram.Client, destination string, once bool, controller *bot.Bot, realtime *scheduler.Realtime) error {
 	// One delivery per second at most, including retries and health alerts.
 	var deliveryErr error
+	var deferredUntil time.Time
+	claimBlocked := false
 	for ctx.Err() == nil {
 		n, next, err := store.Claim(ctx, destination, time.Now())
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if !once && storage.SQLiteLockError(err) {
+				if !claimBlocked {
+					s.Log.Warn("notification_claim_waiting", "error_class", "sqlite_lock", "error", err)
+				}
+				claimBlocked = true
+				if err := httpx.Wait(ctx, time.Second); err != nil {
+					return err
+				}
+				continue
+			}
 			return fmt.Errorf("claim notification: %w", err)
+		}
+		if claimBlocked {
+			s.Log.Info("notification_claim_recovered")
+			claimBlocked = false
 		}
 		if n.ID == 0 && !once && controller != nil {
 			n, err = store.ClaimDigest(ctx, sender.BotID(), destination, time.Now())
@@ -42,6 +59,9 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			delay := time.Second
 			if once {
 				if next.IsZero() {
+					return deliveryErr
+				}
+				if !deferredUntil.IsZero() && !next.Before(deferredUntil) {
 					return deliveryErr
 				}
 				delay = max(time.Until(next), 0)
@@ -61,12 +81,33 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			text = controller.NotificationText(ctx, sender.RecipientID(), text)
 			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n, text)
 		}
-		valid, err := store.CurrentNotification(ctx, n)
+		if ctx.Err() != nil {
+			if requeueErr := s.saveCompletion(ctx, store, n, destination, "queued", 0, "shutdown before send", time.Now(), time.Time{}, time.Now()); requeueErr != nil {
+				s.Log.Warn("notification_requeue_failed", "notification", n.ID, "error", requeueErr)
+			}
+			return ctx.Err()
+		}
+		valid, err := s.checkCurrentNotification(ctx, store, n)
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				if requeueErr := s.saveCompletion(ctx, store, n, destination, "queued", 0, "shutdown before send", time.Now(), time.Time{}, time.Now()); requeueErr != nil {
+					s.Log.Warn("notification_requeue_failed", "notification", n.ID, "error", requeueErr)
+				}
+				return ctx.Err()
+			}
+			retryAt := time.Now().Add(time.Second)
+			if n.Digest {
+				retryAt = time.Now().Add(time.Minute)
+			}
+			_ = s.saveCompletion(ctx, store, n, destination, "queued", 0, err.Error(), retryAt, time.Time{}, time.Now())
+			if !n.Digest {
+				return err
+			}
+			s.Log.Warn("digest_check_failed", "notification", n.ID, "error", err)
+			continue
 		}
 		if !valid || n.Digest && !controller.DigestAllowed(n.Recipient) {
-			if err := store.Complete(ctx, n, destination, "cancelled", 0, "rule revision superseded", time.Time{}, time.Time{}, time.Now()); err != nil {
+			if err := s.saveCompletion(ctx, store, n, destination, "cancelled", 0, "rule revision superseded", time.Time{}, time.Time{}, time.Now()); err != nil {
 				if !n.Digest {
 					return err
 				}
@@ -74,7 +115,21 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			}
 			continue
 		}
+		if ctx.Err() != nil {
+			if requeueErr := s.saveCompletion(ctx, store, n, destination, "queued", 0, "shutdown before send", time.Now(), time.Time{}, time.Now()); requeueErr != nil {
+				s.Log.Warn("notification_requeue_failed", "notification", n.ID, "error", requeueErr)
+			}
+			return ctx.Err()
+		}
 		var messageID int64
+		if !n.QueuedAt.IsZero() {
+			metrics.Observe(ctx, metrics.NotifyQueue, time.Since(n.QueuedAt))
+		}
+		metrics.Inc(ctx, metrics.NotifyAttempts)
+		if n.Attempts > 1 {
+			metrics.Inc(ctx, metrics.NotifyRetries)
+		}
+		sendDone := metrics.Time(ctx, metrics.NotifySend)
 		if n.Digest {
 			messageID, err = sender.SendKeyboard(ctx, n.Recipient, text, nil)
 		} else if len(keys) > 0 {
@@ -82,7 +137,13 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		} else {
 			messageID, err = sender.Send(ctx, text)
 		}
-		final, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
+		sendDone()
+		if err == nil {
+			metrics.Inc(ctx, metrics.NotifySuccess)
+		} else {
+			metrics.Inc(ctx, metrics.NotifyFailure)
+		}
+		final, retryAt, saveErr := s.completeDelivery(ctx, store, n, destination, messageID, err)
 		if saveErr != nil {
 			if !n.Digest {
 				return saveErr
@@ -94,6 +155,14 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		}
 		if once && final {
 			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("deliver Telegram notification %d: %w", n.ID, err))
+		} else if once && err != nil && (n.NewLow || n.PriceEvent) && n.Attempts > s.Config.HTTP.MaxRetries {
+			deliveryErr = errors.Join(deliveryErr, fmt.Errorf("deferred Telegram notification %d after %d attempts: %w", n.ID, n.Attempts, err))
+			if !retryAt.IsZero() {
+				truncated := retryAt.Truncate(time.Millisecond)
+				if deferredUntil.IsZero() || truncated.Before(deferredUntil) {
+					deferredUntil = truncated
+				}
+			}
 		}
 		if err := httpx.Wait(ctx, max(time.Second-time.Since(started), 0)); err != nil {
 			return err
@@ -102,7 +171,51 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 	return ctx.Err()
 }
 
-func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n storage.Notification, destination string, messageID int64, err error) (bool, error) {
+func (s Service) checkCurrentNotification(ctx context.Context, store *storage.Store, n storage.Notification) (bool, error) {
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	reportedLock := false
+	for {
+		valid, err := store.CurrentNotification(checkCtx, n)
+		if err == nil {
+			return valid, nil
+		}
+		if !storage.SQLiteLockError(err) || checkCtx.Err() != nil {
+			return false, err
+		}
+		if !reportedLock {
+			s.Log.Warn("notification_check_waiting", "notification", n.ID, "error_class", "sqlite_lock", "error", err)
+			reportedLock = true
+		}
+		if err := httpx.Wait(checkCtx, 250*time.Millisecond); err != nil {
+			return false, err
+		}
+	}
+}
+
+func (s Service) saveCompletion(ctx context.Context, store *storage.Store, n storage.Notification, destination, state string, messageID int64, detail string, next, block, now time.Time) error {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	reportedLock := false
+	for {
+		err := store.Complete(saveCtx, n, destination, state, messageID, detail, next, block, now)
+		if err == nil {
+			return nil
+		}
+		if !storage.SQLiteLockError(err) || saveCtx.Err() != nil {
+			return fmt.Errorf("complete notification %d: %w", n.ID, err)
+		}
+		if !reportedLock {
+			s.Log.Warn("notification_completion_waiting", "notification", n.ID, "error_class", "sqlite_lock", "error", err)
+			reportedLock = true
+		}
+		if err := httpx.Wait(saveCtx, 250*time.Millisecond); err != nil {
+			return fmt.Errorf("complete notification %d: %w", n.ID, err)
+		}
+	}
+}
+
+func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n storage.Notification, destination string, messageID int64, err error) (bool, time.Time, error) {
 	now := time.Now()
 	state, detail := "sent", ""
 	var next, block time.Time
@@ -145,10 +258,11 @@ func (s Service) completeDelivery(ctx context.Context, store *storage.Store, n s
 	} else {
 		s.Log.Info("telegram_delivered", "notification", n.ID, "attempt", n.Attempts)
 	}
-	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	if err := store.Complete(saveCtx, n, destination, state, messageID, detail, next, block, now); err != nil {
-		return true, fmt.Errorf("complete notification %d: %w", n.ID, err)
+	// The Telegram request has already returned. Retry only the local
+	// completion, allowing more than one SQLite busy timeout within the
+	// shutdown budget. Sending the request again could duplicate a notice.
+	if err := s.saveCompletion(ctx, store, n, destination, state, messageID, detail, next, block, now); err != nil {
+		return true, next, err
 	}
-	return state == "failed" || state == "uncertain", nil
+	return state == "failed" || state == "uncertain", next, nil
 }

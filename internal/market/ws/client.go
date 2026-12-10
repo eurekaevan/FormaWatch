@@ -178,6 +178,7 @@ func (f *failure) Error() string { return f.message }
 func (c *Client) Run(ctx context.Context, accept func(Event), marketPause func() time.Duration) {
 	defer c.state(Stopping)
 	var attempts uint64
+	var consecutiveFailures int
 	backoff := time.Second
 	var blockedUntil time.Time
 	for ctx.Err() == nil {
@@ -218,14 +219,20 @@ func (c *Client) Run(ctx context.Context, accept func(Event), marketPause func()
 		}
 		if err == nil {
 			backoff = time.Second
+			consecutiveFailures = 0
 			continue
 		}
 		if time.Since(start) >= time.Minute {
 			backoff = time.Second
+			consecutiveFailures = 0
 		}
+		consecutiveFailures++
 		wait := backoff/2 + time.Duration(rand.Int64N(int64(backoff/2)+1))
 		backoff = min(2*backoff, 120*time.Second)
-		state := Degraded
+		state := Reconnecting
+		if consecutiveFailures >= 3 {
+			state = Degraded
+		}
 		var rejected *failure
 		if errors.As(err, &rejected) {
 			if rejected.blocked {
@@ -234,12 +241,7 @@ func (c *Client) Run(ctx context.Context, accept func(Event), marketPause func()
 				blockedUntil = time.Now().Add(wait)
 			} else {
 				wait = max(wait, rejected.retry)
-				if attempts > 1 {
-					state = Reconnecting
-				}
 			}
-		} else if attempts > 1 {
-			state = Reconnecting
 		}
 		c.mu.Lock()
 		c.status.State, c.status.Error = state, err.Error()
@@ -415,9 +417,12 @@ func (c *Client) session(ctx context.Context, generation uint64, accept func(Eve
 			defer close(done)
 			_ = socket.Close(websocket.StatusNormalClosure, "")
 		}()
+		closeTimer := time.NewTimer(500 * time.Millisecond)
+		defer closeTimer.Stop()
 		select {
 		case <-done:
-		case <-time.After(500 * time.Millisecond):
+		case <-closeTimer.C:
+			stopRead()
 			_ = socket.CloseNow()
 			<-done
 		}

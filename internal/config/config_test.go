@@ -67,6 +67,43 @@ func TestInvalid(t *testing.T) {
 	}
 }
 
+func FuzzConfigLoad(f *testing.F) {
+	const private = "fuzz/private-token:value"
+	f.Add("")
+	f.Add(minimal)
+	f.Add(minimal + minimal)
+	f.Add("[telegram]\ntoken='" + private + "'")
+	f.Add("[market]\nrequests_per_second=nan\n" + minimal)
+
+	path := filepath.Join(f.TempDir(), "fuzz.toml")
+	f.Fuzz(func(t *testing.T, text string) {
+		if len(text) > 16<<10 {
+			t.Skip()
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, rules, err := Load(path)
+		if err != nil {
+			if strings.Contains(err.Error(), private) {
+				t.Fatal("config diagnostic exposed the fixture credential")
+			}
+			return
+		}
+		if !filepath.IsAbs(cfg.Database.Path) || len(rules) != len(cfg.Watches) {
+			t.Fatalf("invalid loaded config: absolute database path=%t, rules=%d, watches=%d",
+				filepath.IsAbs(cfg.Database.Path), len(rules), len(cfg.Watches))
+		}
+		seen := make(map[string]bool, len(rules))
+		for _, rule := range rules {
+			if rule.ID == "" || seen[rule.ID] || !validInterval(rule.Interval) {
+				t.Fatal("invalid monitoring rule accepted")
+			}
+			seen[rule.ID] = true
+		}
+	})
+}
+
 func TestCredentials(t *testing.T) {
 	token := write(t, "123:example_bOt\n")
 	chat := write(t, "-100123\n")
@@ -177,5 +214,21 @@ func TestNewLowConfigUsesVisibleSellOrders(t *testing.T) {
 		if _, _, err := Load(path); err == nil {
 			t.Fatalf("accepted incompatible new_low setting %s", bad)
 		}
+	}
+	smartBase := `[[watch]]
+id="smart"
+slug="rolling_guard"
+mode="smart_low"
+`
+	for _, zero := range []string{
+		"per_trade=0", "window_days=0", "min_samples=0",
+		"coverage_hours=0", "discount_percent=0", "min_change=0", "percentile=0",
+	} {
+		if _, _, err := Load(write(t, smartBase+zero+"\n")); err == nil {
+			t.Fatalf("explicit zero %s was silently defaulted instead of rejected", zero)
+		}
+	}
+	if _, _, err := Load(write(t, "[[watch]]\nid=\"r\"\nslug=\"rolling_guard\"\nside=\"sell\"\ntarget_platinum=10\nper_trade=0\n")); err == nil {
+		t.Fatal("accepted explicit per_trade=0 on threshold rule")
 	}
 }

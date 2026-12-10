@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 	"formawatch/internal/storage"
 )
 
@@ -41,35 +43,40 @@ func (i *interaction) screenerMenu(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows := [][]choice{{button("活跃监控", "screen-pool active"), button("收藏", "screen-pool favorite"), button("持仓", "screen-pool holdings"), button("最近访问", "screen-pool visit")}}
+	rows := [][]choice{{button("📡 活跃监控", "screen-pool active"), button("⭐ 收藏", "screen-pool favorite"), button("📒 持仓", "screen-pool holdings"), button("👁 最近访问", "screen-pool visit")}}
 	for _, p := range pools {
-		rows = append(rows, []choice{button(p.Entry, "screen-pool custom/"+p.Entry)})
+		rows = append(rows, []choice{button("🗂 "+p.Entry, "screen-pool custom/"+p.Entry)})
 	}
-	rows = append(rows, []choice{button("新建商品池", "screen-create"), button("市场简报", "digest"), button("主菜单", "cmd start")})
-	return i.view("市场机会 · 选择商品池\n默认读取本地行情和历史。", "screener", rows...)
+	rows = append(rows, []choice{button("➕ 新建商品池", "screen-create"), button("📰 市场简报", "digest"), button("🏠 主菜单", "cmd start")})
+	return i.view("🔥 <b>市场机会 · 选择商品池</b>\n<i>默认读取本地行情和历史，不消耗额外 API 额度。</i>", "screener", rows...)
 }
 
 func (i *interaction) screenOptions() error {
-	side := "买入"
+	side := "🟢 买入"
 	if i.session.ScreenSide == "buy" {
-		side = "出售"
+		side = "🔵 出售"
 	}
 	f := i.session.ScreenFilter
-	label := fmt.Sprintf("市场机会 · %s · %s\n排序 %s · 最低评分 %.0f · 最低有利偏差 %.0f%%", i.session.ScreenPool, side, screenSortLabel(f.Sort), f.Score, f.Advantage)
+	meta := fmt.Sprintf("方向 %s · 排序 <code>%s</code>\n最低评分 <code>%.0f</code> · 最低有利偏差 <code>%.0f%%</code>", side, esc(screenSortLabel(f.Sort)), f.Score, f.Advantage)
 	if f.HasScore || f.Score > 0 {
 		if f.AllowPartial {
-			label += "\n允许部分评分。"
+			meta += "\n<i>允许部分评分。</i>"
 		} else {
-			label += "\n最低分条件只筛完整评分。"
+			meta += "\n<i>最低分条件只筛完整评分。</i>"
 		}
 	}
-	rows := [][]choice{[]choice{button("买入方向", "screen-side sell"), button("出售方向", "screen-side buy"), button("筛选与排序", "screen-edit")},
-		[]choice{button("高评分", "screen-preset score"), button("异常有利报价", "screen-preset deviation"), button("最近价格变化", "screen-preset change"), button("显示全部", "screen-preset all")},
-		[]choice{button("查看本地结果", "screen-run"), button("分批刷新过期报价", "screen-refresh")}}
-	if strings.HasPrefix(i.session.ScreenPool, "custom/") {
-		rows = append(rows, []choice{button("删除此商品池", "screen-delete")})
+	label := fmt.Sprintf("🔥 <b>市场机会</b> · <code>%s</code>\n<blockquote>%s</blockquote>", esc(i.session.ScreenPool), meta)
+	rows := [][]choice{
+		{button(markSelected(i.session.ScreenSide != "buy", "🟢 买入方向"), "screen-side sell"),
+			button(markSelected(i.session.ScreenSide == "buy", "🔵 出售方向"), "screen-side buy"),
+			button("🎛 筛选与排序", "screen-edit")},
+		{button("✨ 高评分", "screen-preset score"), button("📉 异常有利报价", "screen-preset deviation"), button("⚡ 最近价格变化", "screen-preset change"), button("📋 显示全部", "screen-preset all")},
+		{button("▶ 查看本地结果", "screen-run"), button("🔄 分批刷新过期报价", "screen-refresh")},
 	}
-	return i.view(label, "screen-options", append(rows, []choice{button("返回商品池", "screener")})...)
+	if strings.HasPrefix(i.session.ScreenPool, "custom/") {
+		rows = append(rows, []choice{button("🗑 删除此商品池", "screen-delete")})
+	}
+	return i.view(label, "screen-options", append(rows, []choice{button("⬅ 返回商品池", "screener")})...)
 }
 
 func screenSortLabel(sort string) string {
@@ -93,7 +100,7 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 	case "screen-side":
 		i.session.ScreenSide = arg
 	case "screen-edit":
-		return i.view("输入筛选项，未填写的条件将清除。\nscore 评分、advantage 有利偏差%、percentile 价格分位%、change 变化绝对值%、min_price、max_price、parties、quantity、minutes、quality（1–3）、partial=1（在最低分筛选中纳入部分评分）。\n示例 score=70 advantage=15 parties=2 sort=score\nsort 可选 score、advantage、change、fresh、depth。", "screen-edit", []choice{button("返回", "screen-options")})
+		return i.view("🎛 <b>自定义筛选与排序</b>\n<i>输入筛选项，未填写的条件将清除。</i>\n<blockquote><code>score</code> 评分 · <code>advantage</code> 有利偏差% · <code>percentile</code> 分位% · <code>change</code> 变化%\n<code>min_price</code> / <code>max_price</code> · <code>parties</code> · <code>quantity</code> · <code>minutes</code> · <code>quality</code>(1–3) · <code>partial=1</code>\n<code>sort</code> 可选 score / advantage / change / fresh / depth</blockquote>\n\n示例：<code>score=70 advantage=15 parties=2 sort=score</code>", "screen-edit", []choice{button("⬅ 返回", "screen-options")})
 	case "screen-preset":
 		f := screenFilter{Sort: "score"}
 		switch arg {
@@ -113,22 +120,22 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 			return i.say("请选择自定义商品池。")
 		}
 		if kind == "screen-delete" {
-			return i.view("删除商品池 "+name+"？", "screen-delete", []choice{button("确认删除", "screen-delete-confirm"), button("取消", "screen-options")})
+			return i.view("🗑 <b>删除商品池 <code>"+esc(name)+"</code>？</b>", "screen-delete", []choice{button("🗑 确认删除", "screen-delete-confirm"), button("✖ 取消", "screen-options")})
 		}
 		if i.session.Step != "screen-delete" {
 			return i.say("删除确认已失效。")
 		}
-		notice := "已删除商品池 " + name
+		notice := "✅ <b>已删除商品池 <code>" + esc(name) + "</code></b>"
 		if dp, err := i.bot.Store.DigestPreference(ctx, i.key); err == nil && dp.Pool == i.session.ScreenPool {
 			dp.Pool = "favorite"
 			dp.Enabled = false
 			i.digest = &dp
-			notice += "。原关联的市场简报已暂停并重置为收藏池。"
+			notice += "\n<i>原关联的市场简报已暂停并重置为收藏池。</i>"
 		}
 		i.collections = append(i.collections, storage.CollectionChange{Kind: i.session.ScreenPool, Clear: true}, storage.CollectionChange{Kind: "pools", Entry: name, Remove: true})
-		return i.view(notice, "screener", []choice{button("返回商品池", "screener")})
+		return i.view(notice, "screener", []choice{button("⬅ 返回商品池", "screener")})
 	case "screen-create":
-		return i.view("发送商品池名称，1–24 个字，使用字母、数字、下划线、连字符或汉字。", "screen-create", []choice{button("取消", "screener")})
+		return i.view("➕ <b>新建商品池</b>\n<i>发送商品池名称，1–24 个字（字母、数字、下划线、连字符或汉字）。</i>", "screen-create", []choice{button("✖ 取消", "screener")})
 	case "screen-add":
 		if arg == "" {
 			pools, _, err := i.bot.Store.Collection(ctx, i.key, "pools", 0, 12)
@@ -137,13 +144,13 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 			}
 			var rows [][]choice
 			for _, p := range pools {
-				rows = append(rows, []choice{button(p.Entry, "screen-add "+p.Entry)})
+				rows = append(rows, []choice{button("🗂 "+p.Entry, "screen-add "+p.Entry)})
 			}
-			text := "选择商品池 · " + i.session.Item.Slug
+			text := "🗂 <b>加入商品池</b> · <code>" + esc(i.session.Item.Slug) + "</code>"
 			if len(rows) == 0 {
-				text += "\n请先创建商品池。"
+				text += "\n<i>请先创建商品池。</i>"
 			}
-			return i.view(text, "screen-add", append(rows, []choice{button("新建商品池", "screen-create"), button("返回商品", "item")})...)
+			return i.view(text, "screen-add", append(rows, []choice{button("➕ 新建商品池", "screen-create"), button("⬅ 返回商品", "item")})...)
 		}
 		r := i.analysisRule()
 		key := r.SeriesKey("sell")
@@ -207,7 +214,7 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 		i.session.ScreenPage = max(0, n)
 		return i.renderScreener("")
 	case "screen-cancel":
-		return i.view("已取消筛选或刷新。", "screen-options", []choice{button("返回筛选", "screen-options")})
+		return i.view("✖ <b>已取消筛选或刷新。</b>", "screen-options", []choice{button("⬅ 返回筛选", "screen-options")})
 	}
 	return i.screenOptions()
 }
@@ -233,7 +240,7 @@ func (i *interaction) screenCreate(ctx context.Context, name string) error {
 	i.collections = append(i.collections, storage.CollectionChange{Kind: "pools", Entry: name, Body: name})
 	i.session.ScreenPool, i.session.ScreenSide = "custom/"+name, "sell"
 	i.session.ScreenFilter = screenFilter{Sort: "score"}
-	return i.view("已创建商品池 "+name+"。从商品页选择「商品池」可加入或移除该变体。", "screen-options", []choice{button("返回商品池", "screener"), button("搜索商品", "cmd search")})
+	return i.view("✅ <b>已创建商品池 <code>"+esc(name)+"</code></b>\n<i>从商品页点击「商品池」即可加入或移除该变体。</i>", "screen-options", []choice{button("⬅ 返回商品池", "screener"), button("🔍 搜索商品", "cmd search")})
 }
 
 func (i *interaction) screenEdit(input string) error {
@@ -450,6 +457,7 @@ func screenCompare(a, b screenRow, order string) int {
 }
 
 func (i *interaction) localScreen(ctx context.Context, rules []domain.Rule, side string, filter screenFilter, now time.Time) ([]screenRow, error) {
+	defer metrics.Time(ctx, metrics.Screener)()
 	rows := make([]screenRow, 0, len(rules))
 	keys := make([]string, 0, len(rules))
 	for _, r := range rules {
@@ -468,21 +476,20 @@ func (i *interaction) localScreen(ctx context.Context, rules []domain.Rule, side
 			sample = market.Snapshot{}
 		}
 		quote := quotes[r.SeriesKey(side)]
-		o, err := i.opportunity(ctx, r, side, sample, quote, now)
+		o, points, err := i.opportunity(ctx, r, side, sample, quote, now)
 		if err != nil {
 			return nil, err
 		}
 		row := screenRow{Rule: r, Score: o}
 		if o.Price > 0 && !o.QuoteAt.IsZero() {
-			end := o.QuoteAt.Truncate(domain.PriceBucket)
-			start := end.Add(-24 * time.Hour)
-			if end.After(start) {
-				points, _, err := i.bot.Store.AnalyticalSeries(ctx, r.SeriesKey(side), start, end, false)
-				if err != nil {
-					return nil, err
-				}
-				if len(points) > 1 && points[0].At.Sub(start) <= 2*time.Hour {
-					change := float64(o.Price-points[0].Price) / float64(points[0].Price)
+			// The score window contains the complete trailing day and uses
+			// the same open upper bound, source policy and half-hour buckets.
+			start := o.QuoteAt.Truncate(domain.PriceBucket).Add(-24 * time.Hour)
+			first := sort.Search(len(points), func(n int) bool { return !points[n].At.Before(start) })
+			if first+1 < len(points) && points[first].At.Sub(start) <= 2*time.Hour {
+				price := points[first].Price
+				if price > 0 {
+					change := float64(o.Price-price) / float64(price)
 					row.Change = &change
 				}
 			}
@@ -548,9 +555,13 @@ func (i *interaction) loadScreener(ctx context.Context) {
 			refreshed++
 			if refreshed+skipped+failed < refreshLimit {
 				// Leave time for budget replenishment and waiting monitor work.
+				pause := 3 * time.Second
+				if rps := i.bot.Config.Market.RequestsPerSecond; rps > 0 {
+					pause = min(pause, time.Duration(float64(time.Second)/rps))
+				}
 				select {
 				case <-refreshCtx.Done():
-				case <-time.After(min(3*time.Second, time.Duration(float64(time.Second)/i.bot.Config.Market.RequestsPerSecond))):
+				case <-time.After(pause):
 				}
 			}
 		}
@@ -589,28 +600,31 @@ func (i *interaction) loadScreener(ctx context.Context) {
 		if !o.Fresh && !o.QuoteAt.IsZero() {
 			price += " · 过期"
 		}
-		line := fmt.Sprintf("%s · %s · %s · %s · %.0f%% 覆盖 · %s", row.Rule.Slug, price, score, o.Quality.Grade, 100*o.Quality.Coverage, i.time(ctx, o.QuoteAt))
+		line := fmt.Sprintf("<b>%s</b> · <code>%s</code> · %s\n<i>质量 %s · %.0f%% 覆盖 · %s</i>",
+			esc(row.Rule.Slug), esc(price), esc(score), esc(o.Quality.Grade.String()), 100*o.Quality.Coverage, esc(i.time(ctx, o.QuoteAt)))
 		i.session.ScreenResults = append(i.session.ScreenResults, row.Rule)
 		i.session.ScreenLines = append(i.session.ScreenLines, line)
 	}
 }
 
 func (i *interaction) renderScreener(notice string) error {
-	text := "市场机会 · " + i.session.ScreenPool
+	text := "🔥 <b>市场机会</b> · <code>" + esc(i.session.ScreenPool) + "</code>"
 	if notice != "" {
-		return i.view(text+"\n"+notice, "screen-results", []choice{button("取消", "screen-cancel"), button("返回筛选", "screen-options")})
+		return i.view(text+"\n\n⏳ <i>"+esc(notice)+"</i>", "screen-results", []choice{button("✖ 取消", "screen-cancel"), button("⬅ 返回筛选", "screen-options")})
 	}
-	text += "\n" + i.session.ScreenSummary
+	text += "\n<i>" + esc(i.session.ScreenSummary) + "</i>"
 	start, end, last := pageBounds(len(i.session.ScreenResults), i.session.ScreenPage, 6)
 	i.session.ScreenPage = min(max(i.session.ScreenPage, 0), last)
 	var rows [][]choice
+	if end > start {
+		text += "\n\n<blockquote>" + strings.Join(i.session.ScreenLines[start:end], "\n\n") + "</blockquote>"
+	}
 	for n := start; n < end; n++ {
-		text += "\n" + i.session.ScreenLines[n]
 		rows = append(rows, []choice{button(i.session.ScreenResults[n].Slug, "screen-open "+strconv.Itoa(n))})
 	}
 	if i.session.ScreenPool == "holdings" {
-		rows = append(rows, []choice{button("返回持仓估值", "ledger")})
+		rows = append(rows, []choice{button("📒 返回持仓估值", "ledger")})
 	}
-	rows = append(rows, pager(i.session.ScreenPage, last, "screen-page "), []choice{button("返回筛选", "screen-options"), button("返回商品池", "screener")})
+	rows = append(rows, pager(i.session.ScreenPage, last, "screen-page "), []choice{button("🎛 返回筛选", "screen-options"), button("⬅ 返回商品池", "screener")})
 	return i.view(text, "screen-results", rows...)
 }

@@ -19,31 +19,34 @@ import (
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
 	"formawatch/internal/market"
+	"formawatch/internal/metrics"
 	"formawatch/internal/scheduler"
 	"formawatch/internal/storage"
 	"formawatch/internal/telegram"
 )
 
 type Bot struct {
-	Realtime        *scheduler.Realtime
-	Config          config.Config
-	Store           *storage.Store
-	Market          *market.Client
-	Out, Poll       *telegram.Client
-	Log             *slog.Logger
-	Version         string
-	Destination     string
-	Started         time.Time
-	Changed         chan<- struct{}
-	Refresh         chan struct{}
-	username        string
-	limits          map[int64]*rate.Limiter
-	mu              sync.Mutex
-	polling, recent string
-	requested       time.Time
-	quotes          chan quoteTask
-	quoteMu         sync.Mutex
-	quoteJobs       map[storage.BotKey]runningQuote
+	Realtime         *scheduler.Realtime
+	Config           config.Config
+	Store            *storage.Store
+	Market           *market.Client
+	Out, Poll        *telegram.Client
+	Log              *slog.Logger
+	Version          string
+	Destination      string
+	BackupStatusPath string
+	Started          time.Time
+	Changed          chan<- struct{}
+	Refresh          chan struct{}
+	username         string
+	limits           map[int64]*rate.Limiter
+	mu               sync.Mutex
+	polling, recent  string
+	requested        time.Time
+	quotes           chan quoteTask
+	analysis         chan quoteTask
+	quoteMu          sync.Mutex
+	quoteJobs        map[storage.BotKey]runningQuote
 }
 
 type reply struct {
@@ -289,7 +292,13 @@ func (b *Bot) allowed(user telegram.User, chat telegram.Chat) bool {
 		slices.Contains(t.AllowedUserIDs, user.ID) && (len(t.AllowedChatIDs) == 0 || slices.Contains(t.AllowedChatIDs, chat.ID))
 }
 
-func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
+func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
+	defer metrics.Time(ctx, metrics.TelegramUpdate)()
+	defer func() {
+		if u.Callback != nil && result != nil && ctx.Err() == nil {
+			metrics.Inc(ctx, metrics.CallbackErrors)
+		}
+	}()
 	now := time.Now()
 	offset, _, err := b.Store.Offset(ctx, b.Out.BotID())
 	if err != nil || u.ID < offset {
@@ -435,7 +444,11 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
 		if quote != nil {
 			taskCtx, cancel := context.WithCancel(ctx)
 			quote.ctx = taskCtx
-			b.registerQuote(action.Key, runningQuote{generation: action.Generation, cancel: cancel})
+			job := runningQuote{generation: action.Generation, cancel: cancel}
+			if quote.heavy() {
+				job.kind, job.queuedAt = quote.page.analysisKind, time.Now()
+			}
+			b.registerQuote(action.Key, job)
 			if !b.enqueueQuote(*quote) {
 				err = b.finishQuote(ctx, *quote, "分析队列已满，请稍后重试。")
 			}
@@ -473,15 +486,23 @@ func (b *Bot) NotificationText(ctx context.Context, chat int64, text string) str
 }
 
 func (i *interaction) localizedNotice(ctx context.Context, text string) string {
-	const prefix = "采集时间："
 	lines := strings.Split(text, "\n")
 	for n, line := range lines {
-		value, ok := strings.CutPrefix(line, prefix)
-		if !ok {
-			continue
-		}
-		if at, err := time.Parse(time.RFC3339, strings.TrimSpace(value)); err == nil {
-			lines[n] = prefix + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST")
+		for _, marker := range []string{"采集时间</b>：", "采集时间："} {
+			prefix, rest, ok := strings.Cut(line, marker)
+			if !ok {
+				continue
+			}
+			trimmed := strings.TrimSpace(rest)
+			suffix := ""
+			if cut, hadQuote := strings.CutSuffix(trimmed, "</blockquote>"); hadQuote {
+				trimmed = strings.TrimSpace(cut)
+				suffix = "</blockquote>"
+			}
+			if at, err := time.Parse(time.RFC3339, trimmed); err == nil {
+				lines[n] = prefix + marker + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST") + suffix
+			}
+			break
 		}
 	}
 	return strings.Join(lines, "\n")
@@ -500,27 +521,28 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notifi
 	}
 	prefix := "n:" + key + ":"
 	r, ruleErr := b.Store.Rule(ctx, id, false)
-	edit := telegram.Button{Text: "修改目标价", Data: prefix + "target"}
+	edit := telegram.Button{Text: "🎯 修改目标价", Data: prefix + "target"}
 	switch {
 	case newLow || ruleErr == nil && r.WatchMode() == domain.NewLow:
-		edit = telegram.Button{Text: "重置最低纪录", Data: prefix + "reset-low"}
+		edit = telegram.Button{Text: "🔄 重置最低纪录", Data: prefix + "reset-low"}
 	case ruleErr == nil && r.WatchMode() == domain.NewHigh:
-		edit = telegram.Button{Text: "重置最高纪录", Data: prefix + "reset-high"}
+		edit = telegram.Button{Text: "🔄 重置最高纪录", Data: prefix + "reset-high"}
 	case ruleErr == nil && r.WatchMode().Intelligent():
-		edit = telegram.Button{Text: "调整设置", Data: prefix + "edit"}
+		edit = telegram.Button{Text: "⚙️ 调整设置", Data: prefix + "edit"}
 	}
-	label := "已购入"
+	label := "✅ 已购入"
 	if ruleErr == nil && r.Side == "buy" {
-		label = "已售出"
+		label = "✅ 已售出"
 	}
 	keys := telegram.Keyboard{
-		{{Text: "刷新价格", Data: prefix + "price"}, {Text: "查看监控", Data: prefix + "detail"}},
-		{edit, {Text: "暂停监控", Data: prefix + "pause"}, {Text: label, Data: prefix + "complete"}},
-		{{Text: "Warframe Market", URL: itemURL(slug)}},
+		{{Text: "🔄 刷新价格", Data: prefix + "price"}, {Text: "📋 查看监控", Data: prefix + "detail"}},
+		{edit, {Text: "⏸ 暂停监控", Data: prefix + "pause"}, {Text: label, Data: prefix + "complete"}},
+		{{Text: "🌐 Warframe Market", URL: itemURL(slug)}},
 	}
 	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(line, "/w ") && utf16Len(line) <= 256 {
-			keys[2] = append(keys[2], telegram.Button{Text: "复制联系指令", Copy: &telegram.CopyText{Text: line}})
+		plain := strings.TrimSpace(telegram.StripHTML(line))
+		if strings.HasPrefix(plain, "/w ") && utf16Len(plain) <= 256 {
+			keys[2] = append(keys[2], telegram.Button{Text: "📋 复制联系指令", Copy: &telegram.CopyText{Text: plain}})
 			break
 		}
 	}
@@ -529,39 +551,38 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notifi
 
 func parseInt(raw string) (int, bool) { n, err := strconv.Atoi(raw); return n, err == nil }
 
-func utf16Len(text string) int {
-	units := 0
-	for _, r := range text {
-		if r > 0xFFFF {
-			units += 2
-		} else {
-			units++
-		}
-	}
-	return units
+func utf16Len(text string) int { return telegram.UTF16Len(text) }
+
+// fitMessage caps outgoing HTML text within Telegram's 4096 UTF-16 code unit limit.
+func fitMessage(text string) string {
+	return telegram.FitHTML(text, 4096, "\n…（内容过长已截断）")
 }
 
-// fitMessage caps outgoing text within Telegram's 4096 UTF-16 code unit limit.
-func fitMessage(text string) string {
-	const limit = 4096
-	const suffix = "\n…（内容过长已截断）"
-	if utf16Len(text) <= limit {
+func esc(s string) string { return telegram.Escape(s) }
+
+func markSelected(active bool, label string) string {
+	if active {
+		return "✓ " + label
+	}
+	return label
+}
+
+func lifecycleIcon(r domain.Rule) string {
+	switch r.Lifecycle() {
+	case "active":
+		return "🟢"
+	case "paused":
+		return "⏸"
+	case "completed":
+		return "✅"
+	default:
+		return "🗑"
+	}
+}
+
+func safeStoredNotice(text string) string {
+	if strings.Contains(text, "<b>") || strings.Contains(text, "<blockquote>") {
 		return text
 	}
-	budget := limit - utf16Len(suffix)
-	var b strings.Builder
-	used := 0
-	for _, r := range text {
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if used+w > budget {
-			break
-		}
-		b.WriteRune(r)
-		used += w
-	}
-	b.WriteString(suffix)
-	return b.String()
+	return esc(text)
 }
