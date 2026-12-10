@@ -312,7 +312,7 @@ func BenchmarkReadSeries90Days(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(func() { _ = s.Close() })
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Millisecond)
 	from := now.Add(-90 * 24 * time.Hour)
 	series := marketRule(domain.Threshold).SeriesKey("sell")
 	_, err = s.db.ExecContext(ctx, `WITH RECURSIVE minutes(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM minutes WHERE n+1<129600)

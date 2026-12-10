@@ -25,13 +25,22 @@ sample_time=${FW_BENCH_TIME:-500ms}
     done
     go list -m modernc.org/sqlite
 } > "$out/environment.txt"
+status=0
 go test -mod=readonly -run '^$' -bench '^Benchmark(Replay|ReadSeries|HistoryRanges|WriteDuringHistory|Ledger(ReadAndRebuild|HistoricalChanges)|LocalScreener|RealtimeUnrelatedEvents|Render90Days)' \
     -benchmem -benchtime="$sample_time" -count="$repetitions" \
-    ./internal/domain ./internal/storage ./internal/bot ./internal/scheduler ./internal/chart > "$out/benchmark.txt"
+    ./internal/domain ./internal/storage ./internal/bot ./internal/scheduler ./internal/chart > "$out/benchmark.txt" || status=$?
+if ((status != 0)); then
+    cat "$out/benchmark.txt" >&2
+    exit "$status"
+fi
 if [[ ${FW_BENCH_PROFILES:-1} == 1 ]]; then
     go test -mod=readonly -c -o "$out/domain.test" ./internal/domain
     "$out/domain.test" -test.run '^$' -test.bench 'BenchmarkReplay90Days/smart-30d' -test.benchtime=2s \
         -test.cpuprofile="$out/cpu.pprof" -test.memprofile="$out/memory.pprof" \
         -test.blockprofile="$out/block.pprof" -test.mutexprofile="$out/mutex.pprof" \
-        -test.blockprofilerate=1 -test.mutexprofilefraction=1 -test.trace="$out/goroutines.trace" > "$out/profile-run.txt"
+        -test.blockprofilerate=1 -test.mutexprofilefraction=1 -test.trace="$out/goroutines.trace" > "$out/profile-run.txt" || status=$?
+    if ((status != 0)); then
+        cat "$out/profile-run.txt" >&2
+        exit "$status"
+    fi
 fi
