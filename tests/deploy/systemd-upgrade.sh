@@ -767,7 +767,7 @@ for line in (directory / "views.jsonl").read_text(encoding="utf-8").splitlines()
     view = json.loads(line)
     for row in view["keyboard"].get("inline_keyboard", []):
         for button in row:
-            if button["text"] == "确认记录":
+            if "确认记录" in button["text"]:
                 callback = {"from": {"id": 42}, "data": button["callback_data"],
                             "message": {"message_id": view["message_id"], "chat": {"id": 42, "type": "private"}}}
                 updates = [{"update_id": number, "callback_query": {**callback, "id": str(number)}}
