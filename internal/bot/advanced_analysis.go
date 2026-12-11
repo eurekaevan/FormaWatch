@@ -91,11 +91,12 @@ func (i *interaction) loadOpportunity(ctx context.Context, r domain.Rule) {
 	if o.Advantage != nil {
 		scoreCard = append(scoreCard, fmt.Sprintf("📊 较中位数有利方向 <b>%+.1f%%</b> · 价格分位 <code>%.1f%%</code>", 100**o.Advantage, 100**o.Percentile))
 	}
+	scoreParts := []string{"<b>🎯 评分分项</b>"}
 	for _, part := range o.Components {
 		if part.Score == nil {
-			scoreCard = append(scoreCard, fmt.Sprintf("• %s（%d%%）：<i>未知</i>", esc(part.Name), part.Weight))
+			scoreParts = append(scoreParts, fmt.Sprintf("• %s（%d%%）：<i>未知</i>", esc(part.Name), part.Weight))
 		} else {
-			scoreCard = append(scoreCard, fmt.Sprintf("• %s（基础权重 %d%%）：<code>%.1f/100</code>", esc(part.Name), part.Weight, *part.Score))
+			scoreParts = append(scoreParts, fmt.Sprintf("• %s（基础权重 %d%%）：<code>%.1f/100</code>", esc(part.Name), part.Weight, *part.Score))
 		}
 	}
 
@@ -134,8 +135,10 @@ func (i *interaction) loadOpportunity(ctx context.Context, r domain.Rule) {
 
 	i.analysisText = hero +
 		"\n\n<blockquote>" + strings.Join(scoreCard, "\n") + "</blockquote>" +
-		"\n\n<b>📈 历史分布与数据质量</b>\n<blockquote>" + strings.Join(histCard, "\n") + "</blockquote>" +
-		"\n\n<b>📚 盘口深度</b>\n<blockquote>" + strings.Join(depthCard, "\n") + "</blockquote>" +
+		i.opportunityMarketReference(ctx, r, o, now) +
+		"\n\n" + telegram.ExpandableQuote(strings.Join(scoreParts, "\n")) +
+		"\n\n" + telegram.ExpandableQuote("<b>📈 历史分布与数据质量</b>\n"+strings.Join(histCard, "\n")) +
+		"\n\n" + telegram.ExpandableQuote("<b>📚 盘口深度</b>\n"+strings.Join(depthCard, "\n")) +
 		"\n\n<i>评分衡量挂牌条件，交易仍需玩家自行确认。</i>"
 	if o.Fresh && book.Orders > 0 {
 		item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
@@ -143,6 +146,46 @@ func (i *interaction) loadOpportunity(ctx context.Context, r domain.Rule) {
 			i.opportunityCopy = domain.TradeCommand(item.Name("en"), book.Best)
 		}
 	}
+}
+
+func (i *interaction) opportunityMarketReference(ctx context.Context, r domain.Rule, o domain.Opportunity, now time.Time) string {
+	q := r.Query()
+	// A historical reference is optional. Keep time for the live quote and page.
+	if cached, ok := i.bot.Market.LastHistory(q); !ok || now.Sub(cached.FetchedAt) >= market.HistoryFreshness {
+		work, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := i.bot.Market.History(work, q)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			i.bot.Log.Warn("opportunity_statistics_failed", "slug", q.Slug, "error", err)
+		}
+	}
+	ref := "\n\n<b>🌐 市场参考价</b>\n"
+	history, ok := i.bot.Market.LastHistory(q)
+	if !ok {
+		return ref + "<i>Warframe Market Statistics 暂不可用。</i>"
+	}
+	variant, found := selectHistoryVariant(history, r)
+	window := statisticsPeriod("7d")
+	at := now
+	if o.Fresh {
+		at = o.QuoteAt
+	}
+	from, end := window.bounds(at)
+	closed := statisticsRows(history.Closed[window.key], variant, "", from, end)
+	if !found || len(closed) == 0 {
+		return ref + "<i>近 7 天无匹配的站内关单数据。</i>"
+	}
+	price := statisticsMedian(closed)
+	ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n近 7 天关单参考价 <b>%.2f p</b> · %d/%d 桶\n最新关单桶 %s UTC",
+		esc(statisticsVariantLabel(variant)), price, len(closed), window.count, closed[len(closed)-1].At.UTC().Format("01-02"))
+	if time.Since(history.FetchedAt) >= market.HistoryFreshness {
+		ref += " · 缓存过期"
+	} else if o.Fresh && o.Price > 0 && len(closed) >= window.minimum() && r.TradeUnit() == 1 && r.Charges == nil &&
+		(r.Rank != nil || variant.Rank == -1) && (r.AmberStars != nil || variant.AmberStars == -1) &&
+		(r.CyanStars != nil || variant.CyanStars == -1) && r.Subtype == variant.Subtype {
+		ref += fmt.Sprintf("\n当前挂牌较关单参考价 <b>%+.1f%%</b>", 100*(float64(o.Price)/price-1))
+	}
+	return ref + "\n<i>以各桶中位价的中位数为参考，独立于机会评分。</i></blockquote>"
 }
 
 func (i *interaction) replayMenu() error {
@@ -488,8 +531,8 @@ func (i *interaction) opportunityButtons() []choice {
 	}
 	r := i.analysisRule()
 	row := []choice{button("📋 查看订单", "analysis-orders "+r.Query().Source+" 0")}
-	if cmd := i.opportunityCopy; cmd != "" && utf16Len(cmd) <= 256 {
-		row = append(row, choice{label: "📋 复制联系指令", copy: &telegram.CopyText{Text: cmd}})
+	if copy, ok := copyContact("📋 复制联系指令", i.opportunityCopy); ok {
+		row = append(row, copy)
 	}
 	return row
 }

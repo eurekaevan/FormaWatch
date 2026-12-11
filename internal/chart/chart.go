@@ -185,6 +185,77 @@ func Render(ctx context.Context, title, attributes string, from, to time.Time, d
 		label(canvas, left+380, height-14, "Price event", event)
 	}
 	label(canvas, left+496, height-14, "Gap > 90 min", ink)
+	return encodeChart(ctx, canvas)
+}
+
+// StatisticsPoint retains the fractional precision of an upstream bucket median.
+type StatisticsPoint struct {
+	At     time.Time
+	Median float64
+}
+
+// RenderStatistics plots sorted, non-overlapping hourly or daily market buckets.
+func RenderStatistics(ctx context.Context, title string, from, to time.Time, step time.Duration, closed, buys, sells []StatisticsPoint) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(closed)+len(buys)+len(sells) == 0 || !from.Before(to) || step <= 0 {
+		return nil, fmt.Errorf("no prices in the chart interval")
+	}
+	const left, right, top, bottom = 84, width - 28, 70, height - 65
+	traces := []struct {
+		points []StatisticsPoint
+		color  color.RGBA
+		name   string
+	}{{closed, median, "Closed-order median"}, {buys, bid, "Buy listing median"}, {sells, ask, "Sell listing median"}}
+	low, high := 0.0, 0.0
+	for _, trace := range traces {
+		for _, point := range trace.points {
+			if low == 0 {
+				low = point.Median
+			}
+			low, high = min(low, point.Median), max(high, point.Median)
+		}
+	}
+	pad := max(0.1, (high-low)/12)
+	low, high = max(0, low-pad), high+pad
+	canvas := image.NewRGBA(image.Rect(0, 0, width, height))
+	fill(canvas, canvas.Bounds(), color.RGBA{249, 251, 254, 255})
+	fill(canvas, image.Rect(left, top, right+1, bottom+1), color.White)
+	labelMax(canvas, left, 27, right, title, ink)
+	labelMax(canvas, left, 49, right, fmt.Sprintf("Warframe Market Statistics | platinum | %s buckets | UTC", step), ink)
+	x := func(at time.Time) int {
+		return left + int(float64(right-left)*float64(at.Sub(from))/float64(to.Sub(from)))
+	}
+	y := func(price float64) int {
+		return bottom - int(float64(bottom-top)*(price-low)/(high-low))
+	}
+	for n := 0; n <= 4; n++ {
+		price := low + (high-low)*float64(n)/4
+		py := y(price)
+		fill(canvas, image.Rect(left, py, right+1, py+1), grid)
+		labelMax(canvas, 8, py+4, left-4, fmt.Sprintf("%.2f", price), ink)
+		at := from.Add(to.Sub(from) * time.Duration(n) / 4)
+		px := x(at)
+		fill(canvas, image.Rect(px, top, px+1, bottom), grid)
+		labelMax(canvas, min(px-20, width-82), bottom+20, width-4, at.UTC().Format("01-02 15:04"), ink)
+	}
+	for n, trace := range traces {
+		for index, point := range trace.points {
+			px, py := x(point.At), y(point.Median)
+			if index > 0 && point.At.Sub(trace.points[index-1].At) == step {
+				prev := trace.points[index-1]
+				line(canvas, x(prev.At), y(prev.Median), px, py, trace.color)
+			}
+			fill(canvas, image.Rect(px-1, py-1, px+2, py+2), trace.color)
+		}
+		label(canvas, left+n*160, height-14, trace.name, trace.color)
+	}
+	label(canvas, left+500, height-14, "Missing buckets leave gaps", ink)
+	return encodeChart(ctx, canvas)
+}
+
+func encodeChart(ctx context.Context, canvas image.Image) ([]byte, error) {
 	var output bytes.Buffer
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err := encoder.Encode(&output, canvas); err != nil {

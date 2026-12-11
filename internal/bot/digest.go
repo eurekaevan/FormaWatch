@@ -9,6 +9,7 @@ import (
 
 	"formawatch/internal/domain"
 	"formawatch/internal/storage"
+	"formawatch/internal/telegram"
 )
 
 // The period uses the local civil date (Monday for weekly). A two-hour wall
@@ -43,19 +44,23 @@ func (i *interaction) digestAction(ctx context.Context, kind, arg string) error 
 	if err != nil {
 		return err
 	}
+	if p.Pool == "holdings" && kind != "digest-config" {
+		return i.view("📰 <b>市场简报</b>\n原持仓商品池已停用。请选择其他商品池。", "digest",
+			[]choice{button("✏️ 修改时间和商品池", "digest-config"), button("🏠 主菜单", "cmd start")})
+	}
 	switch kind {
 	case "digest-toggle":
 		p.Enabled = !p.Enabled
 		i.digest = &p
 	case "digest-config":
-		return i.view("📰 <b>配置市场简报</b>\n<i>发送：频率 时间 时区 商品池</i>\n<blockquote>示例：<code>daily 19:30 Asia/Taipei favorite</code>\n频率：<code>daily</code> 或 <code>weekly</code>（周一）\n商品池：<code>favorite</code> / <code>active</code> / <code>holdings</code> / <code>custom/池名称</code></blockquote>", "digest-config", []choice{button("✖ 取消", "digest")})
+		return i.view("📰 <b>配置市场简报</b>\n<i>发送：频率 时间 时区 商品池</i>\n<blockquote>示例：<code>daily 19:30 Asia/Taipei favorite</code>\n频率：<code>daily</code> 或 <code>weekly</code>（周一）\n商品池：<code>favorite</code> / <code>active</code> / <code>visit</code> / <code>custom/池名称</code></blockquote>", "digest-config", []choice{button("✖ 取消", "digest")})
 	case "digest-run":
 		i.analysisKind = "digest"
 		if i.bot.quotes == nil {
 			i.loadDigest(ctx)
 			return i.renderDigest("")
 		}
-		return i.renderDigest("正在汇总本地数据…")
+		return i.renderDigest("正在汇总 Warframe Market Statistics…")
 	}
 	return i.digestSettings(p)
 }
@@ -65,7 +70,7 @@ func (i *interaction) digestSettings(p storage.DigestPreference) error {
 	if p.Enabled {
 		icon, state, toggle = "🟢", "已启用", "⏸ 暂停"
 	}
-	text := fmt.Sprintf("📰 <b>市场简报</b> · %s <code>%s</code>\n<blockquote>频率 <code>%s</code> · 时间 <code>%02d:%02d</code>\n时区 <code>%s</code> · 商品池 <code>%s</code></blockquote>\n\n<i>简报只读取所选商品池的本地数据。</i>",
+	text := fmt.Sprintf("📰 <b>市场简报</b> · %s <code>%s</code>\n<blockquote>频率 <code>%s</code> · 时间 <code>%02d:%02d</code>\n时区 <code>%s</code> · 商品池 <code>%s</code></blockquote>\n\n<i>简报汇总所选商品池的 Warframe Market Statistics。</i>",
 		icon, state, esc(p.Cadence), p.Minute/60, p.Minute%60, esc(p.Zone), esc(p.Pool))
 	return i.view(text, "digest",
 		[]choice{button(toggle, "digest-toggle"), button("✏️ 修改时间和商品池", "digest-config"), button("▶ 立即查看", "digest-run")},
@@ -93,7 +98,7 @@ func (i *interaction) digestConfig(ctx context.Context, text string) error {
 		if !exists {
 			return i.say("找不到该商品池。")
 		}
-	} else if !slices.Contains([]string{"favorite", "active", "holdings", "visit"}, pool) {
+	} else if !slices.Contains([]string{"favorite", "active", "visit"}, pool) {
 		return i.say("请选择已有的商品池。")
 	}
 	p, err := i.bot.Store.DigestPreference(ctx, i.key)
@@ -108,11 +113,13 @@ func (i *interaction) digestConfig(ctx context.Context, text string) error {
 func (i *interaction) loadDigest(ctx context.Context) {
 	p, err := i.bot.Store.DigestPreference(ctx, i.key)
 	if err == nil {
-		days := 1
-		if p.Cadence == "weekly" {
-			days = 7
+		var rules []domain.Rule
+		var truncated bool
+		rules, truncated, err = i.poolRules(ctx, p.Pool)
+		if err == nil {
+			i.refreshMarketPool(ctx, rules)
+			i.analysisText, err = i.digestText(ctx, p, rules, truncated, i.now)
 		}
-		i.analysisText, err = i.digestText(ctx, p, i.now.AddDate(0, 0, -days))
 	}
 	if err != nil {
 		i.bot.Log.Warn("digest_failed", "error", err)
@@ -129,82 +136,70 @@ func (i *interaction) renderDigest(notice string) error {
 	return i.view(notice, "digest-result", []choice{button("⚙️ 简报设置", "digest"), button("🔥 市场机会", "screener")})
 }
 
-func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference, from time.Time) (string, error) {
-	rules, _, err := i.poolRules(ctx, p.Pool)
-	if err != nil {
-		return "", err
+func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference, rules []domain.Rule, truncated bool, at time.Time) (string, error) {
+	period := "24h"
+	if p.Cadence == "weekly" {
+		period = "7d"
 	}
-	text := fmt.Sprintf("📰 <b>FormaWatch · 市场简报</b>\n<i>商品池 %s · %d 个变体 · 统计自 %s</i>", esc(p.Pool), len(rules), from.UTC().Format(time.RFC3339))
-	for _, side := range []string{"sell", "buy"} {
-		rows, err := i.localScreen(ctx, rules, side, screenFilter{Sort: "score"}, i.now)
-		if err != nil {
-			return "", err
-		}
-		label := "🟢 买入机会"
-		if side == "buy" {
-			label = "🔵 出售机会"
-		}
-		var high, stale, unscored int
-		var lines []string
-		for _, r := range rows {
-			o := r.Score
-			if !o.Fresh || o.Price <= 0 {
-				stale++
-			}
-			if o.Score == nil || o.EffectiveWeight < 100 {
-				unscored++
-				continue
-			}
-			if *o.Score >= 70 && high < 3 {
-				lines = append(lines, fmt.Sprintf("• <b>%s</b> · <code>%d p/笔</code> · <b>%.0f/100</b> · %s", esc(r.Rule.Slug), o.Price, *o.Score, o.QuoteAt.UTC().Format("01-02 15:04Z")))
-				high++
-			}
-		}
-		if high == 0 {
-			lines = append(lines, "<i>暂无完整高分结果</i>")
-		}
-		lines = append(lines, fmt.Sprintf("<i>缺少新鲜报价 %d · 无完整评分 %d</i>", stale, unscored))
-		text += "\n\n<b>" + label + "</b>\n<blockquote>" + strings.Join(lines, "\n") + "</blockquote>"
-		if side == "sell" {
-			slices.SortFunc(rows, func(a, b screenRow) int { return screenCompare(a, b, "change") })
-			var changeLines []string
-			for _, row := range rows {
-				if row.Change != nil && len(changeLines) < 3 && row.Score.Fresh {
-					changeLines = append(changeLines, fmt.Sprintf("• <b>%s</b> · <code>%+.1f%%</code> · %s", esc(row.Rule.Slug), 100**row.Change, row.Score.QuoteAt.UTC().Format("01-02 15:04Z")))
-				}
-			}
-			if len(changeLines) > 0 {
-				text += "\n\n<b>⚡ 近期卖价变化（约 24h）</b>\n<blockquote>" + strings.Join(changeLines, "\n") + "</blockquote>"
-			}
-		}
+	window := statisticsPeriod(period)
+	from, to := window.bounds(at)
+	rows := i.marketSummaries(rules, window, at)
+	now := time.Now()
+	text := fmt.Sprintf("📰 <b>FormaWatch · 市场简报</b>\n<i>Warframe Market Statistics · %s · %s\n%s 至 %s（UTC）</i>\n%s",
+		esc(p.Pool), period, from.Format("01-02 15:04"), to.Format("01-02 15:04"), marketCoverage(rows, window, now))
+	if truncated {
+		text += " · 商品池读取上限 100。"
 	}
-	trades, err := i.bot.Store.Trades(ctx, i.key)
-	if err != nil {
-		return "", err
-	}
-	book, err := domain.RebuildLedger(trades, true)
-	if err != nil {
-		return "", err
-	}
-	var pnl, sales int64
-	unknown := 0
-	for _, r := range book.Sales {
-		if r.Trade.At.Before(from) {
+	var headlines, details []string
+	for _, group := range []struct{ sort, label string }{
+		{"rise", "📈 关单参考价上涨"}, {"fall", "📉 关单参考价下跌"}, {"volume", "📊 站内关单量"},
+	} {
+		ranked := marketRank(rows, window, now, group.sort)
+		if len(ranked) == 0 {
 			continue
 		}
-		sales += *r.Trade.Platinum
-		if r.PnL == nil {
-			unknown++
-		} else {
-			pnl += *r.PnL
+		top := ranked[0]
+		lead := fmt.Sprintf("关单量 <code>%d</code>", top.volume)
+		if group.sort != "volume" {
+			lead = fmt.Sprintf("<b>%+.1f%%</b>", 100**top.change)
 		}
+		headlines = append(headlines, "<b>"+group.label+"</b> · "+
+			telegram.Link(top.rule.Slug, itemURL(top.rule.Slug)+"/statistics")+" · "+lead)
+		lines := make([]string, 0, 3)
+		for _, row := range ranked[:min(3, len(ranked))] {
+			line := row.line(window)
+			if snapshot, ok := i.bot.Market.LastSnapshot(row.rule.Query()); ok &&
+				!snapshot.At.After(now) && now.Sub(snapshot.At) <= domain.QuoteFreshness {
+				buy, sell := row.rule.BestListings(snapshot.Orders)
+				var quotes []string
+				if buy.Count > 0 {
+					quotes = append(quotes, fmt.Sprintf("买 %d p", buy.Order.Platinum))
+				}
+				if sell.Count > 0 {
+					quotes = append(quotes, fmt.Sprintf("卖 %d p", sell.Order.Platinum))
+				}
+				if len(quotes) > 0 {
+					line += fmt.Sprintf("\n本机盘口 %s · %s UTC", strings.Join(quotes, " / "), snapshot.At.UTC().Format("01-02 15:04"))
+				}
+			}
+			lines = append(lines, line)
+		}
+		details = append(details, "<b>"+group.label+"</b>\n"+strings.Join(lines, "\n\n"))
+	}
+	if len(headlines) == 0 {
+		text += "\n\n<i>本期关单数据覆盖不足，暂无排行。</i>"
+	} else {
+		text += "\n\n" + strings.Join(headlines, "\n") + "\n\n" +
+			telegram.ExpandableQuote("<b>排行详情</b>\n"+strings.Join(details, "\n\n"))
 	}
 	health, err := i.bot.Store.Health(ctx)
 	if err != nil {
 		return "", err
 	}
-	text += fmt.Sprintf("\n\n<b>📒 账本与监控</b>\n<blockquote>实际出售 <code>%d p</code> · 已实现收益 <b>%+d p</b> · 未知成本出售 <code>%d</code> 笔\n监控运行中 <code>%d</code> · 暂停 <code>%d</code></blockquote>",
-		sales, pnl, unknown, health.Active, health.Paused)
+	text += fmt.Sprintf("\n\n<b>📡 监控</b> · 运行中 %d · 暂停 %d", health.Active, health.Paused)
+	if len(headlines) > 0 {
+		text += "\n<i>涨跌比较相邻等长窗口；关单量为站内汇总。</i>"
+	}
 	return fitMessage(text), nil
 }
 
@@ -221,27 +216,7 @@ func (b *Bot) DigestLoop(ctx context.Context) {
 			if !b.DigestAllowed(p.User) {
 				continue
 			}
-			period, from := digestPeriod(p, now)
-			if period == "" {
-				continue
-			}
-			key := storage.BotKey{Bot: b.Out.BotID(), User: p.User, Chat: p.User}
-			has, err := b.Store.DigestExists(ctx, key, period)
-			if err != nil {
-				b.Log.Warn("digest_check_failed", "error", err)
-				continue
-			}
-			if has {
-				continue
-			}
-			work, cancel := context.WithTimeout(ctx, 12*time.Second)
-			i := interaction{bot: b, key: key, now: now}
-			text, err := i.digestText(work, p, from)
-			if err == nil {
-				err = b.Store.QueueDigest(work, key, p, period, text, now)
-			}
-			cancel()
-			if err != nil && ctx.Err() == nil {
+			if err := b.prepareDigest(ctx, p, now); err != nil && ctx.Err() == nil {
 				b.Log.Warn("digest_generation_failed", "error", err)
 			}
 		}
@@ -251,6 +226,50 @@ func (b *Bot) DigestLoop(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// prepareDigest warms the selected pool ahead of delivery and lets a cold pool
+// make progress over successive budgeted ticks before sending partial results.
+func (b *Bot) prepareDigest(ctx context.Context, p storage.DigestPreference, now time.Time) error {
+	period, from := digestPeriod(p, now)
+	keyPeriod := period
+	if keyPeriod == "" {
+		keyPeriod, _ = digestPeriod(p, now.Add(30*time.Minute))
+	}
+	if keyPeriod == "" {
+		return nil
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: p.User, Chat: p.User}
+	has, err := b.Store.DigestExists(ctx, key, keyPeriod)
+	if err != nil || has {
+		return err
+	}
+	work, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	i := interaction{bot: b, key: key, now: now}
+	rules, truncated, err := i.poolRules(work, p.Pool)
+	if err != nil {
+		return err
+	}
+	i.refreshMarketPool(work, rules)
+	if period == "" {
+		return nil
+	}
+	days := 1
+	if p.Cadence == "weekly" {
+		days = 7
+	}
+	scheduled := from.AddDate(0, 0, days)
+	if now.Sub(scheduled) < 20*time.Minute && slices.ContainsFunc(rules, func(r domain.Rule) bool {
+		return b.Market.HistoryDue(r.Query())
+	}) {
+		return nil
+	}
+	body, err := i.digestText(work, p, rules, truncated, scheduled)
+	if err != nil {
+		return err
+	}
+	return b.Store.QueueDigest(work, key, p, period, body, now)
 }
 
 func (b *Bot) DigestAllowed(user int64) bool {

@@ -38,9 +38,9 @@ func (i *interaction) analysisMenu(ctx context.Context) error {
 	}
 	text := "📊 <b>市场分析</b> · <code>" + esc(r.Slug) + "</code>\n<blockquote>" + meta + "</blockquote>"
 	rows := [][]choice{
-		{button("📈 价格趋势", "analysis trend 7d"), button("📜 历史行情", "analysis history 7d")},
-		{button("📚 市场深度", "analysis depth"), button("🖼 价格图表", "analysis chart 7d")},
-		{button("📥 导出采样", "analysis export 7d"), button("🧪 策略回测", "replay-menu")},
+		{button("🌐 市场历史与趋势", "analysis market-history 90d"), button("🖼 市场价格图表", "analysis market-chart 30d")},
+		{button("📚 市场深度", "analysis depth"), button("📥 导出市场汇总", "analysis market-export 30d")},
+		{button("📜 本地历史行情", "analysis history 7d"), button("📥 导出采样", "analysis export 7d"), button("🧪 策略回测", "replay-menu")},
 		{button("🟢 买入机会", "analysis opportunity sell"), button("🔵 出售机会", "analysis opportunity buy")},
 	}
 	if !r.HasExtraVariant() && r.Status != "offline" && r.WatchMode() != domain.NewLow {
@@ -68,6 +68,10 @@ func (i *interaction) analysisPage(ctx context.Context, kind, period, notice str
 			return i.say("请选择 24h、7d、30d 或 90d。")
 		}
 	case "depth":
+	case "market-history", "market-chart", "market-export":
+		if statisticsPeriod(period).count == 0 {
+			return i.say("请选择 24h、48h、7d、30d 或 90d。")
+		}
 	case "opportunity":
 		if period != "buy" && period != "sell" {
 			return i.say("请选择买入或出售机会。")
@@ -115,6 +119,10 @@ func (i *interaction) loadAnalysis(ctx context.Context) {
 		return
 	}
 	r := i.analysisRule()
+	if strings.HasPrefix(i.analysisKind, "market-") {
+		i.loadMarketHistory(ctx, r)
+		return
+	}
 	if strings.HasPrefix(i.analysisKind, "replay") {
 		i.loadReplay(ctx)
 		return
@@ -342,6 +350,10 @@ func (i *interaction) sendAnalysisMedia(ctx context.Context) bool {
 		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🧪 <b>挂牌信号回放</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
 	case "replay-export":
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>挂牌信号回放 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
+	case "market-chart":
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 <b>市场价格图表</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.analysisPeriod)+" · Warframe Market Statistics", i.analysisMedia)
+	case "market-export":
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>市场汇总 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC · Warframe Market Statistics", i.analysisMedia)
 	case "chart":
 		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 "+caption+"\n<i>UTC 半小时末次有效挂牌价</i>", i.analysisMedia)
 	default:
@@ -373,6 +385,9 @@ func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
 		return i.renderLedgerExport(notice)
 	}
 	r := i.analysisRule()
+	if strings.HasPrefix(i.analysisKind, "market-") {
+		return i.renderMarketHistory(r, notice)
+	}
 	if i.analysisKind == "depth" {
 		r.Mode, r.Source = domain.Threshold, "all"
 	}
@@ -396,6 +411,10 @@ func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
 			periods = append(periods, button(markSelected(i.analysisPeriod == p, p), "analysis "+i.analysisKind+" "+p))
 		}
 		rows = append(rows, periods)
+	}
+	if i.analysisKind == "history" || i.analysisKind == "trend" || i.analysisKind == "chart" {
+		rows = append(rows, []choice{button("📜 本地历史", "analysis history "+i.analysisPeriod),
+			button("📈 本地走势", "analysis trend "+i.analysisPeriod), button("🖼 本地图表", "analysis chart "+i.analysisPeriod)})
 	}
 	if !i.exportNext.IsZero() {
 		rows = append(rows, []choice{button("📥 导出更早的样本", fmt.Sprintf("analysis-export-older %s %d %d",

@@ -12,6 +12,7 @@ Usage:
   sudo bash deploy/install.sh {upgrade|preflight} --archive FILE --checksums FILE [--health-timeout SECONDS] [--keep-backups COUNT]
   sudo bash deploy/install.sh recover [--health-timeout SECONDS]
   sudo bash deploy/install.sh rollback --yes [--health-timeout SECONDS]
+  sudo bash deploy/install.sh uninstall --yes [--database FILE]
 USAGE
 }
 
@@ -28,6 +29,7 @@ guard="$guard_dir/90-formawatch-upgrade-guard.conf"
 guard_contents=$'[Unit]\n'"ConditionPathExists=!$marker"
 sysusers=/etc/sysusers.d/formawatch.conf
 backups=/var/backups/formawatch
+state_dir=/var/lib/formawatch
 active="$backups/active"
 latest="$backups/latest"
 backup_status="$conf_dir/.backup-status"
@@ -203,11 +205,137 @@ lock_writer() {
     if ! exists "$db.lock"; then
         run_service bash -c 'set -o noclobber; umask 077; : > "$1"' bash "$db.lock"
     fi
+    acquire_writer_lock
+}
+
+acquire_writer_lock() {
     safe_file "$db.lock" "$service_uid" 0077
     exec 8<"$db.lock"
     flock -n 8 || fail "Another writer holds $db.lock"
     [[ "$db.lock" -ef /proc/self/fd/8 && ! -L $db.lock ]] ||
         fail 'The database writer lock path changed while acquiring it.'
+}
+
+uninstall() {
+    local account= group= uid= gid= home= shell= group_id= members= discovered= path= db_dir= load= mounts= mount=
+    local -a dirs=() files=()
+    for path in findmnt pgrep userdel groupdel; do
+        command -v "$path" >/dev/null || fail "Required tool missing: $path"
+    done
+    if account=$(getent passwd formawatch); then
+        grep -Fxq -- "$account" /etc/passwd || fail 'The FormaWatch account is not local.'
+        IFS=: read -r _ _ uid gid _ home shell <<< "$account"
+        [[ $uid =~ ^[1-9][0-9]*$ && $home == "$state_dir" && $shell == */nologin ]] ||
+            fail 'The FormaWatch account does not match the dedicated system user.'
+    fi
+    if group=$(getent group formawatch); then
+        grep -Fxq -- "$group" /etc/group || fail 'The FormaWatch group is not local.'
+        IFS=: read -r _ _ group_id members <<< "$group"
+        [[ $group_id =~ ^[1-9][0-9]*$ && ( -z $gid || $gid == "$group_id" ) &&
+           ( -z $members || $members == formawatch ) ]] ||
+            fail 'The FormaWatch group does not match the dedicated system group.'
+        getent passwd | awk -F: -v gid="$group_id" '$4 == gid && $1 != "formawatch" { shared = 1 } END { exit shared }' ||
+            fail 'Other users have the FormaWatch group as their primary group.'
+    elif [[ -n $account ]]; then
+        fail 'The dedicated FormaWatch group is missing.'
+    fi
+    service_uid=${uid:-0}
+
+    for path in "$conf_dir" "$state_dir" "$backups" "$guard_dir"; do
+        if ! exists "$path"; then continue; fi
+        if [[ $path == "$state_dir" ]]; then safe_dir "$path" "$service_uid"; else safe_dir "$path"; fi
+        dirs+=("$path")
+    done
+    for path in "$bin" "$unit_file" "$sysusers"; do
+        if ! exists "$path"; then continue; fi
+        safe_dir "${path%/*}"
+        safe_file "$path" 0 0022
+    done
+    for path in "$bin".???????? "$unit_file".???????? "$sysusers".????????; do
+        if ! exists "$path"; then continue; fi
+        [[ ${path##*.} =~ ^[[:alnum:]]{8}$ ]] || continue
+        safe_dir "${path%/*}"
+        safe_file "$path" 0 0022
+        files+=("$path")
+    done
+    for path in "${bin%/*}"/.formawatch-{install,package}.????????; do
+        if ! exists "$path"; then continue; fi
+        [[ ${path##*.} =~ ^[[:alnum:]]{8}$ ]] || continue
+        safe_dir "$path"
+        dirs+=("$path")
+    done
+    mounts=$(findmnt --kernel --raw --noheadings --output TARGET)
+    for path in "${dirs[@]}"; do
+        while IFS= read -r mount; do
+            [[ $mount != "$path" && $mount != "$path/"* ]] ||
+                fail "Unmount $mount before removing $path."
+        done <<< "$mounts"
+    done
+
+    if exists "$conf"; then
+        safe_file "$conf" 0 0022
+        if exists "$bin"; then
+            if ! discovered=$("$bin" validate --config "$conf" --database-path 2>/dev/null); then
+                # Older installed binaries can still identify a healthy database.
+                if [[ -n $account && -f $credentials/telegram_token && -f $credentials/telegram_chat_id ]]; then
+                    discovered=$({ credential_check && diagnose_preflight "$bin"; } >/dev/null 2>&1 &&
+                        printf '%s\n' "$db") || discovered=
+                else
+                    discovered=
+                fi
+            fi
+        fi
+        [[ -n $discovered || -n $uninstall_db ]] ||
+            fail 'Cannot determine database.path. Pass --database with the exact configured database file.'
+    elif [[ -z $uninstall_db ]] && { exists "$bin" || exists "$unit_file"; }; then
+        fail 'The configuration is missing. Pass --database with the exact database file.'
+    fi
+    [[ -z $discovered || -z $uninstall_db || $uninstall_db == "$discovered" ]] ||
+        fail '--database differs from the configured database.path.'
+    db=${discovered:-${uninstall_db:-$state_dir/formawatch.db}}
+    [[ $db == /* && $db != *[[:cntrl:]]* && $(realpath -m -- "$db") == "$db" && $db != / ]] ||
+        fail 'The database path must be a canonical absolute path without symlinks.'
+    db_dir=$(dirname -- "$db")
+    if exists "$db_dir"; then
+        safe_dir "$db_dir" "$service_uid"
+        for path in "$db" "$db-wal" "$db-shm" "$db-journal" "$db.lock" "$db.runtime.json" "$db".restore.????????; do
+            if ! exists "$path"; then continue; fi
+            if [[ $path == "$db".restore.* && ! ${path##*.} =~ ^[[:alnum:]]{8}$ ]]; then continue; fi
+            [[ -n $account ]] || fail "Cannot verify database file ownership without the FormaWatch account: $path"
+            safe_file "$path" "$service_uid" 0077
+            if findmnt --mountpoint "$path" --noheadings >/dev/null; then
+                fail "Unmount $path before deleting the database files."
+            fi
+            files+=("$path")
+        done
+    fi
+
+    load=$(property LoadState)
+    if [[ $load != not-found ]]; then
+        check_service_identity
+        stop_service
+    fi
+    if [[ -n $uid ]]; then
+        if pgrep -u "$uid" >/dev/null; then
+            fail 'Processes still run as formawatch. Stop them before uninstalling.'
+        else
+            [[ $? == 1 ]] || fail 'Unable to check for remaining FormaWatch processes.'
+        fi
+    fi
+    if exists "$db.lock"; then acquire_writer_lock; fi
+    if [[ $load != not-found ]]; then systemctl disable "$unit"; fi
+
+    printf 'Removing the FormaWatch systemd installation and database %s.\n' "$db"
+    rm -f -- "${files[@]}"
+    rm -f -- "$bin" "$unit_file" "$sysusers"
+    rm -rf --one-file-system -- "${dirs[@]}"
+    systemctl daemon-reload
+    if [[ -n $account ]]; then userdel formawatch; fi
+    if [[ -n $group ]] && getent group formawatch >/dev/null; then groupdel formawatch; fi
+    # No installation work may follow unlinking the lock. Wait-free contenders
+    # also verify that their locked file is still the current inode.
+    rm -f -- "$lock"
+    printf 'FormaWatch uninstalled.\n'
 }
 
 unlock_writer() { exec 8>&-; }
@@ -285,20 +413,25 @@ diagnose() {
     check_database_path
 }
 
+check_service_identity() {
+    local exec_line
+    [[ $(property FragmentPath) == "$unit_file" && $(property User) == formawatch && $(property Group) == formawatch ]] ||
+        fail 'Unexpected systemd unit path or service identity; review the deployment.'
+    exec_line=$(property ExecStart)
+    [[ $exec_line == *"argv[]=$bin run --config $conf ;"* ||
+       $exec_line == *"argv[]=$bin run --config $conf --maintenance-marker $marker ;"* ]] ||
+        fail 'Unexpected service launch paths; review the ExecStart override.'
+}
+
 check_installation() {
-    local db_writer exec_line loadcred token_source chat_source
+    local db_writer loadcred token_source chat_source
     credential_check
     safe_file "$bin" 0 0022
     safe_dir "${unit_file%/*}"
     safe_file "$unit_file" 0 0022
     safe_dir "${sysusers%/*}"
     check_optional "$sysusers" 0 0022
-    [[ $(property FragmentPath) == "$unit_file" && $(property User) == formawatch && $(property Group) == formawatch ]] ||
-        fail 'Unexpected systemd unit path or service identity; review the deployment before upgrading.'
-    exec_line=$(property ExecStart)
-    [[ $exec_line == *"argv[]=$bin run --config $conf ;"* ||
-       $exec_line == *"argv[]=$bin run --config $conf --maintenance-marker $marker ;"* ]] ||
-        fail 'Unexpected service launch paths; review the ExecStart override before upgrading.'
+    check_service_identity
     loadcred=$(busctl --system get-property org.freedesktop.systemd1 \
         /org/freedesktop/systemd1/unit/formawatch_2eservice org.freedesktop.systemd1.Service LoadCredential)
     token_source="\"telegram_token\" \"$credentials/telegram_token\""
@@ -759,6 +892,30 @@ ensure_credential() (
 )
 
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+uninstall_db=
+case ${1:-} in
+    upgrade|preflight|rollback|recover) action=$1; shift ;;
+    --archive|--checksums) action=upgrade ;;
+    install) action=install; shift ;;
+    uninstall)
+        action=uninstall; shift
+        confirmed=
+        while (( $# )); do
+            case $1 in
+                --help|-h) usage; exit 0 ;;
+                --yes) confirmed=yes; shift ;;
+                --database)
+                    (( $# >= 2 )) && [[ $2 == /* && -z $uninstall_db ]] ||
+                        fail 'Provide one absolute database file after --database.'
+                    uninstall_db=$2; shift 2 ;;
+                *) usage >&2; exit 2 ;;
+            esac
+        done
+        [[ $confirmed == yes ]] ||
+            fail 'Uninstall permanently deletes FormaWatch configuration, credentials, database and local backups. Repeat uninstall --yes to confirm.'
+        ;;
+    *) action=install ;;
+esac
 (( EUID == 0 )) || fail 'Run this installer as root.'
 [[ $(uname -s) == Linux ]] || fail 'FormaWatch systemd deployment requires Linux.'
 case $(uname -m) in x86_64) arch=amd64; machine=3e00 ;; aarch64) arch=arm64; machine=b700 ;; *) fail 'Unsupported CPU architecture.' ;; esac
@@ -769,6 +926,7 @@ safe_dir /run
 check_optional "$lock" 0 0022
 exec 9>"$lock"
 flock -n 9 || fail 'Another FormaWatch installer is running.'
+[[ "$lock" -ef /proc/self/fd/9 && ! -L $lock ]] || fail 'The installer lock path changed; retry.'
 systemctl show --property=Version --value >/dev/null || fail 'A running system systemd manager is required.'
 if exists "${bin%/*}"; then safe_dir "${bin%/*}"; fi
 if exists "$backups"; then safe_dir "$backups"; [[ $(stat -c %a "$backups") == 700 ]] || fail "$backups must be mode 0700."; fi
@@ -777,12 +935,6 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-case ${1:-} in
-    upgrade|preflight|rollback|recover) action=$1; shift ;;
-    --archive|--checksums) action=upgrade ;;
-    install) action=install; shift ;;
-    *) action=install ;;
-esac
 if exists "$active"; then
     [[ $action == recover ]] || fail "An unfinished operation exists at $active. Run sudo bash deploy/install.sh recover."
 elif [[ $action == recover ]]; then
@@ -792,6 +944,7 @@ elif [[ $action == recover ]]; then
 elif exists "$marker" || exists "$guard"; then
     fail "Maintenance marker or guard exists without an upgrade transaction. Run recover for diagnostics."
 fi
+if [[ $action == uninstall ]]; then uninstall; exit 0; fi
 
 archive= checksums= confirm=
 if [[ $action == install ]]; then

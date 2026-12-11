@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.5 · Market Statistics, Telegram UX & Clean Uninstall
+
+- 市场历史、趋势图、市场汇总 CSV、市场简报与「市场涨跌与活跃度」筛选接入 Warframe Market Statistics（进程内按需缓存、空闲预算分批刷新，旧版 `/v1/` 接口故障与 v2 订单接口隔离）；机会页新增独立的近 7 天站内关单参考价。
+- Telegram 预警、报价、监控详情、机会评分与市场简报优先显示关键数据，完整明细收纳至可展开引用块（解析失败自动纯文本回退并保留按钮）。报价页支持直接复制新鲜最优买卖单，订单页改为两列紧凑复制按钮，主菜单直接提供「市场机会」与「市场简报」，复制、完成与删除确认使用原生按钮样式。
+- 预警和规则详情统一使用「完成监控」，移除交易录入、更正、撤销、持仓估值及筛选中的持仓池。旧记录继续保留在 Schema 7 SQLite，可通过 Telegram 直接输入 `/trade` 只读查阅和导出 CSV（已从快捷命令菜单移除）。使用原持仓池的简报须重新选池后才会发送。
+- 新增 `deploy/install.sh uninstall --yes [--database FILE]` 彻底清除本机 systemd 部署和安装器备份，并新增 `formawatch validate --database-path` 输出配置数据库路径。Schema 保持 7。
+
 ## v0.7.0 · Performance, Scalability & Observability
 
 - 滚动回放使用精确 Type 7 分位数和增量最低价，并复用相同窗口的统计。冻结的 v0.6.0 参考实现验证了信号、基准、抑制和后续挂牌统计。

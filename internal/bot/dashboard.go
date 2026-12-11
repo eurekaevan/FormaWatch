@@ -59,7 +59,7 @@ func (i *interaction) menu(ctx context.Context) error {
 		esc(i.bot.Version), summary)
 	return i.view(text, "menu",
 		[]choice{button("🔍 搜索商品", "cmd search"), button("📋 我的监控", "cmd list")},
-		[]choice{button("📒 我的交易", "cmd trade"), button("🔥 市场机会", "screener")},
+		[]choice{button("🔥 市场机会", "screener"), button("📰 市场简报", "digest")},
 		[]choice{button("⭐ 收藏商品", "collection favorite 0"), button("🔔 最近预警", "alerts all 7d 0")},
 		[]choice{button("⚙️ 偏好设置", "cmd settings"), button("🩺 系统状态", "cmd status")})
 }
@@ -168,16 +168,16 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 	return i.view(text, "watchlist", rows...)
 }
 
-func (i *interaction) complete(ctx context.Context, r domain.Rule, price *int) error {
+func (i *interaction) complete(ctx context.Context, r domain.Rule) error {
 	if r.Lifecycle() == "completed" {
 		return i.detail(ctx, r)
 	}
 	if r.ID == "" || r.Revision == 0 || r.Removed {
 		return i.say("该监控已经变更。")
 	}
-	i.change = &storage.RuleChange{Rule: r, Complete: true, TradePrice: price}
+	i.change = &storage.RuleChange{Rule: r, Complete: true}
 	done := r
-	done.Enabled, done.CompletedAt, done.TradePrice, done.Revision = false, i.now, price, r.Revision+1
+	done.Enabled, done.CompletedAt, done.TradePrice, done.Revision = false, i.now, nil, r.Revision+1
 	return i.detail(ctx, done)
 }
 

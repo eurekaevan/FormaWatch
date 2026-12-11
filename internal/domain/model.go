@@ -247,24 +247,29 @@ func Notification(item Item, r Rule, o Order, collected time.Time) string {
 	if quantity := max(o.PerTrade, 1); quantity > 1 {
 		perTrade = fmt.Sprintf("（每笔 %d 件）", quantity)
 	}
-	meta := fmt.Sprintf("👤 <b>玩家</b>：%s（%s）\n📦 <b>库存</b>：%d%s", player, status, o.Quantity, perTrade)
+	listing := fmt.Sprintf("👤 <b>玩家</b>：%s（%s） · 📦 <b>库存</b>：%d%s", player, status, o.Quantity, perTrade)
+	meta := "挂牌详情"
 	if o.Rank != nil {
 		meta += fmt.Sprintf("\n⭐ <b>Mod Rank</b>：%d", *o.Rank)
 	}
 	meta += "\n🕒 <b>采集时间</b>：" + collected.UTC().Format(time.RFC3339)
 	delta := o.Platinum - r.Target
 	percent := 100 * float64(delta) / math.Max(1, float64(r.Target))
-	whisperName := item.EnglishName
-	if whisperName == "" {
-		whisperName = item.Name
+	return fmt.Sprintf("🔔 <b>%s · %s达标</b>\n💰 <b>挂牌价：%d p</b> / 笔（目标 <code>%d p</code> · <b>%+d p / %+.1f%%</b>）\n%s",
+		name, side, o.Platinum, r.Target, delta, percent, listing) + notificationFooter(meta, item, item.Slug, o)
+}
+
+func notificationFooter(details string, item Item, slug string, order Order) string {
+	result := "\n\n<blockquote expandable>" + details + "</blockquote>\n\n🔗 <a href=\"https://warframe.market/items/" +
+		escapeHTML(slug) + "\">Warframe Market</a>"
+	name := item.EnglishName
+	if name == "" {
+		name = item.Name
 	}
-	whisper := TradeCommand(whisperName, o)
-	if whisper != "" {
-		whisper = "\n<code>" + escapeHTML(whisper) + "</code>"
+	if command := TradeCommand(name, order); command != "" {
+		result += "\n<code>" + escapeHTML(command) + "</code>"
 	}
-	link := "https://warframe.market/items/" + escapeHTML(item.Slug)
-	return fmt.Sprintf("🔔 <b>%s · %s达标</b>\n💰 <b>挂牌价：%d p</b> / 笔（目标 <code>%d p</code> · <b>%+d p / %+.1f%%</b>）\n\n<blockquote>%s</blockquote>\n\n🔗 <a href=\"%s\">Warframe Market</a>%s",
-		name, side, o.Platinum, r.Target, delta, percent, meta, link, whisper)
+	return result
 }
 
 func singleLine(s string, limit int) string {

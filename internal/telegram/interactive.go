@@ -12,11 +12,19 @@ import (
 )
 
 type Keyboard [][]Button
+
+const (
+	Primary = "primary"
+	Success = "success"
+	Danger  = "danger"
+)
+
 type Button struct {
-	Text string    `json:"text"`
-	Data string    `json:"callback_data,omitempty"`
-	URL  string    `json:"url,omitempty"`
-	Copy *CopyText `json:"copy_text,omitempty"`
+	Text  string    `json:"text"`
+	Style string    `json:"style,omitempty"`
+	Data  string    `json:"callback_data,omitempty"`
+	URL   string    `json:"url,omitempty"`
+	Copy  *CopyText `json:"copy_text,omitempty"`
 }
 type CopyText struct {
 	Text string `json:"text"`
@@ -120,7 +128,7 @@ func (c *Client) send(ctx context.Context, chat, text string, keys Keyboard) (in
 	}
 	err := c.call(ctx, "sendMessage", payload, &result)
 	if errors.Is(err, errParseEntities) {
-		delete(payload, "parse_mode")
+		usePlainRetry(payload, text)
 		err = c.call(ctx, "sendMessage", payload, &result)
 	}
 	if err == nil && result.ID <= 0 {
@@ -135,10 +143,19 @@ func (c *Client) EditText(ctx context.Context, chat, id int64, text string, keys
 	var result any
 	err := c.call(ctx, "editMessageText", payload, &result)
 	if errors.Is(err, errParseEntities) {
-		delete(payload, "parse_mode")
+		usePlainRetry(payload, text)
 		err = c.call(ctx, "editMessageText", payload, &result)
 	}
 	return err
+}
+
+func usePlainRetry(payload map[string]any, text string) {
+	delete(payload, "parse_mode")
+	// Older formatted notices can contain literal angle-bracket nicknames.
+	// Only flatten messages built by the new expandable-card format.
+	if strings.Contains(text, "<blockquote expandable>") {
+		payload["text"] = StripHTML(text)
+	}
 }
 func (c *Client) EditMarkup(ctx context.Context, chat, id int64, keys Keyboard) error {
 	var result any

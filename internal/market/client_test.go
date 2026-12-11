@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/time/rate"
+
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
@@ -53,6 +55,126 @@ func TestMarketContracts(t *testing.T) {
 		if err != nil || version != "0.25.0" || len(orders) != 1 || orders[0].Rank == nil || *orders[0].Rank != 0 || orders[0].UpdatedAt.IsZero() {
 			t.Fatalf("orders=%+v version=%s err=%v", orders, version, err)
 		}
+	}
+}
+
+func TestMarketHistoryCacheByMarketAndProtocol(t *testing.T) {
+	var calls atomic.Int32
+	client := newTestClient(testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Path != "/v1/items/rolling_guard/statistics" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected statistics URL: %s", r.URL)
+		}
+		switch r.Header.Get("Platform") + ":" + r.Header.Get("Crossplay") {
+		case "pc:true":
+			_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[{"datetime":"2026-12-11T02:00:00Z","mod_rank":0,"min_price":10,"max_price":11,"median":10.5,"volume":2}],"90days":[]},"statistics_live":{"48hours":[],"90days":[
+			{"datetime":"2026-12-10T00:00:00Z","order_type":"sell","amber_stars":0,"cyan_stars":0,"min_price":5,"max_price":7,"median":6,"volume":5},
+			{"datetime":"2026-12-10T00:00:00Z","order_type":"sell","amber_stars":2,"cyan_stars":2,"min_price":6,"max_price":10,"median":9,"volume":675},
+			{"datetime":"2026-12-10T00:00:00Z","order_type":"buy","subtype":"intact","min_price":4,"max_price":4,"median":4,"volume":2},
+			{"datetime":"2026-12-10T00:00:00Z","order_type":"buy","subtype":"radiant","min_price":10,"max_price":12,"median":11,"volume":2}
+		]}}}`)
+		case "switch:false":
+			_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[],"90days":[]},"statistics_live":{"48hours":[],"90days":[]}}}`)
+		case "pc:false":
+			_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[],"90days":[]}}}`)
+		default:
+			t.Errorf("unexpected headers: %v", r.Header)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}), 0, 1000)
+	q := domain.Query{Slug: "rolling_guard", Platform: "pc", Crossplay: true}
+	first, err := client.History(t.Context(), q)
+	if err != nil || len(first.Closed["48hours"]) != 1 || first.Closed["48hours"][0].Median != 10.5 ||
+		first.Closed["48hours"][0].Rank == nil || *first.Closed["48hours"][0].Rank != 0 {
+		t.Fatalf("history=%+v err=%v", first, err)
+	}
+	variants := make(map[HistoryVariant]float64)
+	for _, row := range first.Live["90days"] {
+		variants[row.Variant()] = row.Median
+	}
+	if len(variants) != 4 || variants[HistoryVariant{Rank: -1, AmberStars: 0, CyanStars: 0}] != 6 ||
+		variants[HistoryVariant{Rank: -1, AmberStars: 2, CyanStars: 2}] != 9 ||
+		variants[HistoryVariant{Rank: -1, AmberStars: -1, CyanStars: -1, Subtype: "radiant"}] != 11 {
+		t.Fatalf("history collapsed distinct variants: %+v", variants)
+	}
+	q.Rank, q.Language, q.Source = 10, "zh-hans", "top"
+	cached, err := client.History(t.Context(), q)
+	if err != nil || !cached.FetchedAt.Equal(first.FetchedAt) || calls.Load() != 1 {
+		t.Fatalf("history cache: calls=%d err=%v", calls.Load(), err)
+	}
+	q.Crossplay = false
+	for range 2 {
+		_, err := client.History(t.Context(), q)
+		assertKind(t, err, httpx.Protocol)
+	}
+	q.Platform = "switch"
+	for range 2 {
+		empty, err := client.History(t.Context(), q)
+		if err != nil || empty.Closed["48hours"] == nil || len(empty.Closed["48hours"]) != 0 {
+			t.Fatalf("empty=%+v err=%v", empty, err)
+		}
+	}
+	if calls.Load() != 4 {
+		t.Fatalf("requests=%d, want four", calls.Load())
+	}
+}
+
+func TestMarketHistoryUsesOrderRequestBudget(t *testing.T) {
+	var historyCalls atomic.Int32
+	client := newTestClient(testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/orders/item/rolling_guard":
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[],"error":null}`)
+		case "/v1/items/rolling_guard/statistics":
+			historyCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}), 0, 1000)
+	q := domain.Query{Slug: "rolling_guard"}
+	_, err := client.History(t.Context(), q)
+	assertKind(t, err, httpx.Forbidden)
+	if _, _, err := client.Orders(t.Context(), q); err != nil {
+		t.Fatalf("legacy endpoint failure disrupted v2 orders: %v", err)
+	}
+	client.limiter.SetLimit(0)
+	// Consume any token that accumulated before freezing the limiter.
+	client.limiter.Allow()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := client.History(ctx, q); !errors.Is(err, errLimiterDeadline) || historyCalls.Load() != 1 {
+		t.Fatalf("history bypassed shared request budget: calls=%d err=%v", historyCalls.Load(), err)
+	}
+}
+
+func TestMarketHistoryBulkBackoffRetainsLastSuccess(t *testing.T) {
+	var fail atomic.Bool
+	client := newTestClient(testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		if fail.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[],"90days":[]},"statistics_live":{"48hours":[],"90days":[]}}}`)
+	}), 0, 1000)
+	q := domain.Query{Slug: "rolling_guard", Platform: "pc"}
+	if _, err := client.History(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * HistoryFreshness)
+	key := HistoryQuery(q)
+	client.historyMu.Lock()
+	entry := client.history[key]
+	entry.value.FetchedAt = old
+	client.history[key] = entry
+	client.historyMu.Unlock()
+	fail.Store(true)
+	// Leave a full REST token so this test exercises a request failure.
+	client.limiter.SetBurst(2)
+	client.limiter.SetLimit(rate.Inf)
+	assertKind(t, client.RefreshHistory(t.Context(), q), httpx.Server)
+	if value, ok := client.LastHistory(q); !ok || !value.FetchedAt.Equal(old) || client.HistoryDue(q) {
+		t.Fatalf("lost cached data or skipped error backoff: %+v", value)
 	}
 }
 

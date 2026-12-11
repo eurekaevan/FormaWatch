@@ -43,12 +43,12 @@ func (i *interaction) screenerMenu(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	rows := [][]choice{{button("📡 活跃监控", "screen-pool active"), button("⭐ 收藏", "screen-pool favorite"), button("📒 持仓", "screen-pool holdings"), button("👁 最近访问", "screen-pool visit")}}
+	rows := [][]choice{{button("📡 活跃监控", "screen-pool active"), button("⭐ 收藏", "screen-pool favorite"), button("👁 最近访问", "screen-pool visit")}}
 	for _, p := range pools {
 		rows = append(rows, []choice{button("🗂 "+p.Entry, "screen-pool custom/"+p.Entry)})
 	}
 	rows = append(rows, []choice{button("➕ 新建商品池", "screen-create"), button("📰 市场简报", "digest"), button("🏠 主菜单", "cmd start")})
-	return i.view("🔥 <b>市场机会 · 选择商品池</b>\n<i>默认读取本地行情和历史，不消耗额外 API 额度。</i>", "screener", rows...)
+	return i.view("🔥 <b>市场机会 · 选择商品池</b>\n<i>可查看市场涨跌与活跃度，或筛选当前挂牌机会。</i>", "screener", rows...)
 }
 
 func (i *interaction) screenOptions() error {
@@ -67,6 +67,7 @@ func (i *interaction) screenOptions() error {
 	}
 	label := fmt.Sprintf("🔥 <b>市场机会</b> · <code>%s</code>\n<blockquote>%s</blockquote>", esc(i.session.ScreenPool), meta)
 	rows := [][]choice{
+		{button("🌐 市场涨跌与活跃度", "screen-market volume")},
 		{button(markSelected(i.session.ScreenSide != "buy", "🟢 买入方向"), "screen-side sell"),
 			button(markSelected(i.session.ScreenSide == "buy", "🔵 出售方向"), "screen-side buy"),
 			button("🎛 筛选与排序", "screen-edit")},
@@ -88,14 +89,17 @@ func screenSortLabel(sort string) string {
 }
 
 func (i *interaction) screenAction(ctx context.Context, kind, arg string) error {
+	if kind == "screen-pool" && arg == "holdings" ||
+		kind != "screen-pool" && i.session.ScreenPool == "holdings" {
+		i.session.ScreenPool = ""
+		return i.screenerMenu(ctx)
+	}
 	switch kind {
 	case "screener":
 		return i.screenerMenu(ctx)
 	case "screen-pool":
 		i.session.ScreenPool, i.session.ScreenSide, i.session.ScreenFilter = arg, "sell", screenFilter{Sort: "score"}
-		if arg == "holdings" {
-			i.session.ScreenSide = "buy"
-		}
+		i.session.ScreenMarket = ""
 	case "screen-options":
 	case "screen-side":
 		i.session.ScreenSide = arg
@@ -198,7 +202,16 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 		i.session.ItemFilters = nil
 		i.session.RuleReturn = ""
 		return i.quoteItem(ctx, false)
-	case "screen-run", "screen-refresh":
+	case "screen-run", "screen-refresh", "screen-market":
+		i.session.ScreenMarket = ""
+		if kind == "screen-market" {
+			switch arg {
+			case "volume", "rise", "fall":
+				i.session.ScreenMarket = arg
+			default:
+				return i.say("请选择关单量、上涨或下跌。")
+			}
+		}
 		i.analysisKind = kind
 		if i.bot.quotes == nil {
 			i.loadAnalysis(ctx)
@@ -207,6 +220,9 @@ func (i *interaction) screenAction(ctx context.Context, kind, arg string) error 
 		notice := "正在筛选本地行情…"
 		if kind == "screen-refresh" {
 			notice = "正在尝试刷新最多 10 个过期查询；正常监控优先。"
+		}
+		if kind == "screen-market" {
+			notice = "正在汇总 Warframe Market Statistics…"
 		}
 		return i.renderScreener(notice)
 	case "screen-page":
@@ -328,28 +344,6 @@ func (i *interaction) poolRules(ctx context.Context, pool string) ([]domain.Rule
 		for _, r := range all {
 			if r.Enabled {
 				rules = append(rules, r)
-			}
-		}
-	case "holdings":
-		trades, err := i.bot.Store.Trades(ctx, i.key)
-		if err != nil {
-			return nil, false, err
-		}
-		book, err := domain.RebuildLedger(trades, false)
-		if err != nil {
-			return nil, false, err
-		}
-		p, err := i.preferences(ctx)
-		if err != nil {
-			return nil, false, err
-		}
-		r, err := i.defaults(p, true)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, pos := range book.Positions {
-			if pos.Quantity > 0 {
-				rules = append(rules, positionRule(r, pos.Item))
 			}
 		}
 	default:
@@ -512,6 +506,23 @@ func (i *interaction) loadScreener(ctx context.Context) {
 		i.session.ScreenSummary = "读取商品池失败。"
 		return
 	}
+	if i.analysisKind == "screen-market" {
+		i.refreshMarketPool(ctx, rules)
+		now := time.Now()
+		window := statisticsPeriod("7d")
+		rows := i.marketSummaries(rules, window, now)
+		ranked := marketRank(rows, window, now, i.session.ScreenMarket)
+		label := map[string]string{"volume": "站内关单量", "rise": "参考价上涨", "fall": "参考价下跌"}[i.session.ScreenMarket]
+		i.session.ScreenSummary = fmt.Sprintf("近 7 天 · %s · 匹配 %d\n%s", label, len(ranked), marketCoverage(rows, window, now))
+		if truncated {
+			i.session.ScreenSummary += " · 商品池读取上限 100。"
+		}
+		for _, row := range ranked {
+			i.session.ScreenResults = append(i.session.ScreenResults, row.rule)
+			i.session.ScreenLines = append(i.session.ScreenLines, row.line(window))
+		}
+		return
+	}
 	var refreshed, skipped, failed int
 	refreshSummary := ""
 	if i.analysisKind == "screen-refresh" {
@@ -609,6 +620,9 @@ func (i *interaction) loadScreener(ctx context.Context) {
 
 func (i *interaction) renderScreener(notice string) error {
 	text := "🔥 <b>市场机会</b> · <code>" + esc(i.session.ScreenPool) + "</code>"
+	if i.session.ScreenMarket != "" {
+		text += "\n<i>Warframe Market Statistics</i>"
+	}
 	if notice != "" {
 		return i.view(text+"\n\n⏳ <i>"+esc(notice)+"</i>", "screen-results", []choice{button("✖ 取消", "screen-cancel"), button("⬅ 返回筛选", "screen-options")})
 	}
@@ -622,8 +636,9 @@ func (i *interaction) renderScreener(notice string) error {
 	for n := start; n < end; n++ {
 		rows = append(rows, []choice{button(i.session.ScreenResults[n].Slug, "screen-open "+strconv.Itoa(n))})
 	}
-	if i.session.ScreenPool == "holdings" {
-		rows = append(rows, []choice{button("📒 返回持仓估值", "ledger")})
+	if mode := i.session.ScreenMarket; mode != "" {
+		rows = append(rows, []choice{button(markSelected(mode == "volume", "关单量"), "screen-market volume"),
+			button(markSelected(mode == "rise", "上涨"), "screen-market rise"), button(markSelected(mode == "fall", "下跌"), "screen-market fall")})
 	}
 	rows = append(rows, pager(i.session.ScreenPage, last, "screen-page "), []choice{button("🎛 返回筛选", "screen-options"), button("⬅ 返回商品池", "screener")})
 	return i.view(text, "screen-results", rows...)

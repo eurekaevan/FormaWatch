@@ -20,8 +20,6 @@ type BotAction struct {
 	Session, Preference, Reply, Conflict, LimitReply []byte
 	SaveSession                                      bool
 	Rule                                             *RuleChange
-	Trade                                            *TradeChange
-	ResolveTrade                                     func(error) ([]byte, []byte, error)
 	Expires                                          time.Time
 	Generation                                       string
 	Collections                                      []CollectionChange
@@ -82,33 +80,6 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 			if err := saveDigestPreference(ctx, tx, key, *action.Digest, now); err != nil {
 				return err
 			}
-		}
-		if action.Trade != nil {
-			if _, err := tx.ExecContext(ctx, `SAVEPOINT telegram_trade`); err != nil {
-				return err
-			}
-			complete, tradeErr := saveTrade(ctx, tx, key, *action.Trade, now)
-			if tradeErr != nil {
-				conflict := errors.Is(tradeErr, domain.ErrTradeStock) || errors.Is(tradeErr, domain.ErrTradeChanged) ||
-					errors.Is(tradeErr, domain.ErrTradeInvalid) || errors.Is(tradeErr, ErrRuleChanged)
-				if action.ResolveTrade == nil || !conflict {
-					return tradeErr
-				}
-				if _, err := tx.ExecContext(ctx, `ROLLBACK TO telegram_trade`); err != nil {
-					return err
-				}
-				action.Session, action.Reply, err = action.ResolveTrade(tradeErr)
-				if err != nil {
-					return err
-				}
-				if len(action.Session) > 0 {
-					action.SaveSession = true
-				}
-			}
-			if _, err := tx.ExecContext(ctx, `RELEASE telegram_trade`); err != nil {
-				return err
-			}
-			changed = complete
 		}
 		if action.Rule != nil {
 			var duplicate *EquivalentRule

@@ -127,9 +127,9 @@ func IntelligenceNotification(item Item, r Rule, order Order, at time.Time, base
 		}
 		meta += fmt.Sprintf("\n🗂 <b>样本覆盖</b>：%d 天 · 有效样本 <code>%d</code> · 时间覆盖 <code>%.1f%%</code>", p.Days, count, coveragePct)
 	}
-	meta += fmt.Sprintf("\n👤 <b>玩家</b>：%s（%s）· 可见库存 <code>%d</code>\n🕒 <b>采集时间</b>：%s",
-		escapeHTML(singleLine(order.User.Name, 100)), escapeHTML(playerStatusLabel(order.User.Status)), order.Quantity, at.UTC().Format(time.RFC3339))
-	link := "https://warframe.market/items/" + escapeHTML(r.Slug)
-	return fmt.Sprintf("%s <b>%s · %s</b>\n💰 <b>当前挂牌价：%d p</b> / 笔（<code>%d</code> 件）\n💡 <i>%s</i>\n\n<blockquote>%s</blockquote>\n\n🔗 <a href=\"%s\">Warframe Market</a>",
-		icon, label, escapeHTML(singleLine(item.Name, 160)), order.Platinum, r.TradeUnit(), escapeHTML(why), meta, link)
+	meta += "\n🕒 <b>采集时间</b>：" + at.UTC().Format(time.RFC3339)
+	return fmt.Sprintf("%s <b>%s · %s</b>\n💰 <b>当前挂牌价：%d p</b> / 笔（<code>%d</code> 件）\n💡 <i>%s</i>\n👤 <b>玩家</b>：%s（%s）· 可见库存 <code>%d</code>",
+		icon, label, escapeHTML(singleLine(item.Name, 160)), order.Platinum, r.TradeUnit(), escapeHTML(why),
+		escapeHTML(singleLine(order.User.Name, 100)), escapeHTML(playerStatusLabel(order.User.Status)), order.Quantity) +
+		notificationFooter(meta, item, r.Slug, order)
 }

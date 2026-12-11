@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version = "0.7.0"
+	version = "0.7.5"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -61,7 +61,7 @@ func execute(args []string) int {
 	flags.Usage = func() { usage(os.Stderr); flags.PrintDefaults() }
 	path := flags.String("config", "formawatch.toml", "TOML configuration file")
 	dry := flags.Bool("dry-run", false, "preview results without sending Telegram messages")
-	var sendTest, asJSON bool
+	var sendTest, asJSON, databasePath bool
 	var marker string
 	if command == "run" {
 		flags.StringVar(&marker, "maintenance-marker", "", "wait for removal of this file before scheduling or contacting external services")
@@ -71,6 +71,9 @@ func execute(args []string) int {
 	}
 	if command == "doctor" {
 		flags.BoolVar(&sendTest, "telegram-test", false, "send one Telegram smoke-test message")
+	}
+	if command == "validate" {
+		flags.BoolVar(&databasePath, "database-path", false, "print the configured database path without opening it")
 	}
 	if err := flags.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -92,6 +95,14 @@ func execute(args []string) int {
 		return 2
 	}
 	if command == "validate" {
+		if databasePath {
+			if strings.ContainsAny(cfg.Database.Path, "\r\n") {
+				fmt.Fprintln(os.Stderr, "database path contains a line break")
+				return 2
+			}
+			fmt.Println(cfg.Database.Path)
+			return 0
+		}
 		fmt.Printf("valid configuration: %d rules\n", len(rules))
 		return 0
 	}

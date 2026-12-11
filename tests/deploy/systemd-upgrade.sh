@@ -387,7 +387,70 @@ if $fresh; then
     sleep 2
     assert_eq 1 "$(wc -l < "$work/sent" | tr -d ' ')"
     digest_delivered || fail 'digest delivery state changed after restart'
-    printf '\nPASS first installation, repeated install and digest delivery on %s.\n' "$(uname -m)"
+
+    printf '\nUninstall a running instance with a custom database path\n'
+    uninstall=(bash "$candidate/deploy/install.sh" uninstall)
+    systemctl enable "$unit"
+    printf 'keep\n' > "$control/unrelated.txt"
+    install -d -m 0700 -- "$backup"
+    printf 'backup to remove\n' > "$backup/uninstall-fixture"
+    install -d -m 0755 -- "$dropin"
+    printf '[Service]\nEnvironment=FORMAWATCH_UNINSTALL_FIXTURE=1\n' > "$dropin/99-uninstall-fixture.conf"
+    systemctl daemon-reload
+    expect_failure "${uninstall[@]}"
+    expect_failure "${uninstall[@]}" --yes --database "$control/unrelated.txt"
+    assert_eq active "$(systemctl is-active "$unit")"
+    assert_eq 5 "$(sql -readonly 'SELECT count(*) FROM rules')"
+
+    mount_source="$work/uninstall-mount-source"
+    mount_target=/var/lib/formawatch/uninstall-mount
+    mkdir -- "$mount_source" "$mount_target"
+    printf 'keep\n' > "$mount_source/unrelated.txt"
+    mount --bind "$mount_source" "$mount_target"
+    expect_failure "${uninstall[@]}" --yes
+    assert_eq keep "$(< "$mount_source/unrelated.txt")"
+    umount "$mount_target"
+
+    systemctl stop "$unit"
+    (
+        exec 7<"$db.lock"
+        flock -n 7
+        expect_failure "${uninstall[@]}" --yes
+    )
+    [[ -f $db && -f $conf/formawatch.toml ]] || fail 'uninstall deleted files while another process held the database lock'
+    systemctl start "$unit"
+    "${uninstall[@]}" --yes
+    for path in "$installed" "$conf" "$backup" /var/lib/formawatch "$db" "$db-wal" "$db-shm" "$db-journal" \
+        "$db.lock" "$db.runtime.json" "$dropin" "/etc/systemd/system/$unit" "/etc/systemd/system/multi-user.target.wants/$unit" \
+        /etc/sysusers.d/formawatch.conf /run/formawatch-install.lock; do
+        [[ ! -e "$path" && ! -L "$path" ]] || fail "uninstall left $path"
+    done
+    if systemctl is-active --quiet "$unit" || getent passwd formawatch || getent group formawatch; then
+        fail 'uninstall left the service or its account'
+    fi
+    assert_eq keep "$(< "$control/unrelated.txt")"
+    "${uninstall[@]}" --yes
+
+    printf '\nUninstall a partial installation with unreadable configuration and an explicit database path\n'
+    install -m 0644 -- "$candidate/deploy/formawatch.sysusers.conf" /etc/sysusers.d/formawatch.conf
+    systemd-sysusers /etc/sysusers.d/formawatch.conf
+    install -m 0755 -- "$candidate/formawatch" "$installed"
+    install -d -m 0750 -g formawatch -- "$conf"
+    install -d -m 0700 -- "$conf/credentials"
+    printf 'invalid configuration\n' > "$conf/formawatch.toml"
+    # Invalid credential permissions must not prevent an explicit uninstall.
+    for path in "$conf/credentials/"{telegram_token,telegram_chat_id}; do
+        printf 'fixture\n' > "$path"
+        chmod 0644 -- "$path"
+    done
+    chown formawatch:formawatch -- "$control"
+    runuser -u formawatch -- bash -c 'umask 077; printf "broken database\n" > "$1"' bash "$db"
+    expect_failure "${uninstall[@]}" --yes
+    [[ -f $db && -f $installed ]] || fail 'uninstall guessed the database path from invalid data'
+    "${uninstall[@]}" --yes --database "$db"
+    [[ ! -e $db && ! -e $conf && ! -e $installed ]] || fail 'explicit uninstall left an incomplete installation'
+    assert_eq keep "$(< "$control/unrelated.txt")"
+    printf '\nPASS first installation, repeated install, digest delivery and uninstall on %s.\n' "$(uname -m)"
     exit 0
 fi
 
@@ -752,37 +815,23 @@ if [[ -f $work/${legacy_dropin##*/} ]]; then
 fi
 sql "INSERT INTO service_state VALUES ('fixture-after-upgrade', 940)"
 if (( old_schema >= 6 )); then
-    printf '\nRecord a confirmed trade through Telegram on the upgraded service\n'
+    printf '\nReject old trade entry and preserve the legacy ledger through rollback\n'
     queue_trade_command
     views="$work/trade-fixture/views.jsonl"
-    wait_for 25 grep -Fqs '确认记录' "$views"
-    assert_eq "$existing_trades" "$(sql -readonly 'SELECT count(*) FROM trades')"
-    python3 - "$work/trade-fixture" <<'PY'
-import json
-from pathlib import Path
-import sys
-
-directory = Path(sys.argv[1])
-for line in (directory / "views.jsonl").read_text(encoding="utf-8").splitlines():
-    view = json.loads(line)
-    for row in view["keyboard"].get("inline_keyboard", []):
-        for button in row:
-            if "确认记录" in button["text"]:
-                callback = {"from": {"id": 42}, "data": button["callback_data"],
-                            "message": {"message_id": view["message_id"], "chat": {"id": 42, "type": "private"}}}
-                updates = [{"update_id": number, "callback_query": {**callback, "id": str(number)}}
-                           for number in (7243, 7244)]
-                temporary = directory / "updates.new"
-                temporary.write_text(json.dumps(updates), encoding="utf-8")
-                temporary.replace(directory / "updates.json")
-                sys.exit(0)
-raise SystemExit("Trade confirmation button missing")
-PY
+    wait_for 25 test -s "$views"
     trade_processed() {
-        [[ $(sql -readonly "SELECT next_id || ':' || (SELECT count(*) FROM bot_replies WHERE bot='987654321' AND update_id BETWEEN 7242 AND 7244) FROM bot_offsets WHERE bot='987654321'") == 7245:0 ]]
+        [[ $(sql -readonly "SELECT next_id || ':' || (SELECT count(*) FROM bot_replies WHERE bot='987654321' AND update_id=7242) FROM bot_offsets WHERE bot='987654321'") == 7243:0 ]]
     }
     wait_for 25 trade_processed
-    trade_query="SELECT bot,user_id,kind,quantity,platinum,voided,json_extract(item,'$.ItemID'),json_extract(item,'$.Rank') FROM trades WHERE json_extract(item,'$.ItemID')='acceptance-item'"
+    assert_eq "$existing_trades" "$(sql -readonly 'SELECT count(*) FROM trades')"
+    # Insert a legacy-format record to verify that the rollback snapshot still
+    # preserves ledger data added to the upgraded database.
+    sql "INSERT INTO trades(id,bot,user_id,position_key,item,kind,quantity,platinum,traded_at,recorded_at)
+        VALUES('acceptance-trade','987654321',42,
+            json_object('ItemID','acceptance-item','Slug','','Rank',0,'Charges',NULL,'AmberStars',NULL,'CyanStars',NULL,'Subtype',''),
+            json_object('ItemID','acceptance-item','Slug','rolling_guard','Rank',0),
+            'buy',2,41,1,1)"
+    trade_query="SELECT bot,user_id,kind,quantity,platinum,voided,json_extract(item,'$.ItemID'),json_extract(item,'$.Rank') FROM trades WHERE id='acceptance-trade'"
     assert_eq '987654321|42|buy|2|41|0|acceptance-item|0' "$(sql -readonly "$trade_query")"
     mv -- "$work/trade-fixture" "$work/completed-trade-fixture"
 fi

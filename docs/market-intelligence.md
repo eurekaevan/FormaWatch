@@ -45,6 +45,8 @@
 
 ## 行情、深度、图表与导出
 
+本节说明基于本地 `price_samples` 采样的行情、图表与导出；「市场分析」中基于 Warframe Market Statistics 的站内市场历史、趋势图与市场汇总 CSV 见 [Warframe Market 市场历史](analytics.md#warframe-market-市场历史)。
+
 - 历史行情和趋势分开统计买卖方向，并显示 24h、7d、30d、90d 范围内的有效观测分母、桶数、覆盖范围、实际最小和最大及首末变化。均值、中位数、分位数、IQR、MAD 与总体标准差按半小时代表价计算。
 - 深度使用当前完整可见订单端点，列出独立玩家、订单及库存件数，按价格档位给出累计件数。玩家按 API 账号 ID 去重，缺失 ID 时以游戏显示名计数。负价差保留，挂牌可能无法同时成交。Warframe Market 的 `/top` 响应每方向最多五笔；历史保留独立系列。
 - PNG 本地生成，使用 UTC、标注每笔白金与交易属性。展示最优买卖挂牌价、滚动 24 小时中位数和 P10–P90、已确认的价格事件。间隔大于 90 分钟时断线，分位区间需至少 20 个代表价。ASCII 附带字体是公开领域的 X11 misc-fixed，通过 [Go basicfont](https://pkg.go.dev/golang.org/x/image/font/basicfont) 使用。

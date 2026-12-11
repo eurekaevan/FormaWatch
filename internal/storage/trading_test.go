@@ -211,21 +211,11 @@ func TestTradeCompletionConflictAndConcurrentDraft(t *testing.T) {
 	wrong := change
 	wrong.Complete = &RuleChange{Rule: r, Complete: true}
 	wrong.Complete.Rule.Revision++
-	action := BotAction{Key: key, Trade: &wrong, Expires: now.Add(time.Hour), ResolveTrade: func(err error) ([]byte, []byte, error) {
-		if !errors.Is(err, ErrRuleChanged) {
-			t.Fatal(err)
-		}
-		return nil, []byte("stale"), nil
-	}}
-	changed, err := s.CommitUpdate(ctx, key.Bot, 1, action, now)
-	if err != nil || changed {
-		t.Fatal(changed, err)
+	if err = s.SaveTrade(ctx, key, wrong, now); !errors.Is(err, ErrRuleChanged) {
+		t.Fatal(err)
 	}
 	if _, err = s.Trade(ctx, key, "sale"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatal(err)
-	}
-	if n, _, err := s.Offset(ctx, key.Bot); err != nil || n != 2 {
-		t.Fatal(n, err)
 	}
 	var wg sync.WaitGroup
 	for range 6 {
@@ -328,6 +318,50 @@ func TestDigestPersistencePriorityAndUncertainDelivery(t *testing.T) {
 	var state string
 	if err = s.db.QueryRowContext(ctx, `SELECT state FROM digest_deliveries WHERE id=?`, n.ID).Scan(&state); err != nil || state != "uncertain" {
 		t.Fatal(state, err)
+	}
+}
+
+func TestLegacyHoldingsDigestWaitsForNewPool(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "digest.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now().Truncate(time.Millisecond)
+	key := BotKey{Bot: "bot", User: 42, Chat: 42}
+	p := DigestPreference{Enabled: true, Pool: "holdings", Zone: "UTC", Cadence: "daily"}
+	setPool := func(update int64) {
+		t.Helper()
+		if _, err := s.CommitUpdate(ctx, key.Bot, update, BotAction{Key: key, Digest: &p}, now); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		p, err = s.DigestPreference(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPool(1)
+	if err := s.QueueDigest(ctx, key, p, "daily/1", "old holdings", now); err != nil {
+		t.Fatal(err)
+	}
+	if scheduled, err := s.EnabledDigests(ctx, key.Bot); err != nil || len(scheduled) != 0 {
+		t.Fatal(scheduled, err)
+	}
+	if delivery, err := s.ClaimDigest(ctx, key.Bot, "dest", now); err != nil || delivery.ID != 0 {
+		t.Fatal(delivery, err)
+	}
+	p.Pool = "favorite"
+	setPool(2)
+	if scheduled, err := s.EnabledDigests(ctx, key.Bot); err != nil || len(scheduled) != 1 || scheduled[0].Pool != "favorite" {
+		t.Fatal(scheduled, err)
+	}
+	if err := s.QueueDigest(ctx, key, p, "daily/1", "favorites", now); err != nil {
+		t.Fatal(err)
+	}
+	if delivery, err := s.ClaimDigest(ctx, key.Bot, "dest", now); err != nil || delivery.Text != "favorites" {
+		t.Fatal(delivery, err)
 	}
 }
 

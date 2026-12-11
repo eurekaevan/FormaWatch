@@ -278,11 +278,9 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 	if attr := attributes(r); attr != "" {
 		text += " · <code>" + esc(attr) + "</code>"
 	}
-	text += "\n<i>" + esc(filterDescription(r)) + "</i>"
-	if notice != "" {
-		text += "\n\n💬 <i>" + esc(notice) + "</i>"
-	}
-	if q := i.session.Quote; q != nil {
+	var contact []choice
+	q := i.session.Quote
+	if q != nil {
 		var quoteLines []string
 		if !q.At.IsZero() {
 			format := "💰 <b>最低卖价 %s</b> · <b>最高买价 %s</b>\n📊 有效卖单 <code>%d</code> · 买单 <code>%d</code>\n🕒 采集 <code>%s</code>"
@@ -307,17 +305,38 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 		if len(quoteLines) > 0 {
 			text += "\n\n<blockquote>" + strings.Join(quoteLines, "\n") + "</blockquote>"
 		}
-		if !q.At.IsZero() && len(q.Examples) > 0 {
-			var exampleLines []string
-			for _, o := range q.Examples {
-				badge := "🔴"
-				if o.Side == "buy" {
-					badge = "🟢"
-				}
-				exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%d p</b> · %s · %s · 库存 <code>%d</code>",
-					badge, sideLabel(o.Side), o.Platinum, esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+	}
+	text += "\n<i>" + esc(filterDescription(r)) + "</i>"
+	if notice != "" {
+		text += "\n💬 <i>" + esc(notice) + "</i>"
+	}
+	if q != nil && !q.At.IsZero() && len(q.Examples) > 0 {
+		var exampleLines []string
+		for _, o := range q.Examples {
+			badge := "🔴"
+			if o.Side == "buy" {
+				badge = "🟢"
 			}
-			text += "\n\n<b>📌 精选挂牌</b>\n<blockquote>" + strings.Join(exampleLines, "\n") + "</blockquote>"
+			exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%d p</b> · %s · %s · 库存 <code>%d</code>",
+				badge, sideLabel(o.Side), o.Platinum, esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+		}
+		text += "\n\n" + telegram.ExpandableQuote(fmt.Sprintf("<b>📌 精选挂牌 · %d 条</b>\n", len(exampleLines))+strings.Join(exampleLines, "\n"))
+		now := time.Now()
+		if !q.Failed && !q.At.After(now) && now.Sub(q.At) <= domain.QuoteFreshness {
+			seen := make(map[string]bool, 2)
+			for _, o := range q.Examples {
+				if seen[o.Side] {
+					continue
+				}
+				seen[o.Side] = true
+				label := "📋 复制最低卖单"
+				if o.Side == "buy" {
+					label = "📋 复制最高买单"
+				}
+				if btn, ok := copyContact(label, domain.TradeCommand(item.Name("en"), o)); ok {
+					contact = append(contact, btn)
+				}
+			}
 		}
 	}
 	low := button("📉 盯新低价", "quick-low")
@@ -351,10 +370,13 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 		text += "\n\n" + strings.Join(statusNotes, "\n")
 	}
 	var rows [][]choice
+	if len(contact) > 0 {
+		rows = append(rows, contact)
+	}
 	if attributesReady {
 		rows = append(rows,
 			[]choice{low, button("🎯 设置目标价", "quick-target")},
-			[]choice{button("🧠 智能监控", "intelligence-menu"), button("📊 市场分析", "analysis-menu"), button("📒 交易操作", "ledger-item")},
+			[]choice{button("🧠 智能监控", "intelligence-menu"), button("📊 市场分析", "analysis-menu")},
 		)
 	}
 	rows = append(rows, []choice{button("📋 查看订单", "item-orders top 0"), button("📈 历史行情", "item-history"), button("🔄 刷新价格", "item-refresh")})
@@ -524,13 +546,14 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	if err != nil {
 		return i.say(err.Error())
 	}
-	text := fmt.Sprintf("📋 <b>%s</b> · <code>%s</code> · <code>%d</code> 条\n<i>采集 %s",
-		esc(displayName(item, i.locale(ctx))), esc(sourceLabel(r.Source)), len(orders), esc(i.time(ctx, sample.At)))
+	text := fmt.Sprintf("📋 <b>%s</b> · <code>%d</code> 条 · %d/%d 页\n<i>%s · 采集 %s",
+		esc(displayName(item, i.locale(ctx))), len(orders), page+1, last+1, esc(sourceLabel(r.Source)), esc(i.time(ctx, sample.At)))
 	if sample.Cached {
 		text += " · 缓存"
 	}
 	text += "</i>"
 	var rows [][]choice
+	var copies []choice
 	var lines []string
 	for n, o := range orders[start:end] {
 		badge := "🔴"
@@ -540,9 +563,16 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%d p</b> · %s · %s · 库存 <code>%d</code>",
 			start+n+1, badge, sideLabel(o.Side), o.Platinum, esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
 		trade := domain.TradeCommand(item.Name("en"), o)
-		if trade != "" && utf16Len(trade) <= 256 {
-			rows = append(rows, []choice{{label: fmt.Sprintf("📋 复制第 %d 条联系指令", start+n+1), copy: &telegram.CopyText{Text: trade}}})
+		if btn, ok := copyContact(fmt.Sprintf("复制 #%d · %s %d p", start+n+1, sideLabel(o.Side), o.Platinum), trade); ok {
+			copies = append(copies, btn)
+			if len(copies) == 2 {
+				rows = append(rows, copies)
+				copies = nil
+			}
 		}
+	}
+	if len(copies) > 0 {
+		rows = append(rows, copies)
 	}
 	if len(orders) == 0 {
 		text += "\n\n<i>没有符合筛选条件的订单。</i>"

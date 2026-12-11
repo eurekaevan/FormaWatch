@@ -23,7 +23,7 @@ var registry = []telegram.Command{
 	{Name: "list", Description: "监控列表 / Watchlist"}, {Name: "edit", Description: "修改监控 / Edit watch"},
 	{Name: "pause", Description: "暂停监控 / Pause"}, {Name: "resume", Description: "恢复监控 / Resume"},
 	{Name: "history", Description: "历史挂牌价 / History"}, {Name: "status", Description: "运行状态 / Status"},
-	{Name: "settings", Description: "偏好设置 / Settings"}, {Name: "cancel", Description: "取消当前操作 / Cancel"}, {Name: "trade", Description: "我的交易 / Trade journal"},
+	{Name: "settings", Description: "偏好设置 / Settings"}, {Name: "cancel", Description: "取消当前操作 / Cancel"},
 }
 
 const sessionVersion = 1
@@ -32,6 +32,7 @@ func navigatorSession() session { return session{Version: sessionVersion} }
 
 type session struct {
 	ScreenPool, ScreenSide, ScreenSummary string
+	ScreenMarket                          string
 	ScreenFilter                          screenFilter
 	ScreenResults                         []domain.Rule
 	ScreenLines                           []string
@@ -42,8 +43,6 @@ type session struct {
 	ReplayManual                          bool
 	ReplayCoverage                        float64
 	ReplayChoices                         []domain.Rule
-	Trade                                 domain.Trade
-	TradeComplete                         bool
 	HistoryReturn                         string
 	AnalysisReturn                        string
 	AnalysisSource                        string
@@ -96,7 +95,6 @@ type interaction struct {
 	save                                       bool
 	pref                                       []byte
 	change                                     *storage.RuleChange
-	tradeChange                                *storage.TradeChange
 	nav                                        storage.Navigation
 	callbackMessage                            int64
 	collections                                []storage.CollectionChange
@@ -123,7 +121,7 @@ func (i *interaction) view(text, step string, rows ...[]choice) error {
 	for _, row := range rows {
 		var buttons []telegram.Button
 		for _, c := range row {
-			b := telegram.Button{Text: trim(c.label, 64), URL: c.url, Copy: c.copy}
+			b := telegram.Button{Text: trim(c.label, 64), Style: c.style, URL: c.url, Copy: c.copy}
 			if c.url == "" && c.copy == nil {
 				b.Data = "s:" + i.session.Token + ":" + strconv.Itoa(len(i.session.Actions))
 				i.session.Actions = append(i.session.Actions, c.action)
@@ -148,12 +146,22 @@ func (i *interaction) marshal() ([]byte, []byte, error) {
 }
 
 type choice struct {
-	label, action, url string
-	copy               *telegram.CopyText
+	label, action, url, style string
+	copy                      *telegram.CopyText
 }
 
 func button(label, action string) choice { return choice{label: label, action: action} }
 func link(label, url string) choice      { return choice{label: label, url: url} }
+func (c choice) withStyle(style string) choice {
+	c.style = style
+	return c
+}
+func copyContact(label, text string) (choice, bool) {
+	if text == "" || utf16Len(text) > 256 {
+		return choice{}, false
+	}
+	return choice{label: label, style: telegram.Primary, copy: &telegram.CopyText{Text: text}}, true
+}
 func backCancel(step string) []choice {
 	return []choice{button("⬅ 上一步", step), button("✖ 取消", "cmd cancel")}
 }
@@ -200,8 +208,6 @@ func (i *interaction) input(ctx context.Context, text string) error {
 		return i.screenCreate(ctx, text)
 	case "replay-edit":
 		return i.replaySet(ctx, strings.Fields(text))
-	case "ledger-input":
-		return i.tradeInput(ctx, strings.Fields(text))
 	case "rank":
 		return i.selectRank(ctx, text)
 	case "variant":
@@ -252,23 +258,6 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 			return i.digestAction(ctx, "digest", "")
 		case "replay-edit":
 			return i.replayMenu()
-		case "ledger-input", "ledger-confirm":
-			complete := i.session.TradeComplete
-			i.session.Trade = domain.Trade{}
-			i.session.TradeComplete = false
-			if complete && i.session.Draft.ID != "" && i.session.Revision > 0 {
-				r, err := i.rule(ctx, i.session.Draft.ID)
-				if err != nil {
-					return err
-				}
-				if r.ID != "" {
-					return i.detail(ctx, r)
-				}
-			}
-			if i.session.Item.Slug != "" {
-				return i.itemPage(ctx, "已取消交易录入。")
-			}
-			return i.requestLedgerPage(ctx, "ledger", " ")
 		}
 		if i.session.Draft.ID != "" && i.session.Revision > 0 && i.session.Step != "quick-price" {
 			r, err := i.rule(ctx, i.session.Draft.ID)
@@ -287,7 +276,10 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 	}
 	switch cmd {
 	case "trade":
-		return i.tradeCommand(ctx, args)
+		if len(args) != 0 {
+			return i.say("交易录入已停止。使用 /trade 查阅或导出旧记录。")
+		}
+		return i.ledgerArchive()
 	case "start":
 		i.clear()
 		return i.menu(ctx)
@@ -441,7 +433,7 @@ const help = `📖 <b>FormaWatch 命令指南</b>
 <code>/history 规则ID [24h|7d|30d|90d]</code> · 挂牌价快照</blockquote>
 
 <b>📒 交易与系统</b>
-<blockquote><code>/trade</code> · 持仓估值、真实交易与导出
+<blockquote><code>/trade</code> · 查阅与导出旧交易记录（只读）
 <code>/status</code> · 运行状态与诊断
 <code>/settings [locale zh-hans|en | refresh]</code> · 偏好与目录刷新
 <code>/cancel</code> · 取消当前操作 · <code>/start</code> · 返回主菜单</blockquote>`
@@ -473,9 +465,6 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 				i.session.DetailReturn = ""
 				if i.callbackMessage != i.nav.Message {
 					i.result.NewMessage = true
-				}
-				if parts[2] == "complete" {
-					i.session.Trade = domain.Trade{RuleID: r.ID, EventID: binding.EventID, EventKind: binding.EventKind}
 				}
 				err := i.ruleAction(ctx, r, parts[2], nil)
 				if err == nil && i.result.Toast == "" {
@@ -511,9 +500,9 @@ func (i *interaction) action(ctx context.Context, action string) error {
 	switch kind {
 	case "digest", "digest-toggle", "digest-config", "digest-run":
 		return i.digestAction(ctx, kind, arg)
-	case "screener", "screen-pool", "screen-options", "screen-side", "screen-edit", "screen-preset", "screen-create", "screen-add", "screen-open", "screen-run", "screen-refresh", "screen-page", "screen-cancel", "screen-delete", "screen-delete-confirm":
+	case "screener", "screen-pool", "screen-options", "screen-side", "screen-edit", "screen-preset", "screen-create", "screen-add", "screen-open", "screen-run", "screen-refresh", "screen-market", "screen-page", "screen-cancel", "screen-delete", "screen-delete-confirm":
 		return i.screenAction(ctx, kind, arg)
-	case "ledger", "ledger-input", "ledger-confirm", "ledger-detail", "ledger-edit", "ledger-void", "ledger-positions", "ledger-journal", "ledger-export", "ledger-position", "ledger-item", "ledger-stats", "ledger-refresh":
+	case "ledger", "ledger-detail", "ledger-journal", "ledger-export":
 		return i.tradeAction(ctx, kind, arg)
 	case "ops":
 		return i.operationalPage(ctx, arg)
@@ -823,29 +812,15 @@ func (i *interaction) ruleAction(ctx context.Context, r domain.Rule, op string, 
 		return i.lowConfirmation(r, "confirm-low-reset", "🔄 <b>确定重置最低纪录？</b>\n<i>下一次有效采样将作为新基准，已有挂牌快照保留。</i>")
 	case "pause", "resume", "reactivate":
 		return i.changeLifecycle(ctx, r, op)
-	case "complete":
-		if r.Lifecycle() == "completed" {
-			return i.detail(ctx, r)
-		}
-		return i.view("✅ <b>完成此监控</b>\n<i>请选择是否同步录入真实交易账本。</i>", "complete-choice",
-			[]choice{ruleChoice(r, "📒 记录实际交易并完成", "trade")},
-			[]choice{ruleChoice(r, "✅ 仅完成监控", "complete-only"), ruleChoice(r, "📝 记录成交并继续监控", "trade-only")},
-			[]choice{ruleChoice(r, "⬅ 返回监控", "detail")})
-	case "complete-only":
-		return i.complete(ctx, r, nil)
-	case "trade", "trade-only":
-		kind := domain.TradeBuy
-		if r.Side == "buy" {
-			kind = domain.TradeSell
-		}
-		return i.startTrade(ctx, r, kind, op == "trade")
+	case "complete", "complete-only":
+		return i.complete(ctx, r)
 	case "technical":
 		return i.view(fmt.Sprintf("🛠 <b>高级详情</b>\n<blockquote>规则 <code>%s</code> · 修订 <code>%d</code>\n%s</blockquote>",
 			esc(r.ID), r.Revision, ruleSummary(r)), "technical", []choice{ruleChoice(r, "⬅ 返回", "detail")})
 	case "unwatch":
 		i.session.Draft, i.session.Revision = r, r.Revision
 		return i.view("🗑 <b>确定删除监控 <code>"+esc(r.ID)+"</code>？</b>\n<i>已有挂牌快照会继续按保留周期存储。</i>", "confirm-delete",
-			[]choice{button("🗑 确认删除", "delete"), button("✖ 取消", "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail")})
+			[]choice{button("🗑 确认删除", "delete").withStyle(telegram.Danger), button("✖ 取消", "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" detail")})
 	case "price":
 		if i.session.Step == "alert-detail" {
 			i.session.ItemReturn = i.session.Return

@@ -24,6 +24,11 @@ func Code(s string) string   { return "<code>" + Escape(s) + "</code>" }
 // Quote wraps already-formatted HTML lines in a Telegram blockquote.
 func Quote(rawHTML string) string { return "<blockquote>" + rawHTML + "</blockquote>" }
 
+// ExpandableQuote wraps already-formatted HTML in a collapsible Telegram quote.
+func ExpandableQuote(rawHTML string) string {
+	return "<blockquote expandable>" + rawHTML + "</blockquote>"
+}
+
 func Link(label, href string) string {
 	return `<a href="` + EscapeAttr(href) + `">` + Escape(label) + `</a>`
 }

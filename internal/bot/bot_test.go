@@ -192,17 +192,17 @@ func TestWatchWizardAndNotifications(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := b.NotificationKeys(t.Context(), owner, storage.Notification{RuleID: r.ID, Revision: r.Revision, Slug: r.Slug, NewLow: false}, "sample\n/w Player Hi!")
-	if len(keys) != 3 || keys[2][1].Copy == nil {
+	if len(keys) != 3 || keys[0][0].Copy == nil {
 		t.Fatal(keys)
 	}
-	edit := scriptedClick(keys[1][0].Data)
+	edit := scriptedClick(keys[2][0].Data)
 	if !strings.Contains(edit.Text, "目标") {
 		t.Fatal(edit.Text)
 	}
 	if response := scriptedSend("12"); !strings.Contains(response.Text, "已更新") {
 		t.Fatal(response.Text)
 	}
-	if response := scriptedClick(keys[1][1].Data); response.Toast == "" {
+	if response := scriptedClick(keys[2][1].Data); response.Toast == "" {
 		t.Fatal("stale notification accepted")
 	}
 	scriptedSend("/pause " + r.ID)
@@ -346,7 +346,7 @@ func TestTelegramRuleStartsSchedulerAndQueuesAlert(t *testing.T) {
 	if err != nil || n.ID == 0 || n.RuleID == "" || !strings.Contains(n.Text, "挂牌价：8") || strings.Contains(n.Text, "Mixed") {
 		t.Fatalf("notification=%+v err=%v", n, err)
 	}
-	if keys := b.NotificationKeys(ctx, owner, n, n.Text); len(keys) == 0 || keys[0][0].Data == "" {
+	if keys := b.NotificationKeys(ctx, owner, n, n.Text); len(keys) < 2 || keys[1][0].Data == "" {
 		t.Fatal(keys)
 	}
 }

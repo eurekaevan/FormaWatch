@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,6 +29,8 @@ type Client struct {
 	limiter       *rate.Limiter
 	slot          chan struct{}
 	snapshots     snapshots
+	historyMu     sync.Mutex
+	history       map[domain.Query]historyCache
 	healthMu      sync.Mutex
 	health        Health
 	blockedUntil  atomic.Int64
@@ -209,6 +212,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (_ string, result error) {
 	waitDone := metrics.Time(ctx, metrics.MarketWait)
 	idle := ctx.Value(idleRequest{}) != nil
+	legacy := strings.HasPrefix(path, "/v1/")
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -273,7 +277,9 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 		if result != nil && ctx.Err() != nil {
 			return
 		}
-		c.record(result)
+		if !legacy {
+			c.record(result)
+		}
 	}()
 	metrics.Inc(ctx, metrics.MarketRequests)
 	netDone := metrics.Time(ctx, metrics.MarketRequest)
@@ -294,8 +300,11 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 		failure := httpx.StatusError(status, delay)
 		switch failure.Kind {
 		case httpx.Forbidden:
-			c.blockedUntil.Store(time.Now().Add(c.probeInterval).UnixNano())
-			failure.RetryAfter = c.probeInterval
+			// The legacy API can be forbidden independently of the v2 order routes.
+			if !legacy {
+				c.blockedUntil.Store(time.Now().Add(c.probeInterval).UnixNano())
+				failure.RetryAfter = c.probeInterval
+			}
 		case httpx.Throttled:
 			failure.RetryAfter = max(delay, httpx.Delay(c.settings, attempt))
 			c.noteThrottle(failure.RetryAfter)
@@ -305,6 +314,7 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	var envelope struct {
 		Version string          `json:"apiVersion"`
 		Data    json.RawMessage `json:"data"`
+		Payload json.RawMessage `json:"payload"`
 		Error   json.RawMessage `json:"error"`
 	}
 	if err := httpx.JSON(body, &envelope); err != nil {
@@ -312,6 +322,12 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 	}
 	if !httpx.Null(envelope.Error) {
 		return "", &httpx.Error{Kind: httpx.Business}
+	}
+	if legacy {
+		if httpx.Null(envelope.Payload) {
+			return "", &httpx.Error{Kind: httpx.Protocol}
+		}
+		return "v1", httpx.JSON(envelope.Payload, data)
 	}
 	if len(envelope.Version) == 0 || len(envelope.Version) > 64 || httpx.Null(envelope.Data) {
 		return "", &httpx.Error{Kind: httpx.Protocol}

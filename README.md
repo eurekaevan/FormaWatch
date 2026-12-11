@@ -1,14 +1,14 @@
-# FormaWatch v0.7.0
+# FormaWatch v0.7.5
 
-**Advanced Market Analytics & Trading Intelligence**
+**Warframe Market Monitoring & Market Analytics**
 
-FormaWatch 是运行在 Linux VPS 上的 Warframe Market 监控与个人交易终端。通过 Telegram 搜索商品、监控挂牌价、查看历史和可见市场深度。支持买入与出售机会评分、五种监控策略的离线信号回放、自定义商品池筛选和可选市场简报。v0.7.0 改进回放、SQLite 读写隔离与分析任务调度，并提供本地和 Telegram 运维诊断。用户可确认实际交易，通过 FIFO 账本核对库存成本、销售收入和已实现收益。服务使用 Go、SQLite WAL 和原生 systemd，适合个人自托管。默认使用原有周期监控和本地筛选，定期简报默认关闭。
+FormaWatch 是运行在 Linux VPS 上的 Warframe Market 监控与市场分析工具。通过 Telegram 搜索商品、监控挂牌价、查看本地采样、[站内市场历史](docs/analytics.md#warframe-market-市场历史)和可见市场深度。支持买入与出售机会评分、五种监控策略的离线信号回放、自定义商品池筛选和可选市场简报。v0.7.0 改进回放、SQLite 读写隔离与分析任务调度，并提供本地和 Telegram 运维诊断。v0.7.5 接入 Warframe Market Statistics 市场历史、趋势图、市场涨跌筛选与市场简报，优化 Telegram 卡片布局与快捷复制，将旧交易记录收敛为 Telegram `/trade` 只读查阅与导出，并新增 systemd 彻底卸载命令。服务使用 Go、SQLite WAL 和原生 systemd，适合个人自托管。默认使用原有周期监控和本地筛选，定期简报默认关闭。
 
 - [Telegram 命令与权限设置](docs/telegram.md)
 - [实时监控与公开协议](docs/realtime.md)
 - [新低价监控](docs/new-low.md)
 - [市场智能、图表及数据口径](docs/market-intelligence.md)
-- [机会评分、回测与筛选方法](docs/analytics.md) · [交易账本、估值与成本基础](docs/trading.md)
+- [机会评分、回测与筛选方法](docs/analytics.md) · [旧交易记录与导出](docs/trading.md)
 - [生产升级](docs/upgrade.md) · [备份与恢复](docs/recovery.md)
 - [验证及性能报告](docs/verification.md)
 
@@ -20,7 +20,7 @@ FormaWatch 是运行在 Linux VPS 上的 Warframe Market 监控与个人交易�
 go mod download all
 go mod verify
 go vet -mod=readonly ./...
-go test -mod=readonly -race -count=1 -timeout=3m ./...
+go test -mod=readonly -race -count=1 -timeout=5m ./...
 CGO_ENABLED=0 go build -mod=readonly -trimpath -o "/tmp/formawatch-$(go env GOARCH)" ./cmd/formawatch
 "/tmp/formawatch-$(go env GOARCH)" version
 "/tmp/formawatch-$(go env GOARCH)" validate --config formawatch.example.toml
@@ -67,16 +67,17 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 |---|---|
 | `run` | 按规则周期常驻运行。SIGTERM 或 Ctrl+C 时取消请求并等待工作退出 |
 | `check` | 立即检查所有启用规则一次，输出 JSON 快照和跳过或失败结果。启用 Telegram 时会处理到期通知 |
-| `validate` | 校验 TOML 的字段、类型及本地语义，退出码 2 表示配置或 CLI 参数无效 |
+| `validate` | 校验 TOML 的字段、类型及本地语义，退出码 2 表示配置或 CLI 参数无效；加 `--database-path` 仅输出配置的数据库路径且不打开数据库 |
 | `doctor` | 核对运行环境、配置的 SQLite WAL、第一个启用规则的商品元数据与订单，以及启用时的 Telegram `getMe`、`getChat`，以及开启交互时的 Webhook 冲突 |
 | `doctor --telegram-test` | 额外发送一条明确标记的测试消息，需要启用 Telegram |
+| `diagnostics` | 输出本机只读运行状态、SQLite 维护与备份诊断，支持 `--json`，参见 [运行指标与本地诊断](docs/diagnostics.md) |
 | `version` | 输出版本、提交、构建日期、Go 版本及目标架构 |
 
 `run --dry-run` 和 `check --dry-run` 从已有数据库读出规则，或在首次运行前使用初始配置，在临时 SQLite 执行市场检查。每规则最多输出 20 条提醒预览。它们不会修改生产状态或发送 Telegram 消息。`doctor --dry-run` 检查配置的数据库和市场 API，跳过 Telegram。生产实例运行时，使用日志观察实时状态，再安排独立的诊断窗口，以免额外查询消耗同一出口的限流配额。
 
 ## 发布 GitHub Release
 
-正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.7.0`），发行标题可留空使用默认标题或手动填写。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
+正式发布由 GitHub Actions 的 **Release → Run workflow** 显式启动。选择 `main`，输入与源码一致的版本（例如 `v0.7.5`），发行标题可留空使用默认标题或手动填写。工作流先构建 AMD64 / ARM64 归档，校验并完成兼容性验证，然后用同一批归档创建发行。原来依赖提交消息的发布触发已移除。已正式发布的标签及产物保持固定，修正使用新的补丁版本。
 
 [GitHub Releases](https://github.com/eurekaevan/FormaWatch/releases)
 
@@ -85,7 +86,7 @@ FORMAWATCH_TELEGRAM_TOKEN_FILE=/path/to/private/token /tmp/formawatch-api-probe
 以下命令适用于 Linux AMD64 或 ARM64 上的 Bash。等待对应 Release 发布后，将 `fw_tag` 设为要安装的版本。新版发布后可修改该变量重新下载。
 
 ```bash
-fw_tag=v0.7.0
+fw_tag=v0.7.5
 case "$(uname -m)" in
     x86_64) fw_arch=amd64 ;;
     aarch64) fw_arch=arm64 ;;
@@ -108,7 +109,7 @@ fw_dir=$(mktemp -d "./formawatch-${fw_tag}.XXXXXX") && cd "$fw_dir" &&
 
 以下命令适用于 Linux AMD64 或 ARM64、systemd 252 及以上、Bash。在已解压的发行归档目录执行。
 
-下面为首次安装命令。已部署 v0.3.0 的实例请使用[生产升级流程](docs/upgrade.md)。
+下面为首次安装命令。已部署旧版本的实例请使用[生产升级流程](docs/upgrade.md)。
 
 ```bash
 sudo bash deploy/install.sh
@@ -120,6 +121,8 @@ sudo journalctl -u formawatch.service -n 40 -f
 交互模式默认关闭。要启用交互，请按 [Telegram 使用说明](docs/telegram.md) 配置自己的数字授权 ID。升级已有实例时由升级安装器自动备份数据库。
 
 首次安装也可以用 `sudo bash deploy/install.sh path/to/config.toml` 指定配置。为 systemd 部署的自定义配置应启用 Telegram，并将 `[database].path` 设为绝对可写路径（例如 `/var/lib/formawatch/formawatch.db`）；安装器在写入二进制前会拦截相对路径，避免与 `ProtectSystem=strict` 冲突。安装后可编辑 `/etc/formawatch/formawatch.toml` 并重启服务。日志中的 `listing_snapshot` 表示采集成功，`telegram_delivered` 表示提醒已提交给 Telegram。确认轮询稳定后，可开启开机启动。
+
+要清空 systemd 部署以便重新安装，请从可信的项目目录或解压归档运行 `sudo bash deploy/install.sh uninstall --yes`。这会永久删除配置、凭据、本地数据库和安装器备份。 [卸载范围与自定义数据库路径](docs/recovery.md#彻底卸载-systemd-部署)
 
 ```bash
 sudo systemctl enable formawatch.service

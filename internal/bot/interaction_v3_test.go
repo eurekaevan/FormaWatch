@@ -225,12 +225,11 @@ func TestQuickWatchDuplicatesUndoAndLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: r.ID, Revision: r.Revision, Slug: r.Slug, NewLow: true}, "historical\n/w Seller Hi!")
-	if keys[2][1].Copy == nil {
+	if keys[0][0].Copy == nil {
 		t.Fatal(keys)
 	}
 	b.limits = nil
-	completePage := d.click(keys[1][2].Data, owner)
-	done := d.press(completePage, "仅完成监控")
+	done := d.click(keys[2][2].Data, owner)
 	if !strings.Contains(done.Text, "已完成") || !strings.Contains(done.Text, "历史观测最低 32 p") {
 		t.Fatal(done.Text)
 	}
@@ -615,7 +614,7 @@ func TestQuoteRefreshUsesRuleFiltersAndOrderCopy(t *testing.T) {
 	r := rules[0]
 	keys := b.NotificationKeys(t.Context(), owner, storage.Notification{RuleID: r.ID, Revision: r.Revision, Slug: r.Slug, NewLow: true}, "historical")
 	b.limits = nil
-	result = d.click(keys[0][0].Data, owner)
+	result = d.click(keys[1][0].Data, owner)
 	if !strings.Contains(result.Text, "最低卖价 21 p") || strings.Contains(result.Text, "DifferentRank") || strings.Contains(result.Text, "Offline") {
 		t.Fatal(result.Text)
 	}
@@ -672,7 +671,7 @@ func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
 	}
 	paused := d.press(detail, "暂停")
 	resumed := d.press(paused, "恢复")
-	completed := d.press(d.press(resumed, "已售出"), "仅完成监控")
+	completed := d.press(resumed, "完成监控")
 	active := d.press(completed, "重新激活")
 	reset := d.press(active, "重置最高纪录")
 	if reset = d.press(reset, "确认"); !strings.Contains(reset.Text, "已重置最高纪录") {
@@ -699,6 +698,257 @@ func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
 		default:
 			t.Fatalf("unexpected rule: %+v", r)
 		}
+	}
+}
+
+func TestMarketHistoryNavigationAndScope(t *testing.T) {
+	b, d := interactionFixture(t)
+	var statisticsCalls atomic.Int32
+	now := time.Now().UTC()
+	day := now.Truncate(24 * time.Hour)
+	hour := now.Truncate(time.Hour)
+	h := testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/v1/items/rolling_guard/statistics":
+			statisticsCalls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"payload":{"statistics_closed":{"90days":[
+			  {"datetime":%q,"mod_rank":10,"min_price":30,"max_price":34,"median":32.5,"volume":12},
+			  {"datetime":%q,"mod_rank":0,"min_price":80,"max_price":80,"median":80,"volume":900},
+			  {"datetime":%q,"mod_rank":10,"min_price":40,"max_price":40,"median":40,"volume":700}
+			],"48hours":[]},"statistics_live":{"90days":[],"48hours":[
+			  {"datetime":%q,"mod_rank":10,"order_type":"buy","min_price":28,"max_price":28,"median":28,"volume":4}
+			]}}}`, day.Add(-24*time.Hour).Format(time.RFC3339), day.Add(-24*time.Hour).Format(time.RFC3339),
+				day.Add(24*time.Hour).Format(time.RFC3339), hour.Add(-2*time.Hour).Format(time.RFC3339))
+		case "/v2/orders/item/rolling_guard", "/v2/orders/item/rolling_guard/top":
+			if strings.HasSuffix(req.URL.Path, "/top") {
+				_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":{"buy":[],"sell":[]},"error":null}`)
+			} else {
+				_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[],"error":null}`)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, h)
+	item := d.press(d.text("rolling_guard"), "10")
+	menu := d.press(item, "市场分析")
+	if statisticsCalls.Load() != 0 {
+		t.Fatal("opening the analysis menu fetched statistics")
+	}
+	history := d.press(menu, "市场历史")
+	for _, want := range []string{"Warframe Market Statistics", "Rank 10", "关单量 12", "32.5 p", "1/90 桶", "获取时间", "·▄"} {
+		if !strings.Contains(history.Text, want) {
+			t.Fatalf("missing %q: %s", want, history.Text)
+		}
+	}
+	short := d.press(history, "48 小时")
+	for _, want := range []string{"站内关单</b> · 0/48 桶 · 暂无数据", "买单挂牌</b> · 1/48 桶", "28 p", "卖单挂牌</b> · 0/48 桶 · 暂无数据"} {
+		if !strings.Contains(short.Text, want) {
+			t.Fatalf("missing %q: %s", want, short.Text)
+		}
+	}
+	d.press(d.press(short, "市场分析"), "历史行情")
+	if statisticsCalls.Load() != 1 {
+		t.Fatalf("statistics requests=%d, want one cache miss", statisticsCalls.Load())
+	}
+
+	stars, other := 2, 0
+	sculpture := market.MarketHistory{Closed: map[string][]market.HistoryBucket{"90days": {
+		{At: day, AmberStars: &other, CyanStars: &other},
+		{At: day, AmberStars: &stars, CyanStars: &stars},
+	}}}
+	variant, found := selectHistoryVariant(sculpture, domain.Rule{AmberStars: &stars})
+	if !found || variant.AmberStars != 2 || variant.CyanStars != 2 {
+		t.Fatalf("incorrect sculpture variant: %+v found=%v", variant, found)
+	}
+}
+
+func TestStatisticsFeedsScheduledDigestScreenerAndAttachments(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Hour)
+	day := now.Truncate(24 * time.Hour)
+	closed := map[string][]map[string]any{}
+	for _, source := range []struct {
+		key              string
+		end              time.Time
+		step             time.Duration
+		window, volume   int
+		recent, previous float64
+	}{
+		{"48hours", now, time.Hour, 24, 3, 15, 10},
+		{"90days", day, 24 * time.Hour, 7, 4, 37.5, 25},
+	} {
+		for n := 2 * source.window; n >= 0; n-- {
+			price := source.recent
+			if n > source.window {
+				price = source.previous
+			}
+			if n == 0 {
+				price = 999 // Open bucket must never enter the report, PNG or CSV.
+			}
+			row := map[string]any{"datetime": source.end.Add(-time.Duration(n) * source.step), "min_price": price,
+				"max_price": price, "median": price, "volume": source.volume}
+			closed[source.key] = append(closed[source.key], row)
+		}
+	}
+	stats := map[string]any{"payload": map[string]any{
+		"statistics_closed": closed,
+		"statistics_live":   map[string][]any{"48hours": {}, "90days": {}},
+	}}
+	var statCalls, orderCalls atomic.Int32
+	m := b.Config.Market
+	m.RequestsPerSecond = 1000
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, m, testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/v1/items/burston_prime_set/statistics" {
+			statCalls.Add(1)
+			if err := json.NewEncoder(w).Encode(stats); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		orderCalls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	rule := domain.Rule{Slug: "burston_prime_set", Platform: "pc", Crossplay: true, Side: "sell", Source: "all"}
+	body, err := json.Marshal(rule)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	p := storage.DigestPreference{User: owner, Cadence: "daily", Zone: "UTC", Minute: now.Hour() * 60, Pool: "favorite", Enabled: true}
+	d.id++
+	if _, err := b.Store.CommitUpdate(ctx, key.Bot, d.id, storage.BotAction{Key: key, Digest: &p,
+		Collections: []storage.CollectionChange{{Kind: "favorite", Entry: rule.Slug, Body: string(body)}}}, now); err != nil {
+		t.Fatal(err)
+	}
+	p, err = b.Store.DigestPreference(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.prepareDigest(ctx, p, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := b.Store.ClaimDigest(ctx, key.Bot, "destination", now); err != nil || n.ID != 0 || statCalls.Load() != 1 {
+		t.Fatalf("prewarm must fetch once without sending: %+v %v", n, err)
+	}
+	if err := b.prepareDigest(ctx, p, now); err != nil {
+		t.Fatal(err)
+	}
+	n, err := b.Store.ClaimDigest(ctx, key.Bot, "destination", now)
+	if err != nil || n.ID == 0 {
+		t.Fatalf("daily report missing: %+v %v", n, err)
+	}
+	for _, want := range []string{"+50.0%", "关单量 <code>72</code>", "15.00 p", "覆盖 24/24 桶"} {
+		if !strings.Contains(n.Text, want) {
+			t.Fatalf("daily report missing %q: %s", want, n.Text)
+		}
+	}
+	if !strings.Contains(n.Text, "https://warframe.market/items/burston_prime_set/statistics") ||
+		!strings.Contains(n.Text, "<blockquote expandable><b>排行详情</b>") {
+		t.Fatal(n.Text)
+	}
+	// The weekly market section uses daily buckets and shares the response.
+	p.Cadence = "weekly"
+	i := interaction{bot: b, key: key, now: now, session: session{Item: rule}}
+	weekly, err := i.digestText(ctx, p, []domain.Rule{rule}, false, now)
+	if err != nil || !strings.Contains(weekly, "关单量 <code>28</code>") || !strings.Contains(weekly, "37.50 p") ||
+		!strings.Contains(weekly, "覆盖 7/7 桶") || strings.Contains(weekly, "999") {
+		t.Fatal(weekly, err)
+	}
+	screen := d.press(d.press(d.press(d.text("/start"), "市场机会"), "收藏"), "市场涨跌与活跃度")
+	screen = d.press(screen, "上涨")
+	if !strings.Contains(screen.Text, "匹配 1") || !strings.Contains(screen.Text, "+50.0%") {
+		t.Fatal(screen.Text)
+	}
+	if screen = d.press(screen, "下跌"); !strings.Contains(screen.Text, "匹配 0") {
+		t.Fatal(screen.Text)
+	}
+	i.analysisKind, i.analysisPeriod = "market-chart", "7d"
+	i.loadAnalysis(ctx)
+	if !strings.HasPrefix(string(i.analysisMedia), "\x89PNG\r\n\x1a\n") {
+		t.Fatal(i.analysisText)
+	}
+	i.analysisKind = "market-export"
+	i.loadAnalysis(ctx)
+	csv := string(i.analysisMedia)
+	if !strings.Contains(csv, "warframe_market_statistics,burston_prime_set,pc,true") ||
+		!strings.Contains(csv, ",37.5,37.5,37.5,4") || strings.Contains(csv, ",999,") {
+		t.Fatal(csv)
+	}
+	// A reference price compares an exact single-unit quote without rewriting its score.
+	o := domain.Opportunity{Fresh: true, QuoteAt: now, Price: 30}
+	basis := i.opportunityMarketReference(ctx, rule, o, now)
+	if !strings.Contains(basis, "37.50 p") || !strings.Contains(basis, "-20.0%") || o.Score != nil {
+		t.Fatal(basis)
+	}
+	rule.PerTrade = 2
+	if basis := i.opportunityMarketReference(ctx, rule, o, now); strings.Contains(basis, "当前挂牌较关单参考价") {
+		t.Fatal(basis)
+	}
+	if statCalls.Load() != 1 || orderCalls.Load() != 0 {
+		t.Fatalf("expected one shared statistics response and no order requests, got %d and %d", statCalls.Load(), orderCalls.Load())
+	}
+}
+
+func TestItemAndIntelligentAlertsExposeNativeContactButtons(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	h := testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.Contains(req.URL.Path, "/v2/orders/item/burston_prime_set") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":{"buy":[
+			{"id":"buyer","type":"buy","platinum":75,"quantity":1,"updatedAt":"2026-12-01T00:00:00Z","user":{"ingameName":"Buyer","status":"ingame"}}
+		],"sell":[
+			{"id":"seller","type":"sell","platinum":80,"quantity":1,"updatedAt":"2026-12-01T00:00:00Z","user":{"ingameName":"<Seller>","status":"ingame"}}
+		]},"error":null}`)
+	})
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, h)
+	item := d.text("burston_prime_set")
+	if !strings.Contains(item.Text, "<blockquote expandable><b>📌 精选挂牌") ||
+		len(item.Keys) == 0 || len(item.Keys[0]) != 2 || item.Keys[0][0].Style != telegram.Primary ||
+		item.Keys[0][0].Copy == nil || !strings.HasPrefix(item.Keys[0][0].Copy.Text, "/w <Seller> ") ||
+		item.Keys[0][1].Copy == nil || !strings.HasPrefix(item.Keys[0][1].Copy.Text, "/w Buyer ") {
+		t.Fatal(item)
+	}
+	orderPage := d.press(item, "查看订单")
+	if !strings.Contains(orderPage.Text, "1/1 页") || len(orderPage.Keys[0]) != 2 ||
+		orderPage.Keys[0][0].Copy == nil || orderPage.Keys[0][1].Copy == nil {
+		t.Fatal(orderPage)
+	}
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	rawSession, err := b.Store.Session(ctx, key, time.Now())
+	var session session
+	if err != nil || json.Unmarshal(rawSession, &session) != nil || session.Quote == nil {
+		t.Fatal("missing item quote", err)
+	}
+	session.Quote.At = time.Now().Add(-2 * domain.QuoteFreshness)
+	i := interaction{bot: b, key: key, now: time.Now(), session: session}
+	if err := i.itemPage(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range i.result.Keys {
+		for _, btn := range row {
+			if btn.Copy != nil {
+				t.Fatal("stale quote offered a contact button")
+			}
+		}
+	}
+
+	r := domain.Rule{ID: "smart-layout", Slug: "burston_prime_set", Mode: domain.SmartLow, Side: "sell", Enabled: true}
+	if err := b.Store.BootstrapRules(ctx, []domain.Rule{r}, "dest", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	o := domain.Order{Side: "sell", Platinum: 80, Quantity: 1, User: domain.User{Name: "<Seller>", Status: "ingame"}}
+	notice := domain.IntelligenceNotification(domain.Item{Name: "伯斯顿 Prime 整套", EnglishName: "Burston Prime Set"}, r, o,
+		time.Now(), 100, 36, 3*time.Hour, domain.Distribution{Median: 100, P10: 85}, 85, "entered_discount_zone")
+	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: r.ID, Slug: r.Slug, Revision: 1}, notice)
+	if !strings.Contains(notice, "<blockquote expandable>") || len(keys) != 3 ||
+		keys[0][0].Copy == nil || !strings.HasPrefix(keys[0][0].Copy.Text, "/w <Seller> ") ||
+		keys[2][2].Style != telegram.Success {
+		t.Fatalf("notice=%s keys=%+v", notice, keys)
 	}
 }
 
@@ -900,13 +1150,13 @@ func TestTelegramInteractionAuditFixes(t *testing.T) {
 	}
 	r := rules[0]
 	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: r.ID, Revision: r.Revision, Slug: r.Slug, NewLow: false}, "alert\n/w Seller Hi!")
-	if strings.Contains(keys[1][0].Text, "目标价") || !strings.HasSuffix(keys[1][0].Data, ":edit") {
-		t.Fatalf("unexpected intelligent alert button: %+v", keys[1][0])
+	if strings.Contains(keys[2][0].Text, "目标价") || !strings.HasSuffix(keys[2][0].Data, ":edit") {
+		t.Fatalf("unexpected intelligent alert button: %+v", keys[2][0])
 	}
 	// Clicking notification button from another message sends a fresh nav message with toast.
 	b.limits = nil
 	res := d.step(telegram.Update{Callback: &telegram.Callback{
-		ID: "cb-alert", Data: keys[1][1].Data, From: telegram.User{ID: owner},
+		ID: "cb-alert", Data: keys[2][1].Data, From: telegram.User{ID: owner},
 		Message: &telegram.Message{ID: 500, Chat: telegram.Chat{ID: owner, Type: "private"}},
 	}})
 	if !res.NewMessage || res.Toast != "已暂停监控" || !strings.Contains(res.Text, "已暂停") {
@@ -954,7 +1204,7 @@ func TestTelegramInteractionAuditFixes(t *testing.T) {
 	}
 }
 
-func TestTradeConfirmationNotificationAndActualProceeds(t *testing.T) {
+func TestNotificationCompletesMonitoringAndOldTradesAreReadOnly(t *testing.T) {
 	b, d := interactionFixture(t)
 	ctx := t.Context()
 	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
@@ -968,35 +1218,51 @@ func TestTradeConfirmationNotificationAndActualProceeds(t *testing.T) {
 	}
 	eventID := int64(73)
 	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: rule.ID, Revision: rule.Revision, Slug: rule.Slug, EventKind: "price_event", EventID: &eventID}, "市场挂牌 36 p")
-	complete := d.click(keys[1][2].Data, owner)
-	d.press(complete, "记录实际交易并完成")
-	preview := d.text("2 20 -- 确认实际总价")
-	if !strings.Contains(preview.Text, "总白金 20 p") {
-		t.Fatal(preview.Text)
+	if keys[2][2].Text != "✅ 完成监控" {
+		t.Fatal(keys)
 	}
-	before, err := b.Store.Trades(ctx, key)
-	if err != nil || len(before) != 0 {
-		t.Fatal(before, err)
+	d.click(keys[2][2].Data, owner)
+	done, err := b.Store.Rule(ctx, rule.ID, false)
+	if err != nil || done.Lifecycle() != "completed" || done.TradePrice != nil {
+		t.Fatal(done, err)
 	}
-	confirmation := d.button(preview, "确认记录")
-	if response := d.press(preview, "确认记录"); !strings.Contains(response.Text, "已完成监控") {
-		t.Fatal(response.Text)
+	if rows, err := b.Store.Trades(ctx, key); err != nil || len(rows) != 0 {
+		t.Fatal(rows, err)
 	}
-	b.limits = nil
-	if again := d.click(confirmation, owner); again.Toast == "" {
-		t.Fatal(again)
+	if stale := d.click(keys[2][2].Data, owner); stale.Toast == "" {
+		t.Fatal("completed rule accepted a stale notification", stale)
 	}
-	p := d.text("/trade buy burston_prime_set 1 15")
-	d.press(p, "确认记录")
-	p = d.text("/trade sell burston_prime_set 2 32 -- @sheet")
-	d.press(p, "确认记录")
-	p = d.text("/trade")
-	if !strings.Contains(p.Text, "实际购入 35 p") || !strings.Contains(p.Text, "已实现收益 +12 p") || !strings.Contains(p.Text, "剩余已知成本 15 p") {
-		t.Fatal(p.Text)
+	// An upgraded database may contain transactions recorded by previous versions.
+	trade := domain.Trade{ID: "old-buy", Item: domain.PositionItem{Slug: rule.Slug, ItemID: "set"},
+		Kind: domain.TradeBuy, Quantity: 2, Platinum: new(int64(20)), At: time.Now(), Notes: "@sheet",
+		RuleID: rule.ID, EventKind: "price_event", EventID: &eventID}
+	if err := b.Store.SaveTrade(ctx, key, storage.TradeChange{Trade: trade}, time.Now()); err != nil {
+		t.Fatal(err)
 	}
-	trades, err := b.Store.Trades(ctx, key)
-	if err != nil || len(trades) != 3 || trades[0].EventID == nil || *trades[0].EventID != 73 || trades[0].RuleID != rule.ID {
-		t.Fatal(trades, err)
+	if response := d.text("/trade buy burston_prime_set 1 15"); !strings.Contains(response.Text, "交易录入已停止") {
+		t.Fatal(response)
+	}
+	archive := d.text("/trade")
+	journal := d.press(archive, "交易历史")
+	detail := d.press(journal, "burston_prime_set")
+	if !strings.Contains(archive.Text, "只读") || !strings.Contains(detail.Text, "总白金 20 p") {
+		t.Fatal(archive, detail)
+	}
+	for _, row := range detail.Keys {
+		for _, button := range row {
+			if strings.Contains(button.Text, "更正") || strings.Contains(button.Text, "撤销") {
+				t.Fatal(detail)
+			}
+		}
+	}
+	// A persisted callback from the old UI must no longer write.
+	old := interaction{bot: b, key: key, now: time.Now()}
+	if err := old.action(ctx, "ledger-void old-buy"); err != nil || old.result.Toast == "" {
+		t.Fatal(old.result, err)
+	}
+	rows, err := b.Store.Trades(ctx, key)
+	if err != nil || len(rows) != 1 || rows[0].Revision != 1 || rows[0].Voided {
+		t.Fatal(rows, err)
 	}
 	analysis := interaction{bot: b, key: key, now: time.Now(), analysisKind: "ledger-export", analysisPeriod: "trades"}
 	analysis.loadLedgerExport(ctx)
@@ -1535,7 +1801,7 @@ func TestBotAuditRegressionsRoundTwo(t *testing.T) {
 		t.Fatal(err)
 	}
 	keys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: rule.ID, Revision: 1, Slug: "burston_prime_set"}, localized)
-	if len(keys) < 3 || len(keys[2]) < 2 || keys[2][1].Copy == nil || keys[2][1].Copy.Text != "/w <Seller> Hi!" {
+	if len(keys) < 3 || len(keys[0]) < 2 || keys[0][0].Copy == nil || keys[0][0].Copy.Text != "/w <Seller> Hi!" {
 		t.Fatalf("NotificationKeys did not extract unescaped whisper: %+v", keys)
 	}
 

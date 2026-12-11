@@ -16,6 +16,7 @@ import (
 	"formawatch/internal/httpx"
 	"formawatch/internal/market/ws"
 	"formawatch/internal/metrics"
+	"formawatch/internal/telegram"
 )
 
 func (b *Bot) marketError(ctx context.Context, err error) {
@@ -290,7 +291,8 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		metaLines = append(metaLines, doneLine)
 	}
 
-	text := header + "\n\n<blockquote>" + strings.Join(priceLines, "\n") + "</blockquote>\n\n<blockquote>" + strings.Join(metaLines, "\n") + "</blockquote>"
+	text := header + "\n\n" + telegram.Quote(strings.Join(priceLines, "\n")) +
+		"\n\n" + telegram.ExpandableQuote("<b>筛选条件与执行详情</b>\n"+strings.Join(metaLines, "\n"))
 	rows := [][]choice{
 		{ruleChoice(r, "💰 当前价格", "price"), ruleChoice(r, "📈 历史行情", "history"), ruleChoice(r, "🧪 策略回测", "backtest")},
 	}
@@ -306,12 +308,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		if r.Enabled {
 			operation, label = "pause", "⏸ 暂停"
 		}
-		complete := "✅ 已购入"
-		if r.Side == "buy" {
-			complete = "✅ 已售出"
-		}
-		rows = append(rows, []choice{ruleChoice(r, complete, "complete"), ruleChoice(r, "📒 记录实际交易并完成", "trade")})
-		rows = append(rows, []choice{ruleChoice(r, label, operation), ruleChoice(r, "🗑 删除", "unwatch")})
+		rows = append(rows, []choice{ruleChoice(r, label, operation), ruleChoice(r, "✅ 完成监控", "complete"), ruleChoice(r, "🗑 删除", "unwatch")})
 	}
 	if r.SupportsRealtime() && r.CompletedAt.IsZero() {
 		next := "hybrid"
@@ -453,14 +450,16 @@ func analysisLabel(kind string) string {
 		return "参数比较"
 	case "replay-chart", "chart":
 		return "历史图表"
-	case "export", "replay-export", "ledger-export":
+	case "market-history", "market-chart":
+		return "市场历史"
+	case "export", "market-export", "replay-export", "ledger-export":
 		return "CSV 导出"
-	case "screen-run", "screen-refresh":
+	case "screen-run", "screen-refresh", "screen-market":
 		return "市场筛选"
 	case "opportunity":
 		return "机会评分"
 	case "ledger-view":
-		return "交易账本"
+		return "旧交易历史"
 	case "digest":
 		return "市场简报"
 	default:

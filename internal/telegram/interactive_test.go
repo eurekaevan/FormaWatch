@@ -122,11 +122,16 @@ func TestTelegramAuditRegressions(t *testing.T) {
 
 func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
 	var modes []string
+	var fallbackTexts []string
 	c := New(testhttp.URL, "1:secret", "42", testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/bot1:secret/sendMessage", "/bot1:secret/editMessageText":
 			var body struct {
 				ParseMode string `json:"parse_mode"`
+				Text      string `json:"text"`
+				Markup    struct {
+					Inline Keyboard `json:"inline_keyboard"`
+				} `json:"reply_markup"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			modes = append(modes, body.ParseMode)
@@ -134,6 +139,14 @@ func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				_, _ = fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: can't parse entities: Unsupported start tag \"seller\""}`)
 				return
+			}
+			fallbackTexts = append(fallbackTexts, body.Text)
+			if body.Text == "详情\n<Seller>" {
+				keys := body.Markup.Inline
+				if len(keys) != 1 || len(keys[0]) != 1 || keys[0][0].Style != Primary ||
+					keys[0][0].Copy == nil || keys[0][0].Copy.Text != "/w <Seller> hi" || keys[0][0].Data != "" {
+					t.Errorf("copy button changed during retry: %+v", keys)
+				}
 			}
 			_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":7}}`)
 		default:
@@ -146,14 +159,25 @@ func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
 	if err := c.EditText(t.Context(), 42, 7, "legacy <Seller>", nil); err != nil {
 		t.Fatalf("HTML fallback EditText failed: %v", err)
 	}
-	if strings.Join(modes, ",") != "HTML,,HTML," {
+	card := ExpandableQuote("<b>详情</b>\n<code>&lt;Seller&gt;</code>")
+	keys := Keyboard{{{Text: "复制", Style: Primary, Copy: &CopyText{Text: "/w <Seller> hi"}}}}
+	if id, err := c.SendKeyboard(t.Context(), 42, card, keys); err != nil || id != 7 {
+		t.Fatalf("expandable card fallback Send failed: id=%d err=%v", id, err)
+	}
+	if err := c.EditText(t.Context(), 42, 7, card, keys); err != nil {
+		t.Fatalf("expandable card fallback EditText failed: %v", err)
+	}
+	if strings.Join(modes, ",") != "HTML,,HTML,,HTML,,HTML," {
 		t.Fatalf("unexpected parse_mode retry sequence: %v", modes)
+	}
+	if got := strings.Join(fallbackTexts, "|"); got != "legacy <Seller>|legacy <Seller>|详情\n<Seller>|详情\n<Seller>" {
+		t.Fatalf("unexpected plain-text retries: %q", got)
 	}
 
 	// FitHTML preserves tags, entities, UTF-16 limit, and auto-closes open tags.
-	src := "<b>标题</b>\n<blockquote>🔥 &lt;Seller&gt; " + strings.Repeat("价", 60) + "</blockquote>"
-	fitted := FitHTML(src, 60, "…")
-	if UTF16Len(fitted) > 60 {
+	src := "<b>标题</b>\n" + ExpandableQuote("🔥 &lt;Seller&gt; "+strings.Repeat("价", 60))
+	fitted := FitHTML(src, 64, "…")
+	if UTF16Len(fitted) > 64 {
 		t.Fatalf("FitHTML exceeded limit: utf16=%d text=%q", UTF16Len(fitted), fitted)
 	}
 	if !strings.HasSuffix(fitted, "</blockquote>…") || !strings.Contains(fitted, "&lt;Seller&gt;") {

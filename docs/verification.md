@@ -454,3 +454,15 @@ v0.6.0 双架构以同一大库夹具和未 checkpoint 的 WAL 验证升级。�
 - **混合负载对照**。按用户要求停止后续压测。逐次记录价格写入耗时的独立探针只完成第一组正常监控，配对的混合组运行中止，后续组未启动。价格写入 P95 增幅是否符合 25% 目标仍待验证。 [探针日志](../dist/v0.7.0-evidence/price-probe-vm.log) · [正常监控原始耗时](../dist/v0.7.0-evidence/price-probe-1-baseline/price-commit-ns.json)
 - **长期运行**。真实 24 小时验收按用户要求跳过，72 小时验收也未执行。长期资源趋势缺少对应墙钟时长的证据。
 - **正式发布**。本地隔离升级矩阵已通过。托管 CI 和生产验收仍待验证，正式 v0.7.0 尚未发布。
+
+## v0.7.5 · Market Statistics, Telegram UX & Clean Uninstall
+
+核验日期为 2026-12-11，环境为 Linux x86_64、Go 1.27.4。
+
+| 项目 | 验证方式与结果 |
+|---|---|
+| 静态检查与发布配置 | `go mod verify`、`go vet -mod=readonly ./...`、`golangci-lint run --modules-download-mode=readonly`（0 issues）、`goreleaser check` 全部通过 |
+| 双架构静态构建与 CLI 烟雾检查 | `CGO_ENABLED=0` 静态构建 `linux/amd64` 与 `linux/arm64` 二进制以及 `cmd/api-probe`、`cmd/ws-probe` 均通过；`formawatch version` 输出 `0.7.5`，`validate` 与 `validate --database-path` 在 `formawatch.example.toml` 与 `deploy/formawatch.toml` 上通过 |
+| 全量竞态测试与有界基准 | `go test -mod=readonly -race -count=1 -timeout=5m ./...` 全部 13 个测试包通过（含市场历史缓存/协议校验/预算隔离/失败退避、市场历史与图表/CSV/简报/涨跌筛选交互、可展开引用纯文本回退与原生按钮样式、统一「完成监控」与只读 `/trade` 归档、以及旧 `holdings` 简报等待重选池回归）；`FW_BENCH_COUNT=1 FW_BENCH_TIME=1x FW_BENCH_PROFILES=0 bash tests/perf/benchmark.sh` 通过 |
+| 部署脚本检查 | `deploy/*.sh`、`tests/deploy/*.sh`、`tests/perf/*.sh` 全部通过 `bash -n` 语法检查；`bash deploy/install.sh --help` 输出包含 `uninstall --yes [--database FILE]` |
+| 未覆盖边界 | 本次本地验证未在 root + systemd 虚拟机执行 `tests/deploy/systemd-upgrade.sh` 端到端升级/回滚/卸载场景，亦未连接线上 Warframe Market、Telegram Bot 或生产 VPS（交由托管 GitHub Actions CI 矩阵与正式发布流程验收） |

@@ -25,7 +25,7 @@ func (s *Store) DigestPreference(ctx context.Context, key BotKey) (DigestPrefere
 }
 
 func (s *Store) EnabledDigests(ctx context.Context, bot string) ([]DigestPreference, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT user_id,cadence,zone,pool,minute,enabled,revision FROM digest_preferences WHERE bot=? AND enabled=1 ORDER BY user_id`, bot)
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id,cadence,zone,pool,minute,enabled,revision FROM digest_preferences WHERE bot=? AND enabled=1 AND pool<>'holdings' ORDER BY user_id`, bot)
 	if err != nil {
 		return nil, err
 	}
@@ -90,7 +90,7 @@ func (s *Store) ClaimDigest(ctx context.Context, bot, destination string, now ti
 		}
 		var generated int64
 		err := tx.QueryRowContext(ctx, `SELECT d.id,d.user_id,d.text,d.attempts,d.generated_at FROM digest_deliveries d
-		JOIN digest_preferences p ON p.bot=d.bot AND p.user_id=d.user_id AND p.enabled=1 AND p.revision=d.preference_revision
+		JOIN digest_preferences p ON p.bot=d.bot AND p.user_id=d.user_id AND p.enabled=1 AND p.pool<>'holdings' AND p.revision=d.preference_revision
 		WHERE d.bot=? AND d.state='queued' AND d.next_attempt<=? AND COALESCE((SELECT value FROM service_state WHERE key=?),0)<=?
 		AND NOT EXISTS(SELECT 1 FROM notifications WHERE destination=? AND state='queued' AND next_attempt<=?) ORDER BY d.next_attempt,d.id LIMIT 1`, bot, at, "telegram_until:"+destination, at, destination, at).Scan(&n.ID, &n.Recipient, &n.Text, &n.Attempts, &generated)
 		if errors.Is(err, sql.ErrNoRows) {

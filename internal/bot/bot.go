@@ -395,14 +395,7 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
 				return err
 			}
 			action.SaveSession, action.Preference, action.Rule = i.save, i.pref, i.change
-			action.Trade = i.tradeChange
 			action.Digest = i.digest
-			if i.tradeChange != nil {
-				action.ResolveTrade = func(err error) ([]byte, []byte, error) {
-					_ = i.view(tradeError(err), "menu", []choice{button("我的交易", "cmd trade"), button("主菜单", "cmd start")})
-					return i.marshal()
-				}
-			}
 			action.Collections, action.Batch = i.collections, i.batch
 			action.RealtimeEnabled = i.realtimeEnabled
 			if i.result.Text != "" {
@@ -530,19 +523,15 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notifi
 	case ruleErr == nil && r.WatchMode().Intelligent():
 		edit = telegram.Button{Text: "⚙️ 调整设置", Data: prefix + "edit"}
 	}
-	label := "✅ 已购入"
-	if ruleErr == nil && r.Side == "buy" {
-		label = "✅ 已售出"
-	}
 	keys := telegram.Keyboard{
-		{{Text: "🔄 刷新价格", Data: prefix + "price"}, {Text: "📋 查看监控", Data: prefix + "detail"}},
-		{edit, {Text: "⏸ 暂停监控", Data: prefix + "pause"}, {Text: label, Data: prefix + "complete"}},
 		{{Text: "🌐 Warframe Market", URL: itemURL(slug)}},
+		{{Text: "🔄 刷新价格", Data: prefix + "price"}, {Text: "📋 查看监控", Data: prefix + "detail"}},
+		{edit, {Text: "⏸ 暂停监控", Data: prefix + "pause"}, {Text: "✅ 完成监控", Data: prefix + "complete", Style: telegram.Success}},
 	}
 	for _, line := range strings.Split(text, "\n") {
 		plain := strings.TrimSpace(telegram.StripHTML(line))
 		if strings.HasPrefix(plain, "/w ") && utf16Len(plain) <= 256 {
-			keys[2] = append(keys[2], telegram.Button{Text: "📋 复制联系指令", Copy: &telegram.CopyText{Text: plain}})
+			keys[0] = append([]telegram.Button{{Text: "📋 复制联系指令", Style: telegram.Primary, Copy: &telegram.CopyText{Text: plain}}}, keys[0]...)
 			break
 		}
 	}
@@ -581,7 +570,7 @@ func lifecycleIcon(r domain.Rule) string {
 }
 
 func safeStoredNotice(text string) string {
-	if strings.Contains(text, "<b>") || strings.Contains(text, "<blockquote>") {
+	if strings.Contains(text, "<b>") || strings.Contains(text, "<blockquote>") || strings.Contains(text, "<blockquote expandable>") {
 		return text
 	}
 	return esc(text)
