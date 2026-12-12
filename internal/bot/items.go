@@ -15,9 +15,15 @@ import (
 	"formawatch/internal/telegram"
 )
 
+type itemPrices struct {
+	domain.Quote
+	SellUnit, BuyUnit int
+}
+
 type itemQuote struct {
 	Examples       []domain.Order
-	Prices         domain.Quote
+	Prices         itemPrices
+	ByStatus       map[string]itemPrices
 	At             time.Time
 	Cached, Failed bool
 }
@@ -35,7 +41,7 @@ func filterDescription(r domain.Rule) string {
 		crossplay = "开启跨平台"
 	}
 	return fmt.Sprintf("%s · %s · %s · 库存 ≥%d · %s",
-		strings.ToUpper(r.Platform), crossplay, filterStatus(r.Status), r.MinQuantity, sourceLabel(r.Source))
+		strings.ToUpper(r.Platform), crossplay, filterStatus(r.Status), r.MinQuantity, sourceLabel(r.Query().Source))
 }
 
 func attributes(r domain.Rule) string {
@@ -215,18 +221,65 @@ func (i *interaction) recordPriceSample(ctx context.Context, r domain.Rule, samp
 }
 
 func summarizeItemQuote(r domain.Rule, sample market.Snapshot) *itemQuote {
-	q := &itemQuote{Prices: domain.Summarize(r, sample.Orders), At: sample.At, Cached: sample.Cached}
-	orders := slices.DeleteFunc(slices.Clone(sample.Orders), func(o domain.Order) bool { return !r.Eligible(o) })
+	q := &itemQuote{At: sample.At, Cached: sample.Cached, ByStatus: make(map[string]itemPrices, 3)}
+	all := r
+	all.Status = "any"
+	orders := slices.DeleteFunc(slices.Clone(sample.Orders), func(o domain.Order) bool {
+		return !quoteEligible(all, o)
+	})
 	sortOrders(orders)
-	count := map[string]int{}
 	for _, o := range orders {
-		if count[o.Side] >= 2 {
+		status := o.User.Status
+		switch status {
+		case "ingame", "online", "offline":
+			group := q.ByStatus[status]
+			group.add(o)
+			q.ByStatus[status] = group
+		}
+		if !r.MatchesStatus(status) {
 			continue
 		}
-		count[o.Side]++
-		q.Examples = append(q.Examples, o)
+		if q.Prices.add(o) <= 2 {
+			q.Examples = append(q.Examples, o)
+		}
 	}
 	return q
+}
+
+func quoteEligible(r domain.Rule, o domain.Order) bool {
+	if r.WatchMode().Intelligent() {
+		return r.SeriesOrder(o)
+	}
+	return r.Eligible(o)
+}
+
+// Orders are sorted best first, so the price and unit describe the same listing.
+func (p *itemPrices) add(o domain.Order) int {
+	if o.Side == "sell" {
+		if p.Sell.Count == 0 {
+			price := o.Platinum
+			p.Sell.Min, p.SellUnit = &price, max(1, o.PerTrade)
+		}
+		p.Sell.Count++
+		return p.Sell.Count
+	}
+	if p.Buy.Count == 0 {
+		price := o.Platinum
+		p.Buy.Max, p.BuyUnit = &price, max(1, o.PerTrade)
+	}
+	p.Buy.Count++
+	return p.Buy.Count
+}
+
+func listingPrice(price *int, unit int, locale string) string {
+	value := priceValue(price)
+	if unit <= 1 {
+		return value
+	}
+	if locale == "en" {
+		return fmt.Sprintf("%s / %d items", value, unit)
+	}
+	return fmt.Sprintf("%s / %d 件", value, unit)
 }
 
 func sortOrders(orders []domain.Order) {
@@ -287,11 +340,53 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			if locale == "en" {
 				format = "💰 <b>Lowest ask %s</b> · <b>Highest bid %s</b>\n📊 Eligible sells <code>%d</code> · buys <code>%d</code>\n🕒 Collected <code>%s</code>"
 			}
-			line := fmt.Sprintf(format, esc(priceValue(q.Prices.Sell.Min)), esc(priceValue(q.Prices.Buy.Max)), q.Prices.Sell.Count, q.Prices.Buy.Count, esc(i.time(ctx, q.At)))
+			heading := "当前筛选 · " + filterStatus(r.Status)
+			if locale == "en" {
+				heading = "Current filter · " + r.Status
+				if r.Status == "online" {
+					heading = "Current filter · Online or in game"
+				}
+			}
+			quoteLines = append(quoteLines, "<b>"+esc(heading)+"</b>")
+			line := fmt.Sprintf(format,
+				listingPrice(q.Prices.Sell.Min, q.Prices.SellUnit, locale),
+				listingPrice(q.Prices.Buy.Max, q.Prices.BuyUnit, locale),
+				q.Prices.Sell.Count, q.Prices.Buy.Count, esc(i.time(ctx, q.At)))
 			if q.Cached {
 				line += " · <i>缓存</i>"
 			}
 			quoteLines = append(quoteLines, line)
+			if !q.Failed && q.Prices.Sell.Count+q.Prices.Buy.Count == 0 {
+				empty := "当前筛选条件下暂无订单。"
+				if locale == "en" {
+					empty = "No orders match the current filter."
+				}
+				quoteLines = append(quoteLines, "<i>"+empty+"</i>")
+			}
+			if q.ByStatus != nil {
+				heading := "<b>平台状态挂牌价</b> · 全部状态"
+				row := "%s · 最低卖价 %s（%d 单） · 最高买价 %s（%d 单）"
+				labels := [3]string{"游戏内在线", "网站在线", "离线"}
+				if locale == "en" {
+					heading = "<b>Listings by market status · All statuses</b>"
+					row = "%s · Lowest ask %s (%d) · Highest bid %s (%d)"
+					labels = [3]string{"In game", "Online", "Offline"}
+				}
+				if r.Query().Source == "top" {
+					if locale == "en" {
+						heading += " · /top sample only"
+					} else {
+						heading += " · /top 有限样本"
+					}
+				}
+				quoteLines = append(quoteLines, heading)
+				for n, status := range []string{"ingame", "online", "offline"} {
+					p := q.ByStatus[status]
+					quoteLines = append(quoteLines, fmt.Sprintf(row, labels[n],
+						listingPrice(p.Sell.Min, p.SellUnit, locale), p.Sell.Count,
+						listingPrice(p.Buy.Max, p.BuyUnit, locale), p.Buy.Count))
+				}
+			}
 		}
 		if q.Failed {
 			if q.At.IsZero() {
@@ -299,8 +394,6 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			} else {
 				quoteLines = append(quoteLines, "⚠️ 刷新失败，以上为上次报价。")
 			}
-		} else if !q.At.IsZero() && q.Prices.Sell.Count+q.Prices.Buy.Count == 0 {
-			quoteLines = append(quoteLines, "<i>当前没有符合条件的订单。</i>")
 		}
 		if len(quoteLines) > 0 {
 			text += "\n\n<blockquote>" + strings.Join(quoteLines, "\n") + "</blockquote>"
@@ -317,8 +410,8 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			if o.Side == "buy" {
 				badge = "🟢"
 			}
-			exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%d p</b> · %s · %s · 库存 <code>%d</code>",
-				badge, sideLabel(o.Side), o.Platinum, esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+			exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%s</b> · %s · %s · 库存 <code>%d</code>",
+				badge, sideLabel(o.Side), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
 		}
 		text += "\n\n" + telegram.ExpandableQuote(fmt.Sprintf("<b>📌 精选挂牌 · %d 条</b>\n", len(exampleLines))+strings.Join(exampleLines, "\n"))
 		now := time.Now()
@@ -379,7 +472,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			[]choice{button("🧠 智能监控", "intelligence-menu"), button("📊 市场分析", "analysis-menu")},
 		)
 	}
-	rows = append(rows, []choice{button("📋 查看订单", "item-orders top 0"), button("📈 历史行情", "item-history"), button("🔄 刷新价格", "item-refresh")})
+	rows = append(rows, []choice{button("📋 查看订单", "item-orders "+r.Query().Source+" 0"), button("📈 历史行情", "item-history"), button("🔄 刷新价格", "item-refresh")})
 	filterRow := []choice{button("🎛 报价过滤", "item-filters")}
 	if attributesReady {
 		filterRow = append(filterRow, button(favorite, "favorite"), button("🗂 商品池", "screen-add"))
@@ -489,7 +582,7 @@ func (i *interaction) orderRule() domain.Rule {
 		return i.analysisRule()
 	}
 	r := i.session.Item
-	if i.orderSource == "all" || r.HasExtraVariant() || r.Status == "offline" {
+	if r.WatchMode() == domain.NewLow || i.orderSource == "all" || r.HasExtraVariant() || r.Status == "offline" {
 		r.Source = "all"
 	} else if i.orderSource == "top" {
 		r.Source = "top"
@@ -537,7 +630,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		if i.orderExact {
 			return !r.SeriesOrder(o) || o.Quantity < r.TradeUnit()
 		}
-		return !r.Eligible(o)
+		return !quoteEligible(r, o)
 	})
 	sortOrders(orders)
 	start, end, last := pageBounds(len(orders), page, 6)
@@ -546,8 +639,9 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	if err != nil {
 		return i.say(err.Error())
 	}
+	locale := i.locale(ctx)
 	text := fmt.Sprintf("📋 <b>%s</b> · <code>%d</code> 条 · %d/%d 页\n<i>%s · 采集 %s",
-		esc(displayName(item, i.locale(ctx))), len(orders), page+1, last+1, esc(sourceLabel(r.Source)), esc(i.time(ctx, sample.At)))
+		esc(displayName(item, locale)), len(orders), page+1, last+1, esc(sourceLabel(r.Query().Source)), esc(i.time(ctx, sample.At)))
 	if sample.Cached {
 		text += " · 缓存"
 	}
@@ -560,8 +654,8 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		if o.Side == "buy" {
 			badge = "🟢"
 		}
-		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%d p</b> · %s · %s · 库存 <code>%d</code>",
-			start+n+1, badge, sideLabel(o.Side), o.Platinum, esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%s</b> · %s · %s · 库存 <code>%d</code>",
+			start+n+1, badge, sideLabel(o.Side), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
 		trade := domain.TradeCommand(item.Name("en"), o)
 		if btn, ok := copyContact(fmt.Sprintf("复制 #%d · %s %d p", start+n+1, sideLabel(o.Side), o.Platinum), trade); ok {
 			copies = append(copies, btn)
@@ -584,7 +678,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		navRow = append([]choice{button("📊 市场分析", "analysis-menu")}, navRow...)
 	} else if r.Source != "all" {
 		navRow = append([]choice{button("📋 完整可见订单", "item-orders all 0")}, navRow...)
-	} else if !r.HasExtraVariant() && r.Status != "offline" {
+	} else if r.WatchMode() != domain.NewLow && !r.HasExtraVariant() && r.Status != "offline" {
 		navRow = append([]choice{button("⚡ 有限样本", "item-orders top 0")}, navRow...)
 	}
 	rows = append(rows, pager(page, last, command+" "+source+" "), navRow)
@@ -593,8 +687,11 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 
 func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) error {
 	r := i.session.Item
-	r.ID, r.Mode, r.Side, r.Target = "quote", domain.Threshold, "sell", 1
-	r.PerTrade, r.Signal, r.Execution, r.Priority = 0, domain.SignalPolicy{}, "", 0
+	if !r.WatchMode().Intelligent() {
+		r.ID, r.Mode, r.Side, r.Target = "quote", domain.Threshold, "sell", 1
+		r.PerTrade, r.Signal = 0, domain.SignalPolicy{}
+	}
+	r.Execution, r.Priority = "", 0
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
 		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "source"}, key) {

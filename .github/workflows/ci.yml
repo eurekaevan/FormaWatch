@@ -76,7 +76,10 @@ jobs:
       - name: Check GoReleaser configuration
         run: goreleaser check
       - name: Build both Linux release archives
-        run: goreleaser release --skip=publish,announce,validate
+        run: |
+          goreleaser release --skip=publish,announce,validate
+          cp deploy/install.sh dist/install.sh
+          (cd dist && sha256sum install.sh >> checksums.txt)
         env:
           GORELEASER_CURRENT_TAG: v${{ steps.version.outputs.version }}
       - name: Verify archives and run AMD64 release binary
@@ -89,6 +92,7 @@ jobs:
           path: |
             dist/formawatch_*_linux_*.tar.gz
             dist/checksums.txt
+            dist/install.sh
           if-no-files-found: error
           overwrite: true
           compression-level: 0

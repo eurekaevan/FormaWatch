@@ -168,9 +168,17 @@ func TestItemFirstQuickWatchAndPreferences(t *testing.T) {
 	if err != nil || other.Zone != "" || len(other.Watch) > 0 {
 		t.Fatal(other, err)
 	}
+	b.Config.Telegram.DefaultTimezone = "Asia/Tokyo"
+	user := &interaction{bot: b, key: key}
+	if got := user.location(ctx).String(); got != "Asia/Taipei" {
+		t.Fatalf("personal timezone overridden: %s", got)
+	}
 	restore := d.press(d.text("/settings"), "恢复默认值")
 	d.press(restore, "确认恢复")
-	p, err = (&interaction{bot: b, key: key}).preferences(ctx)
+	if got := user.location(ctx).String(); got != "Asia/Tokyo" {
+		t.Fatalf("default timezone not restored: %s", got)
+	}
+	p, err = user.preferences(ctx)
 	if err != nil || p.Zone != "" || len(p.Watch) > 0 {
 		t.Fatal(p, err)
 	}
@@ -598,6 +606,7 @@ func TestQuoteRefreshUsesRuleFiltersAndOrderCopy(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[
 		 {"id":"right","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":10,"platinum":21,"quantity":2,"user":{"ingameName":"Seller","status":"ingame"}},
 		 {"id":"wrong","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":0,"platinum":4,"quantity":2,"user":{"ingameName":"DifferentRank","status":"ingame"}},
+		 {"id":"website","updatedAt":"2026-12-07T00:00:00Z","type":"buy","rank":10,"platinum":16,"quantity":2,"user":{"ingameName":"WebsiteBuyer","status":"online"}},
 		 {"id":"wrong-status","updatedAt":"2026-12-07T00:00:00Z","type":"sell","rank":10,"platinum":2,"quantity":2,"user":{"ingameName":"Offline","status":"offline"}}
 	 ],"error":null}`)
 	})
@@ -618,15 +627,27 @@ func TestQuoteRefreshUsesRuleFiltersAndOrderCopy(t *testing.T) {
 	if !strings.Contains(result.Text, "最低卖价 21 p") || strings.Contains(result.Text, "DifferentRank") || strings.Contains(result.Text, "Offline") {
 		t.Fatal(result.Text)
 	}
+	for _, want := range []string{
+		"游戏内在线 · 最低卖价 21 p（1 单）",
+		"网站在线 · 最低卖价 —（0 单） · 最高买价 16 p（1 单）",
+		"离线 · 最低卖价 2 p（1 单）",
+	} {
+		if !strings.Contains(result.Text, want) {
+			t.Fatalf("missing %q in %s", want, result.Text)
+		}
+	}
 	result = d.press(result, "刷新价格")
 	if requests.Load() != 2 {
 		t.Fatal(requests.Load())
 	}
 	result = d.press(result, "查看订单")
+	if !strings.Contains(result.Text, "完整可见订单") || strings.Contains(result.Text, "/top") {
+		t.Fatal(result.Text)
+	}
 	var copy string
 	for _, row := range result.Keys {
 		for _, key := range row {
-			if key.Copy != nil {
+			if key.Copy != nil && strings.HasPrefix(key.Copy.Text, "/w Seller ") {
 				copy = key.Copy.Text
 			}
 		}
@@ -1308,9 +1329,9 @@ func TestCustomPoolDoesNotFetchAndDigestFollowsLocalDate(t *testing.T) {
 	}
 	p := storage.DigestPreference{Cadence: "weekly", Zone: "Asia/Taipei", Minute: 7*60 + 45}
 	now := time.Date(2026, 12, 6, 23, 50, 0, 0, time.UTC)
-	period, from := digestPeriod(p, now)
-	if period != "weekly/2026-12-07" || from.Day() != 30 {
-		t.Fatal(period, from)
+	period, scheduled := digestPeriod(p, now)
+	if period != "weekly/2026-12-07" || !scheduled.Equal(now.Add(-5*time.Minute)) {
+		t.Fatal(period, scheduled)
 	}
 	for _, later := range []time.Time{now.Add(2 * time.Hour), now.Add(24 * time.Hour)} {
 		if period, _ := digestPeriod(p, later); period != "" {
@@ -1322,6 +1343,11 @@ func TestCustomPoolDoesNotFetchAndDigestFollowsLocalDate(t *testing.T) {
 	bKey, _ := digestPeriod(p, time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC))
 	if a != "daily/2026-11-01" || a != bKey {
 		t.Fatal(a, bKey)
+	}
+	p.Minute = 150
+	afterDST := time.Date(2026, 3, 9, 6, 30, 0, 0, time.UTC)
+	if key, at := digestPeriod(p, afterDST); key != "daily/2026-03-09" || !at.Equal(afterDST) {
+		t.Fatal(key, at)
 	}
 }
 
@@ -1743,12 +1769,12 @@ func TestBotAuditRegressionsRoundTwo(t *testing.T) {
 	ctx := t.Context()
 	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
 
-	// 1. digestPeriod midnight wrap computes `from` from scheduled time (24h prior), not ~48h prior.
+	// 1. digestPeriod midnight wrap returns the previous civil day’s scheduled time.
 	day2 := time.Date(2026, 9, 8, 0, 15, 0, 0, time.UTC)
-	period, from := digestPeriod(storage.DigestPreference{Cadence: "daily", Minute: 23*60 + 30, Zone: "UTC"}, day2)
-	wantFrom := time.Date(2026, 9, 6, 23, 30, 0, 0, time.UTC)
-	if period != "daily/2026-09-07" || !from.Equal(wantFrom) {
-		t.Fatalf("midnight wrap digestPeriod = (%q, %s), want (daily/2026-09-07, %s)", period, from, wantFrom)
+	period, scheduled := digestPeriod(storage.DigestPreference{Cadence: "daily", Minute: 23*60 + 30, Zone: "UTC"}, day2)
+	wantScheduled := time.Date(2026, 9, 7, 23, 30, 0, 0, time.UTC)
+	if period != "daily/2026-09-07" || !scheduled.Equal(wantScheduled) {
+		t.Fatalf("midnight wrap digestPeriod = (%q, %s), want (daily/2026-09-07, %s)", period, scheduled, wantScheduled)
 	}
 
 	// 2. opportunity ignores legacy/non-REST ReferenceQuote instead of zeroing a valid cached snapshot.
@@ -1810,5 +1836,51 @@ func TestBotAuditRegressionsRoundTwo(t *testing.T) {
 	errs := d.press(status, "最近异常")
 	if !strings.Contains(errs.Text, "Market 正常") {
 		t.Fatalf("ops errors printed blank Market status: %q", errs.Text)
+	}
+}
+
+func TestQuoteAndOrdersRespectTradeUnitAndSource(t *testing.T) {
+	b, d := interactionFixture(t)
+	client := testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v2/orders/item/burston_prime_set" {
+			t.Errorf("unexpected source %s", req.URL.Path)
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[
+			{"id":"single","type":"buy","platinum":20,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Single","status":"online"}},
+			{"id":"bulk","type":"buy","platinum":80,"perTrade":4,"quantity":8,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Bulk","status":"online"}}
+		]}`)
+	})
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, client)
+	b.Market.EnableCache(time.Minute)
+	for _, tc := range []struct {
+		mode                    domain.WatchMode
+		unit                    int
+		price, player, excluded string
+	}{
+		{domain.NewHigh, 1, "20 p", "Single", "Bulk"},
+		{domain.NewHigh, 4, "80 p / 4 件", "Bulk", "Single"},
+		{domain.Threshold, 0, "80 p / 4 件", "Bulk", ""},
+	} {
+		r := domain.Rule{ID: fmt.Sprintf("watch-%d", tc.unit), Slug: "burston_prime_set", Mode: tc.mode, Side: "buy", Source: "all", Platform: "pc", Language: "en", Status: "online", PerTrade: tc.unit, MinQuantity: 1, Interval: time.Minute, Enabled: true}
+		if tc.mode == domain.Threshold {
+			r.Target = 20
+		}
+		if err := b.Store.ChangeRule(t.Context(), storage.RuleChange{Rule: r}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		card := d.press(d.text("/list "+r.ID), "当前价格")
+		if strings.Count(card.Text, "最高买价 "+tc.price) != 2 || !strings.Contains(card.Text, tc.player) || tc.excluded != "" && strings.Contains(card.Text, tc.excluded) {
+			t.Fatal(card.Text)
+		}
+		orders := d.press(card, "查看订单")
+		if !strings.Contains(orders.Text, "完整可见订单") || !strings.Contains(orders.Text, tc.price) || tc.excluded != "" && strings.Contains(orders.Text, tc.excluded) {
+			t.Fatal(orders.Text)
+		}
+		if tc.unit == 4 {
+			filtered := d.press(d.press(d.press(orders, "返回商品"), "报价过滤"), "游戏内")
+			if !strings.Contains(filtered.Text, "当前筛选 · 游戏内在线") || !strings.Contains(filtered.Text, "当前筛选条件下暂无订单") || !strings.Contains(filtered.Text, "网站在线 · 最低卖价 —（0 单） · 最高买价 80 p / 4 件（1 单）") {
+				t.Fatal(filtered.Text)
+			}
+		}
 	}
 }

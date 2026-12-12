@@ -243,6 +243,8 @@ func TestPriceOneRankAndCommandParsing(t *testing.T) {
 	}
 	r := d.send("/price rolling_guard 0")
 	if strings.Contains(r.Text, "Mixed") || !strings.Contains(r.Text, "最低卖价 8 p") || !strings.Contains(r.Text, "/top 有限订单样本") ||
+		!strings.Contains(r.Text, "平台状态挂牌价</b> · 全部状态 · /top 有限样本") ||
+		!strings.Contains(r.Text, "网站在线 · 最低卖价 8 p（1 单）") ||
 		!strings.Contains(r.Text, "&lt;Seller&gt; · 网站在线") || strings.Contains(r.Text, "<Seller>") {
 		t.Fatal(r.Text)
 	}
@@ -400,7 +402,7 @@ func TestNewLowWizardAndResetConfirmation(t *testing.T) {
 		t.Fatal(r.Text)
 	}
 	rules, err := b.Store.Rules(t.Context())
-	if err != nil || len(rules) != 1 || rules[0].Target != 0 || rules[0].WatchMode() != domain.NewLow || rules[0].Source != "all" {
+	if err != nil || len(rules) != 1 || rules[0].Target != 0 || rules[0].WatchMode() != domain.NewLow || rules[0].Source != "all" || rules[0].Status != "online" {
 		t.Fatal(rules, err)
 	}
 	r := rules[0]
@@ -425,8 +427,31 @@ func TestNewLowWizardAndResetConfirmation(t *testing.T) {
 	if response := send("/watch rolling_guard new_low 0"); !strings.Contains(response.Text, "已添加新低价") {
 		t.Fatal(response.Text)
 	}
-	edit := send("/edit " + r.ID + " status=online")
+	edit := send("/edit " + r.ID + " status=ingame")
 	if !strings.Contains(edit.Text, "可比性") {
 		t.Fatal(edit.Text)
+	}
+}
+
+func TestRevokedReplyDiscardedBeforeCallbackOrMessage(t *testing.T) {
+	b, _ := fixture(t)
+	ctx := t.Context()
+	b.Out = telegram.New(testhttp.URL, "123:fake", "4294967297", testhttp.Client(func(http.ResponseWriter, *http.Request) {
+		t.Error("sent a reply after authorization was revoked")
+	}))
+	if err := b.handle(ctx, telegram.Update{ID: 1, Message: &telegram.Message{
+		Chat: telegram.Chat{ID: owner, Type: "private"}, From: &telegram.User{ID: owner}, Text: "/start",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw, err := b.Store.PendingReply(ctx, b.Out.BotID(), time.Now()); err != nil || len(raw) == 0 {
+		t.Fatal("expected pending reply", err)
+	}
+	b.Config.Telegram.AllowedUserIDs = nil
+	if err := b.deliver(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, raw, err := b.Store.PendingReply(ctx, b.Out.BotID(), time.Now()); err != nil || len(raw) != 0 {
+		t.Fatal("revoked reply still queued", err)
 	}
 }

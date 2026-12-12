@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# FormaWatch systemd installer and management CLI
 set -euo pipefail
 shopt -s inherit_errexit
 umask 077
@@ -8,6 +9,12 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
     cat <<'USAGE'
 Usage:
+  sudo bash install.sh [--version vX.Y.Z]
+  sudo bash install.sh setup --archive FILE --checksums FILE
+  sudo bash deploy/install.sh wizard
+  sudo formawatchctl [status|logs|start|stop|restart|doctor|configure|backup|backups|check-update]
+  sudo formawatchctl {upgrade|preflight} [--version vX.Y.Z | --archive FILE --checksums FILE]
+  sudo formawatchctl {recover|rollback --yes|uninstall --yes}
   sudo bash deploy/install.sh [initial-config.toml]
   sudo bash deploy/install.sh {upgrade|preflight} --archive FILE --checksums FILE [--health-timeout SECONDS] [--keep-backups COUNT]
   sudo bash deploy/install.sh recover [--health-timeout SECONDS]
@@ -18,6 +25,8 @@ USAGE
 
 deploy_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 bin=/usr/local/bin/formawatch
+ctl=/usr/local/bin/formawatchctl
+download= wizard_dir= tag=
 conf_dir=/etc/formawatch
 conf="$conf_dir/formawatch.toml"
 credentials="$conf_dir/credentials"
@@ -246,12 +255,12 @@ uninstall() {
         if [[ $path == "$state_dir" ]]; then safe_dir "$path" "$service_uid"; else safe_dir "$path"; fi
         dirs+=("$path")
     done
-    for path in "$bin" "$unit_file" "$sysusers"; do
+    for path in "$bin" "$ctl" "$unit_file" "$sysusers"; do
         if ! exists "$path"; then continue; fi
         safe_dir "${path%/*}"
         safe_file "$path" 0 0022
     done
-    for path in "$bin".???????? "$unit_file".???????? "$sysusers".????????; do
+    for path in "$ctl".???????? "$bin".???????? "$unit_file".???????? "$sysusers".????????; do
         if ! exists "$path"; then continue; fi
         [[ ${path##*.} =~ ^[[:alnum:]]{8}$ ]] || continue
         safe_dir "${path%/*}"
@@ -327,7 +336,7 @@ uninstall() {
 
     printf 'Removing the FormaWatch systemd installation and database %s.\n' "$db"
     rm -f -- "${files[@]}"
-    rm -f -- "$bin" "$unit_file" "$sysusers"
+    rm -f -- "$bin" "$ctl" "$unit_file" "$sysusers"
     rm -rf --one-file-system -- "${dirs[@]}"
     systemctl daemon-reload
     if [[ -n $account ]]; then userdel formawatch; fi
@@ -382,7 +391,11 @@ verify_package() {
     grep -Fxq "Type=notify" "$stage/deploy/$unit" &&
         grep -Fxq "ExecStart=$bin run --config $conf --maintenance-marker $marker" "$stage/deploy/$unit" ||
         fail 'Candidate unit does not define the supported readiness and maintenance contract.'
-    systemd-analyze verify --man=no "$stage/deploy/$unit"
+    if [[ $action != setup ]]; then systemd-analyze verify --man=no "$stage/deploy/$unit"; fi
+    grep -Fxq '# FormaWatch systemd installer and management CLI' "$stage/deploy/install.sh" ||
+        fail 'This release predates the management CLI. Use its matching installer.'
+    bash -n "$stage/deploy/install.sh"
+    chmod 0755 "$stage/deploy/install.sh"
 }
 
 credential_check() {
@@ -401,7 +414,7 @@ diagnose_preflight() {
         --property=UMask=0077 --property=PrivateNetwork=yes --property=TimeoutStartSec=90s --property=RuntimeMaxSec=90s \
         --property="LoadCredential=telegram_token:$credentials/telegram_token" \
         --property="LoadCredential=telegram_chat_id:$credentials/telegram_chat_id" \
-        "$candidate" preflight --config "$conf") || return 1
+        "$candidate" preflight --config "${2:-$conf}" </dev/null) || return 1
     db=$(awk '/^database_path=/{print substr($0,15)}' <<< "$output")
     schema=$(awk -F= '$1=="schema"{print $2}' <<< "$output")
     target_schema=$(awk -F= '$1=="target_schema"{print $2}' <<< "$output")
@@ -479,14 +492,18 @@ check_space() {
     (( available > overhead )) || fail 'Insufficient space on binary filesystem.'
 }
 
-create_transaction() {
-    local operation=$1 tool=$2 now id old_sha target_sha
+ensure_backups() {
     safe_dir /var
     if ! exists /var/backups; then install -d -m 0755 -- /var/backups; fi
     safe_dir /var/backups
     if ! exists "$backups"; then install -d -m 0700 -- "$backups"; fi
     safe_dir "$backups"
     [[ $(stat -c %a -- "$backups") == 700 ]] || fail "$backups must be mode 0700."
+}
+
+create_transaction() {
+    local operation=$1 tool=$2 now id old_sha target_sha
+    ensure_backups
     now=$(date -u +%Y%m%d%H%M%S)
     txn=$(mktemp -d -- "$backups/fw-$now-XXXXXXXX")
     id=${txn##*/}
@@ -538,6 +555,7 @@ save_backup() {
     cp --preserve=mode,ownership,timestamps -- "$bin" "$txn/binary"
     cp --preserve=mode,ownership,timestamps -- "$conf" "$txn/config"
     cp --preserve=mode,ownership,timestamps -- "$unit_file" "$txn/unit"
+    if exists "$ctl"; then cp -p -- "$ctl" "$txn/ctl"; fi
     if exists "$sysusers"; then cp --preserve=mode,ownership,timestamps -- "$sysusers" "$txn/sysusers"; fi
     checked=$("$txn/tool" db-backup --database "$db" --output "$txn/database")
     [[ $checked == "schema=$schema" && $(sha "$txn/binary") == "$(field "$txn/manifest" binary_sha256)" ]] ||
@@ -642,6 +660,7 @@ restore_files() {
     atomic_copy "$source/binary" "$bin"
     atomic_copy "$source/config" "$conf"
     atomic_copy "$source/unit" "$unit_file"
+    if [[ -f $source/ctl ]]; then atomic_copy "$source/ctl" "$ctl"; else remove_durable "$ctl"; fi
     if [[ -f $source/sysusers ]]; then atomic_copy "$source/sysusers" "$sysusers"; else remove_durable "$sysusers"; fi
     systemctl daemon-reload
 }
@@ -779,6 +798,8 @@ on_exit() {
         fi
     fi
     if [[ -n $stage ]]; then rm -rf -- "$stage"; fi
+    if [[ -n $download ]]; then rm -rf -- "$download"; fi
+    if [[ -n $wizard_dir ]]; then rm -rf -- "$wizard_dir"; fi
     exit "$rc"
 }
 
@@ -797,9 +818,9 @@ prune_backups() {
         (( count < keep )) && continue
         for saved in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
             if ! exists "$saved"; then continue; fi
-            case ${saved##*/} in manifest|binary|config|unit|sysusers|database) ;; *) continue 2 ;; esac
+            case ${saved##*/} in manifest|binary|config|unit|sysusers|ctl|database) ;; *) continue 2 ;; esac
         done
-        rm -f -- "$dir"/{manifest,binary,config,unit,sysusers,database} || return
+        rm -f -- "$dir"/{manifest,binary,config,unit,sysusers,ctl,database} || return
         rmdir -- "$dir" || return
     done < <(printf '%s\n' "$backups"/fw-* | sort -r)
 }
@@ -860,13 +881,18 @@ install_first() {
     install -d -m 0700 -o root -g root -- "$credentials"
     if [[ $initial_config != "$conf" ]]; then install -m 0640 -o root -g formawatch -- "$initial_config" "$conf"; fi
     run_service test -r "$conf" || fail "Service user formawatch cannot read $conf; ensure group formawatch has read permission."
+    if [[ -n $wizard_dir ]]; then
+        install -m 0600 -- "$wizard_dir"/telegram_{token,chat_id} "$credentials/"
+    fi
     ensure_credential telegram_token 'Telegram Bot Token'
     ensure_credential telegram_chat_id 'Telegram numeric Chat ID'
-    stage=$(mktemp -d -- "${bin%/*}/.formawatch-install.XXXXXXXX")
+    if [[ -z $stage ]]; then stage=$(mktemp -d -- "${bin%/*}/.formawatch-install.XXXXXXXX"); fi
+    install -m 0755 -- "$deploy_dir/install.sh" "$stage/ctl"
     install -m 0755 -- "$binary_source" "$stage/binary"
     install -m 0644 -- "$deploy_dir/$unit" "$stage/unit"
     atomic_copy "$stage/binary" "$bin"
     atomic_copy "$stage/unit" "$unit_file"
+    atomic_copy "$stage/ctl" "$ctl"
     run_service "$bin" validate --config "$conf"
     systemctl daemon-reload
     systemctl start "$unit"
@@ -891,10 +917,260 @@ ensure_credential() (
     ln -T -- "$tmp" "$path"
 )
 
+# Only accept stable release tags. Resolve "latest" once so both files use the same tag.
+release_url=https://github.com/eurekaevan/FormaWatch/releases
+fetch() {
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 120 --retry 2 "$@"
+}
+
+resolve_release() {
+    local url
+    command -v curl >/dev/null || fail '在线下载需要 curl。也可使用 --archive 和 --checksums。'
+    if [[ -z $tag ]]; then
+        url=$(fetch -o /dev/null -w '%{url_effective}' "$release_url/latest")
+        [[ $url == "$release_url/tag/"* ]] || fail '无法识别最新发行地址。'
+        tag=${url##*/}
+    fi
+    [[ $tag =~ ^v$stable_version$ ]] || fail '请指定稳定版本，例如 --version v0.8.0。'
+}
+
+download_release() {
+    resolve_release
+    download=$(mktemp -d /run/formawatch-download.XXXXXXXX)
+    archive="$download/formawatch_${tag#v}_linux_$arch.tar.gz"
+    checksums="$download/checksums.txt"
+    printf '下载 FormaWatch %s (linux/%s)\n' "$tag" "$arch"
+    fetch -o "$checksums" "$release_url/download/$tag/checksums.txt"
+    fetch -o "$archive" "$release_url/download/$tag/${archive##*/}"
+}
+
+ask() {
+    local answer
+    while true; do
+        read -r -p "$1 [$2] " answer || fail '输入中断。'
+        answer=${answer:-$2}
+        if [[ $answer =~ ^($3)$ ]]; then printf '%s' "$answer"; return; fi
+        printf '输入无效，请重试。\n' >&2
+    done
+}
+
+wizard() {
+    local candidate="$deploy_dir/../formawatch" platform cross source status interval cooldown days zone
+    local sample realtime execution admin interactive=true recipient token version boot
+    [[ -t 0 ]] || fail '请在交互终端中运行安装向导。'
+    ! exists "$bin" && ! exists "$conf" && ! exists "$credentials" && ! exists "$state_dir" ||
+        fail '检测到已有安装或数据。请检查现有配置，升级请用 upgrade。'
+    [[ -x $candidate ]] || fail '请使用完整发行包或 setup。'
+    wizard_dir=$(mktemp -d /run/formawatch-setup.XXXXXXXX)
+    version=$(get_version "$candidate")
+    printf 'FormaWatch v%s 首次安装 · 请先私聊 Bot 发送 /start。验证不会发送测试消息。\n' "$version"
+    printf '仅允许私聊管理员操作。若只接收通知，必须选择示例监控或改用自定义配置。\n'
+    if [[ $(ask '启用私聊管理？(y/n)' y 'y|n') == n ]]; then interactive=false; fi
+    while true; do
+        # Keep the token out of arguments, environment, terminal output and xtrace.
+        set +x
+        read -r -s -p 'Bot Token（隐藏） ' token || fail '输入中断。'
+        printf '\n'
+        printf '%s\n' "$token" > "$wizard_dir/telegram_token"
+        unset token
+        read -r -s -p '通知 Chat ID（数字，隐藏） ' recipient || fail '输入中断。'
+        printf '\n'
+        printf '%s\n' "$recipient" > "$wizard_dir/telegram_chat_id"
+        admin=
+        if $interactive; then
+            if [[ $recipient =~ ^[1-9][0-9]{0,15}$ ]] && [[ $(ask '确认通知目标是你本人的私聊，授权此 ID 管理？(y/n)' n 'y|n') == y ]]; then
+                admin=$recipient
+            else
+                read -r -s -p '管理员私聊用户 ID（正整数，隐藏） ' admin || fail '输入中断。'
+                printf '\n'
+                if [[ ! $admin =~ ^[1-9][0-9]{0,15}$ ]]; then printf '无效的管理员 ID。\n'; continue; fi
+            fi
+        fi
+        cat > "$wizard_dir/config" <<TOML
+[telegram]
+enabled = true
+interactive = $interactive
+allowed_user_ids = [$admin]
+allowed_chat_ids = [$admin]
+TOML
+        if CREDENTIALS_DIRECTORY="$wizard_dir" "$candidate" doctor --telegram-only --config "$wizard_dir/config"; then break; fi
+        [[ $(ask '请检查凭据、网络和 webhook。重新输入？(y/n)' y 'y|n') == y ]] || fail '已取消安装。'
+    done
+    cp "$wizard_dir/config" "$wizard_dir/base"
+    while true; do
+        cp "$wizard_dir/base" "$wizard_dir/config"
+        platform=pc cross=true source=all status=online interval=60s cooldown=1h days=90 zone=UTC realtime=false execution=polling
+        printf '默认 PC 跨平台 · 全部订单 · 网站或游戏内在线 · 每 60 秒采样 · 冷却 1 小时 · 保留 90 天 · UTC · 周期监控。\n'
+        if [[ $(ask '自定义以上参数？(y/n)' n 'y|n') == y ]]; then
+            platform=$(ask '平台 pc/ps4/xbox/switch/mobile' pc 'pc|ps4|xbox|switch|mobile')
+            if [[ $platform == switch ]]; then cross=false
+            elif [[ $(ask '跨平台交易？(y/n)' y 'y|n') == n ]]; then cross=false; fi
+            source=$(ask '订单 all 全部 / top 有限样本' all 'all|top')
+            if [[ $source == all ]]; then
+                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限 / offline 离线' online 'online|ingame|any|offline')
+            else
+                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限' online 'online|ingame|any')
+            fi
+            interval=$(ask '采样间隔（10s 至 168h）' 60s '[0-9]+[smh]')
+            cooldown=$(ask '告警冷却（0s 至 8760h）' 1h '[0-9]+[smh]')
+            days=$(ask '数据保留天数（1 至 3650）' 90 '[1-9][0-9]{0,3}')
+            zone=$(ask 'Telegram 显示时区，例如 Asia/Taipei' UTC '[A-Za-z0-9_+/-]+')
+            if [[ $(ask '启用 WebSocket 并为支持的规则默认使用混合监控？(y/n)' n 'y|n') == y ]]; then
+                realtime=true
+                execution=hybrid
+            fi
+        fi
+        sample=$(ask '导入示例监控？翻滚防护 0 级卖价 ≤ 15p (y/n)' n 'y|n')
+        if ! $interactive && [[ $sample == n ]]; then
+            printf '纯通知模式需要示例监控，也可退出后使用自定义配置。\n'
+            continue
+        fi
+        boot=$(ask '开机启动？(y/n)' y 'y|n')
+        cat >> "$wizard_dir/config" <<TOML
+default_timezone = "$zone"
+
+[market]
+platform = "$platform"
+crossplay = $cross
+order_source = "$source"
+
+[monitoring]
+seller_status = "$status"
+interval = "$interval"
+cooldown = "$cooldown"
+
+[database]
+path = "$state_dir/formawatch.db"
+retention_days = $days
+
+[realtime]
+enabled = $realtime
+default_execution = "$execution"
+TOML
+        if [[ $sample == y ]]; then
+            cat >> "$wizard_dir/config" <<'TOML'
+
+[[watch]]
+id = "rolling-guard-sell"
+slug = "rolling_guard"
+side = "sell"
+rank = 0
+target_platinum = 15
+TOML
+        fi
+        if "$candidate" validate --config "$wizard_dir/config"; then break; fi
+        printf '参数无效，请重新填写监控设置。\n'
+    done
+    printf '%s\n' "平台 $platform · 跨平台 $cross · $source · $status · $execution" \
+        "间隔 $interval · 冷却 $cooldown · 保留 $days 天 · 时区 $zone" \
+        "私聊管理 $interactive · 示例 $sample · 开机启动 $boot"
+    [[ $(ask '确认写入并启动？(y/n)' n 'y|n') == y ]] || fail '已取消安装。'
+    install_first "$wizard_dir/config"
+    if [[ $boot == y ]]; then systemctl enable "$unit"; fi
+    printf '安装完成。使用 sudo formawatchctl 查看管理菜单。\n'
+    if $interactive; then printf '请私聊 Bot 发送 /start 创建监控。\n'; fi
+}
+
+manage() {
+    local saved candidate previous state version
+    case $action in
+        start|stop|restart) check_service_identity; systemctl "$action" "$unit" ;;
+        check-update)
+            resolve_release
+            version=$(get_version "$bin")
+            printf '已安装 v%s · 最新稳定版 %s\n' "$version" "$tag"
+            ;;
+        backups)
+            if exists "$backups"; then ls -1 -- "$backups"; else printf '暂无备份。\n'; fi
+            ;;
+        doctor)
+            credential_check
+            systemd-run --quiet --pipe --wait --collect --property=User=formawatch --property=Group=formawatch \
+                --property=UMask=0077 --property="WorkingDirectory=$state_dir" \
+                --property="LoadCredential=telegram_token:$credentials/telegram_token" \
+                --property="LoadCredential=telegram_chat_id:$credentials/telegram_chat_id" \
+                "$bin" doctor --config "$conf"
+            ;;
+        backup|configure)
+            credential_check
+            db=$("$bin" validate --database-path --config "$conf")
+            check_database_path
+            ensure_backups
+            if [[ $action == backup ]]; then
+                saved=$(mktemp -d "$backups/manual-$(date -u +%Y%m%d%H%M%S)-XXXXXXXX")
+                cp -- "$conf" "$saved/config"
+                "$bin" db-backup --database "$db" --output "$saved/database"
+                printf '数据库及配置已备份至 %s（不含凭据）。\n' "$saved"
+                return
+            fi
+            [[ -t 0 ]] || fail '请在交互终端编辑配置。'
+            state=$(property ActiveState)
+            [[ $state == active || $state == inactive ]] || fail '请先停止异常服务。'
+            stage=$(mktemp -d "$conf_dir/.edit.XXXXXXXX")
+            candidate="$stage/formawatch.toml"
+            cp -- "$conf" "$candidate"
+            "${EDITOR:-vi}" "$candidate" 9>&-
+            safe_file "$candidate" 0 0022
+            if cmp -s -- "$candidate" "$conf"; then printf '配置未改变。\n'; return; fi
+            [[ $("$bin" validate --database-path --config "$candidate") == "$db" ]] || fail '配置无效或数据库路径变化，请单独迁移数据库。'
+            chown root:formawatch "$stage" "$candidate"
+            chmod 0750 "$stage"
+            chmod 0640 "$candidate"
+            diagnose_preflight "$bin" "$candidate" || fail '预检未通过，原配置保持不变。'
+            [[ $(ask '保存设置并重启正在运行的服务？(y/n)' n 'y|n') == y ]] || fail '已取消。'
+            previous=$(mktemp "$backups/config-$(date -u +%Y%m%d%H%M%S)-XXXXXXXX")
+            cp -p -- "$conf" "$previous"
+            printf '原配置已备份至 %s\n' "$previous"
+            atomic_copy "$candidate" "$conf"
+            if [[ $state == active ]] && ! systemctl restart "$unit"; then
+                atomic_copy "$previous" "$conf"
+                systemctl restart "$unit"
+                fail '启动失败，已恢复原配置并重启。'
+            fi
+            ;;
+    esac
+}
+
+menu() {
+    local choice answer
+    local -a commands=(status logs start stop restart doctor check-update preflight upgrade backup backups configure recover rollback uninstall)
+    [[ -t 0 ]] || fail '请指定操作，详见 formawatchctl --help。'
+    printf '%s\n' 'FormaWatch 管理' '1 状态    2 日志    3 启动    4 停止    5 重启' \
+        '6 诊断    7 查更新  8 预检    9 升级   10 备份' \
+        '11 备份列表  12 配置  13 恢复中断事务  14 回滚  15 卸载'
+    choice=$(ask '选择操作，0 退出' 0 '[0-9]|1[0-5]')
+    if [[ $choice == 0 ]]; then exit 0; fi
+    case $choice in
+        9) [[ $(ask '确认升级至最新稳定版？(y/n)' n 'y|n') == y ]] || exit 0 ;;
+        14|15)
+            if [[ $choice == 14 ]]; then printf '回滚将数据库恢复到上次升级前。\n'
+            else printf '卸载将永久删除配置、凭据、数据库和本机备份。\n'; fi
+            read -r -p "输入 ${commands[choice-1]} 确认 " answer
+            [[ $answer == "${commands[choice-1]}" ]] || exit 0
+            exec "$ctl" "$answer" --yes ;;
+    esac
+    exec "$ctl" "${commands[choice-1]}"
+}
+
 if [[ ${1:-} == --help || ${1:-} == -h ]]; then usage; exit 0; fi
+if [[ ${0##*/} == formawatchctl ]]; then
+    if (( $# == 0 )); then menu; fi
+    case $1 in
+        status|logs|start|stop|restart|check-update|doctor|backup|backups|configure|preflight|upgrade|recover|rollback|uninstall) ;;
+        *) usage >&2; exit 2 ;;
+    esac
+fi
+if [[ ${1:-} == --version || ( $# == 0 && ! -f $deploy_dir/$unit ) ]]; then set -- setup "$@"; fi
 uninstall_db=
 case ${1:-} in
-    upgrade|preflight|rollback|recover) action=$1; shift ;;
+    status|logs)
+        (( $# == 1 )) || fail 'Unexpected argument.'
+        if [[ $1 == logs ]]; then exec journalctl -u "$unit" -n 60 -f; fi
+        exec systemctl --no-pager status "$unit" ;;
+    start|stop|restart|check-update|doctor|backup|backups|configure|wizard)
+        (( $# == 1 )) || fail 'Unexpected argument.'
+        action=$1; shift ;;
+    setup|upgrade|preflight|rollback|recover) action=$1; shift ;;
     --archive|--checksums) action=upgrade ;;
     install) action=install; shift ;;
     uninstall)
@@ -944,6 +1220,18 @@ elif [[ $action == recover ]]; then
 elif exists "$marker" || exists "$guard"; then
     fail "Maintenance marker or guard exists without an upgrade transaction. Run recover for diagnostics."
 fi
+if exists "$ctl"; then
+    safe_file "$ctl" 0 0022
+    grep -Fxq '# FormaWatch systemd installer and management CLI' "$ctl" || fail "Unmanaged file at $ctl."
+fi
+case $action in
+    wizard) wizard; exit 0 ;;
+    start|stop|restart|check-update|doctor|backup|backups|configure)
+        safe_file "$bin" 0 0022
+        service_uid=$(id -u formawatch)
+        manage
+        exit 0 ;;
+esac
 if [[ $action == uninstall ]]; then uninstall; exit 0; fi
 
 archive= checksums= confirm=
@@ -962,6 +1250,10 @@ fi
 while (( $# )); do
     case $1 in
         --yes) confirm=yes; shift ;;
+        --version)
+            [[ $action =~ ^(setup|upgrade|preflight)$ && $# -ge 2 && -z $tag && $2 =~ ^v$stable_version$ ]] ||
+                fail 'Expected --version vX.Y.Z for setup, upgrade or preflight.'
+            tag=$2; shift 2 ;;
         --archive|--checksums|--health-timeout|--keep-backups)
             (( $# >= 2 )) || fail "Missing value for $1."
             case $1 in
@@ -973,6 +1265,23 @@ while (( $# )); do
     esac
 done
 [[ $timeout =~ ^[1-9][0-9]{0,2}$ && $keep =~ ^[1-9][0-9]{0,2}$ ]] || fail 'Health timeout and backup count must be between 1 and 999.'
+if [[ $action =~ ^(setup|upgrade|preflight)$ ]]; then
+    if [[ $action == setup ]]; then
+        ! exists "$bin" || fail '已安装。请使用 upgrade。'
+        if ! exists "${bin%/*}"; then safe_dir /usr/local; install -d -m 0755 -- "${bin%/*}"; fi
+    fi
+    if [[ -z $archive && -z $checksums ]]; then
+        download_release
+    elif [[ -n $tag || -z $archive || -z $checksums ]]; then
+        fail 'Supply both --archive and --checksums without --version.'
+    fi
+    if [[ $action == setup ]]; then
+        verify_package
+        deploy_dir="$stage/deploy"
+        wizard
+        exit 0
+    fi
+fi
 service_uid=$(id -u formawatch)
 if [[ $action == recover ]]; then
     credential_check
@@ -1021,6 +1330,7 @@ if [[ $action == rollback ]]; then
         cp --preserve=mode,ownership,timestamps -- "$bin" "$txn/binary"
         cp --preserve=mode,ownership,timestamps -- "$conf" "$txn/config"
         cp --preserve=mode,ownership,timestamps -- "$unit_file" "$txn/unit"
+        if exists "$ctl"; then cp -p -- "$ctl" "$txn/ctl"; fi
         if exists "$sysusers"; then cp --preserve=mode,ownership,timestamps -- "$sysusers" "$txn/sysusers"; fi
         isolate_database "$txn"
         sync -f -- "$txn"
@@ -1064,6 +1374,7 @@ lock_writer
 save_backup
 phase "$txn" installing
 atomic_copy "$stage/formawatch" "$bin"
+atomic_copy "$stage/deploy/install.sh" "$ctl"
 atomic_copy "$stage/deploy/$unit" "$unit_file"
 atomic_copy "$stage/deploy/formawatch.sysusers.conf" "$sysusers"
 systemctl daemon-reload

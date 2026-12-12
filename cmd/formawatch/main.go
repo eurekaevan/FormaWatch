@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version = "0.7.5"
+	version = "0.8.0"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -61,7 +61,7 @@ func execute(args []string) int {
 	flags.Usage = func() { usage(os.Stderr); flags.PrintDefaults() }
 	path := flags.String("config", "formawatch.toml", "TOML configuration file")
 	dry := flags.Bool("dry-run", false, "preview results without sending Telegram messages")
-	var sendTest, asJSON, databasePath bool
+	var sendTest, telegramOnly, asJSON, databasePath bool
 	var marker string
 	if command == "run" {
 		flags.StringVar(&marker, "maintenance-marker", "", "wait for removal of this file before scheduling or contacting external services")
@@ -70,6 +70,7 @@ func execute(args []string) int {
 		flags.BoolVar(&asJSON, "json", false, "emit machine-readable diagnostics")
 	}
 	if command == "doctor" {
+		flags.BoolVar(&telegramOnly, "telegram-only", false, "verify Telegram without touching the database or market")
 		flags.BoolVar(&sendTest, "telegram-test", false, "send one Telegram smoke-test message")
 	}
 	if command == "validate" {
@@ -88,6 +89,10 @@ func execute(args []string) int {
 	cfg, rules, err := config.Load(*path)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "configuration:", err)
+		return 2
+	}
+	if telegramOnly && (sendTest || *dry || !cfg.Telegram.Enabled) {
+		fmt.Fprintln(os.Stderr, "--telegram-only requires Telegram enabled and cannot send messages or run dry")
 		return 2
 	}
 	if sendTest && (*dry || !cfg.Telegram.Enabled) {
@@ -126,7 +131,11 @@ func execute(args []string) int {
 	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: *dry, MaintenanceMarker: marker}
 	switch command {
 	case "doctor":
-		err = service.Doctor(ctx, sendTest)
+		if telegramOnly {
+			err = service.CheckTelegram(ctx, false)
+		} else {
+			err = service.Doctor(ctx, sendTest)
+		}
 	case "diagnostics":
 		build := fmt.Sprintf("%s %s %s", commit, date, runtime.Version())
 		err = service.Diagnostics(ctx, os.Stdout, asJSON, build, runtime.GOOS+"/"+runtime.GOARCH)

@@ -232,6 +232,12 @@ func (b *Bot) deliver(ctx context.Context) error {
 			}
 			continue
 		}
+		if !b.allowed(telegram.User{ID: result.Chat}, telegram.Chat{ID: result.Chat, Type: "private"}) {
+			if err := b.Store.CompleteReply(ctx, b.Out.BotID(), id); err != nil {
+				return err
+			}
+			continue
+		}
 		if result.Callback != "" {
 			// Callback answers are best effort. A callback can expire before a durable
 			// reply is sent, particularly after a process restart.

@@ -258,8 +258,9 @@ func observeThreshold(ctx context.Context, tx *sql.Tx, r domain.Rule, item domai
 			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id IS NOT NULL AND attempts=0)`, r.ID, at, r.ID); err != nil {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
-			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id IS NOT NULL
+	if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,
+			suppress_retry=1,updated_at=?
+			WHERE state IN ('queued','sending') AND rule_id=? AND order_id IS NOT NULL
 			AND EXISTS (SELECT 1 FROM order_state s WHERE s.rule_id=notifications.rule_id AND s.order_id=notifications.order_id AND s.last_seen<>?)`,
 		at, r.ID, at); err != nil {
 		return false, err
@@ -294,8 +295,9 @@ func observeOrder(ctx context.Context, tx *sql.Tx, r domain.Rule, item domain.It
 	}
 	handled := previous.handled && matches && previous.qualifying && !changed
 	if previous.qualifying && (!matches || changed) {
-		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state='cancelled',updated_at=?
-			WHERE state IN ('queued','sending') AND state='queued' AND rule_id=? AND order_id=?`, at, r.ID, o.ID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET state=CASE WHEN state='queued' THEN 'cancelled' ELSE state END,
+			suppress_retry=1,updated_at=?
+			WHERE state IN ('queued','sending') AND rule_id=? AND order_id=?`, at, r.ID, o.ID); err != nil {
 			return result, err
 		}
 	}

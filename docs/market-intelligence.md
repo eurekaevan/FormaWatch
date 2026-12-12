@@ -22,9 +22,57 @@
 
 两种窗口策略均使用 `[采集时间 − 窗口, 采集时间)`，当前观测不进入自己的基准。滚动最低使用窗口内全部独立样本，旧低价会自然过期。相同的持续报价不会因为窗口基准上升而重复触发。智能低价每个 UTC 半小时取最后一条有效最优价，各时间桶等权。时间覆盖表示首末有效采样跨度；跨度长仍可能存在长时间缺口。分位数按 Hyndman–Fan Type 7 在零起始索引 `(n − 1) × p` 线性插值。
 
-智能低价提供 Conservative 25%、Balanced 15% 和 Sensitive 10% 三个预设。这些是初始产品参数。持续异常期间以最近触发价为基准，至少再降 `min_change` 才确认进一步降价。折价回升至阈值以内至少 5 个百分点（阈值低于 10% 时取阈值的一半）后重新武装。空样本、失败和覆盖不足不重置异常状态。确认事件会留存；通知冷却和队列容量单独处理，可在预警页面查看投递状态。
+智能低价提供 Conservative 25%、Balanced 15% 和 Sensitive 10% 三个预设。这些是初始产品参数。持续异常期间以最近触发价为基准，至少再降 `min_change` 才确认进一步降价。折价回升至阈值以内至少 5 个百分点（阈值低于 10% 时取阈值的一半）后重新武装。历史覆盖达标时，空挂牌不会清除异常状态。历史覆盖不足时会清除异常状态，恢复后按当时的有效基准重新判断。确认事件会留存；通知冷却和队列容量单独处理，可在预警页面查看投递状态。
 
 新高确认重置或修改可比属性后重新建立价格纪录。智能低价和滚动低价仍使用新配置所匹配序列中已有的有效历史。
+
+### 计算示例
+
+- **历史新低与滚动低价**。假设历史最低为 10p，过去 7 天最低为 14p，当前卖价 12p。在样本与覆盖达标时，12p 能触发滚动低价。历史新低还需要跌破 10p。
+- **智能低价**。假设中位价 100p、P10 为 82p，折价要求 15%、最小降幅 1p。首次出现 84p 虽有 16% 折价，仍高于 P10。82p 同时满足三个条件。持续处于异常区间时，下一次降到 81p 才满足进一步降价的幅度要求。
+- **历史新高**。首次有效最高买价 40p 建立基准，随后 40p、39p 都不触发，41p 刷新纪录。若选择每笔 1 件，4 件一笔的 80p 买单属于另一条序列。
+
+### 首次导入智能监控
+
+以下示例分别监控 0 级翻滚防护的滚动低价、智能低价和买单新高。可按需复制单个 `[[watch]]` 到初始 TOML 末尾。已有数据库请通过 [Telegram 高级设置](telegram.md#选择监控策略) 创建。窗口示例要求至少保留 7 天历史。
+
+```toml
+[[watch]]
+id = "rolling-guard-window"
+slug = "rolling_guard"
+rank = 0
+mode = "rolling_low"
+side = "sell"
+order_source = "all"
+seller_status = "online"
+window_days = 7
+min_samples = 20
+coverage_percent = 50
+
+[[watch]]
+id = "rolling-guard-discount"
+slug = "rolling_guard"
+rank = 0
+mode = "smart_low"
+side = "sell"
+order_source = "all"
+seller_status = "online"
+window_days = 7
+min_samples = 30
+coverage_hours = 24
+discount_percent = 15
+percentile = 10
+min_change = 1
+
+[[watch]]
+id = "rolling-guard-high"
+slug = "rolling_guard"
+rank = 0
+mode = "new_high"
+side = "buy"
+order_source = "all"
+seller_status = "online"
+```
 
 ### 高级参数
 
@@ -32,7 +80,7 @@
 
 | 字段 | 适用场景 |
 | --- | --- |
-| `per_trade` | 三种新模式，范围 1–6，需符合商品的批量交易属性 |
+| `per_trade` | 滚动低价、智能低价、历史新高，范围 1–6，需符合商品的批量交易属性 |
 | `window_days` | 滚动及智能低价，1、7、30，受历史保留期限制 |
 | `min_samples` | 两种窗口模式，滚动计算原始有效样本，智能计算有数据的半小时桶 |
 | `coverage_percent` | 滚动低价，1–99 |

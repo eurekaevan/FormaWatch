@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -247,5 +248,37 @@ func TestDoctorNewDBReleasesLockAndDryRunHonorsPersistedPause(t *testing.T) {
 	var failure *httpx.Error
 	if !errors.As(err, &failure) || failure.Kind != httpx.Paused {
 		t.Fatalf("DryRun did not honor persisted 403 pause: err=%v", err)
+	}
+}
+
+func TestDoctorRejectsUnreadableOrInvalidStoredRules(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "doctor.db")
+	store, err := storage.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BootstrapRules(ctx, []domain.Rule{{ID: "broken"}}, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{DryRun: true, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	svc.Config.Database.Path = path
+	svc.Config.Market.RequestsPerSecond = 1
+	if err := svc.Doctor(ctx, false); err == nil || !strings.Contains(err.Error(), "existing rule broken") {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.ExecContext(ctx, "UPDATE rules SET config='[]'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Doctor(ctx, false); err == nil || !strings.Contains(err.Error(), "read preview rule") {
+		t.Fatal(err)
 	}
 }

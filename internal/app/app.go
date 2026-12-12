@@ -294,7 +294,16 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			unlock()
 		}
 	}
-	if stored, hasStored, err := storage.PreviewRules(ctx, s.Config.Database.Path); err == nil && hasStored {
+	stored, hasStored, err := storage.PreviewRules(ctx, s.Config.Database.Path)
+	if err != nil {
+		return errors.Join(dbErr, fmt.Errorf("read stored rules: %w", err))
+	}
+	if hasStored {
+		for _, rule := range stored {
+			if err := s.Config.ValidateRule(rule); err != nil {
+				return errors.Join(dbErr, fmt.Errorf("existing rule %s: %w", rule.ID, err))
+			}
+		}
 		s.Rules = stored
 	}
 	marketErr := s.doctorMarket(ctx, marketClient)
@@ -312,6 +321,14 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			}
 		}
 	}
+	telegramErr := s.CheckTelegram(ctx, sendTest)
+	return errors.Join(label("database", dbErr), label("market", marketErr), label("telegram", telegramErr))
+}
+
+// CheckTelegram verifies delivery settings without opening SQLite or polling the market.
+func (s Service) CheckTelegram(ctx context.Context, sendTest bool) error {
+	client := httpx.NewClient(s.Config.HTTP)
+	defer client.CloseIdleConnections()
 	var telegramErr error
 	switch {
 	case !s.Config.Telegram.Enabled:
@@ -344,7 +361,7 @@ func (s Service) Doctor(ctx context.Context, sendTest bool) error {
 			}
 		}
 	}
-	return errors.Join(label("database", dbErr), label("market", marketErr), label("telegram", telegramErr))
+	return telegramErr
 }
 
 func (s Service) doctorMarket(ctx context.Context, marketClient *market.Client) error {

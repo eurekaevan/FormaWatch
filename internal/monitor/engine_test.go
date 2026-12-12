@@ -131,7 +131,7 @@ func TestThresholdNotStarvedByQueryTTLAndCheckEarlyFallbackLanguage(t *testing.T
 		if n >= 2 {
 			price = 10
 		}
-		_, _ = fmt.Fprintf(w, `{"apiVersion":"test","data":[{"id":"s1","type":"sell","platinum":%d,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Seller","status":"ingame"}}],"error":null}`, price)
+		_, _ = fmt.Fprintf(w, `{"apiVersion":"test","data":[{"id":"s1","type":"sell","platinum":%d,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Seller","status":"online"}}],"error":null}`, price)
 	})
 	m := market.New(testhttp.URL, "test", config.HTTP{}, config.Market{RequestsPerSecond: 100}, client)
 	m.EnableCache(time.Minute)
@@ -144,7 +144,7 @@ func TestThresholdNotStarvedByQueryTTLAndCheckEarlyFallbackLanguage(t *testing.T
 	if err := store.SaveItem(ctx, domain.Item{ID: "i1", Slug: "item", Name: "English Item"}, "en", start); err != nil {
 		t.Fatal(err)
 	}
-	r := domain.Rule{ID: "t1", Slug: "item", Mode: domain.Threshold, Side: "sell", Target: 20, Source: "all", Platform: "pc", Language: "en", Status: "any", MinQuantity: 1, Enabled: true, Interval: 20 * time.Millisecond, Revision: 1}
+	r := domain.Rule{ID: "t1", Slug: "item", Mode: domain.Threshold, Side: "sell", Target: 20, Source: "all", Platform: "pc", Language: "en", Status: "online", MinQuantity: 1, Enabled: true, Interval: 20 * time.Millisecond, Revision: 1}
 	if err := store.BootstrapRules(ctx, []domain.Rule{r}, "chat", start); err != nil {
 		t.Fatal(err)
 	}

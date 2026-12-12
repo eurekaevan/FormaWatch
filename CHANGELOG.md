@@ -1,5 +1,15 @@
 # Changelog
 
+## 未发布
+
+- v0.8.0 新增中文安装向导、独立下载脚本和 `formawatchctl` 管理菜单。支持指定稳定版本、校验归档、启动前检查 Telegram、配置预检和手动备份。原有解压安装和本地归档升级入口继续可用。
+- 可设置监控默认状态 `monitoring.seller_status` 和 Telegram 默认显示时区 `telegram.default_timezone`。SQLite 仍为 Schema 7。
+
+- 商品卡并列展示游戏内在线、网站在线和离线的挂牌价与订单数。查看订单沿用实际报价来源，智能监控的报价和订单按每笔件数匹配。
+- 新监控与首装模板默认使用 `online`。已保存规则可通过 `/edit 规则ID status=online` 调整。修改可比条件前请核对基准重建提示。
+- 固定阈值告警发送前重新核实订单和有效期，交互回复投递前复核授权。共享响应的相同采样优先保留周期来源。
+- 简报直接沿用计划时刻，修复跨夏令时的统计时间偏移。`doctor` 会报告已保存规则读取及校验错误。
+
 ## v0.7.5 · Market Statistics, Telegram UX & Clean Uninstall
 
 - 市场历史、趋势图、市场汇总 CSV、市场简报与「市场涨跌与活跃度」筛选接入 Warframe Market Statistics（进程内按需缓存、空闲预算分批刷新，旧版 `/v1/` 接口故障与 v2 订单接口隔离）；机会页新增独立的近 7 天站内关单参考价。

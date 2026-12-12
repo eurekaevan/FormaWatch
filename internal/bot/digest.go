@@ -21,10 +21,6 @@ func digestPeriod(p storage.DigestPreference, now time.Time) (string, time.Time)
 	}
 	local := now.In(zone)
 	minute := local.Hour()*60 + local.Minute()
-	days := 1
-	if p.Cadence == "weekly" {
-		days = 7
-	}
 	for _, offset := range []int{0, -1} {
 		day := local.AddDate(0, 0, offset)
 		if p.Cadence == "weekly" && day.Weekday() != time.Monday {
@@ -33,7 +29,7 @@ func digestPeriod(p storage.DigestPreference, now time.Time) (string, time.Time)
 		elapsed := minute - p.Minute - offset*24*60
 		if elapsed >= 0 && elapsed < 120 {
 			scheduled := time.Date(day.Year(), day.Month(), day.Day(), p.Minute/60, p.Minute%60, 0, 0, zone)
-			return p.Cadence + "/" + day.Format(time.DateOnly), scheduled.AddDate(0, 0, -days)
+			return p.Cadence + "/" + day.Format(time.DateOnly), scheduled
 		}
 	}
 	return "", time.Time{}
@@ -231,7 +227,7 @@ func (b *Bot) DigestLoop(ctx context.Context) {
 // prepareDigest warms the selected pool ahead of delivery and lets a cold pool
 // make progress over successive budgeted ticks before sending partial results.
 func (b *Bot) prepareDigest(ctx context.Context, p storage.DigestPreference, now time.Time) error {
-	period, from := digestPeriod(p, now)
+	period, scheduled := digestPeriod(p, now)
 	keyPeriod := period
 	if keyPeriod == "" {
 		keyPeriod, _ = digestPeriod(p, now.Add(30*time.Minute))
@@ -255,11 +251,6 @@ func (b *Bot) prepareDigest(ctx context.Context, p storage.DigestPreference, now
 	if period == "" {
 		return nil
 	}
-	days := 1
-	if p.Cadence == "weekly" {
-		days = 7
-	}
-	scheduled := from.AddDate(0, 0, days)
 	if now.Sub(scheduled) < 20*time.Minute && slices.ContainsFunc(rules, func(r domain.Rule) bool {
 		return b.Market.HistoryDue(r.Query())
 	}) {

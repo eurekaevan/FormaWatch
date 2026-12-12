@@ -43,7 +43,7 @@ enabled = false
 	if rolling.Rank == nil || *rolling.Rank != 0 || rolling.Crossplay || rolling.Interval != 75*time.Second || rolling.Cooldown != 0 {
 		t.Fatalf("unexpected rule: %+v", rolling)
 	}
-	if rules[1].Enabled || rules[1].Rank != nil || !rules[1].Crossplay || rules[1].Status != "ingame" {
+	if rules[1].Enabled || rules[1].Rank != nil || !rules[1].Crossplay || rules[1].Status != "online" {
 		t.Fatalf("unexpected rule: %+v", rules[1])
 	}
 }
@@ -230,5 +230,31 @@ mode="smart_low"
 	}
 	if _, _, err := Load(write(t, "[[watch]]\nid=\"r\"\nslug=\"rolling_guard\"\nside=\"sell\"\ntarget_platinum=10\nper_trade=0\n")); err == nil {
 		t.Fatal("accepted explicit per_trade=0 on threshold rule")
+	}
+}
+
+func TestInstallationDefaults(t *testing.T) {
+	const defaults = `[monitoring]
+seller_status = "ingame"
+[telegram]
+default_timezone = "Asia/Taipei"
+`
+	cfg, rules, err := Load(write(t, defaults+minimal))
+	if err != nil || cfg.Telegram.DefaultTimezone != "Asia/Taipei" || len(rules) != 1 || rules[0].Status != "ingame" {
+		t.Fatalf("defaults: %v %v", rules, err)
+	}
+	_, rules, err = Load(write(t, defaults+minimal+`seller_status = "online"`))
+	if err != nil || len(rules) != 1 || rules[0].Status != "online" {
+		t.Fatalf("override: %v %v", rules, err)
+	}
+	for _, raw := range []string{`[monitoring]
+seller_status = "unknown"`, `[market]
+order_source = "top"
+[monitoring]
+seller_status = "offline"`, `[telegram]
+default_timezone = "Bad/Timezone"`} {
+		if _, _, err := Load(write(t, raw)); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
 	}
 }

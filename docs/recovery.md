@@ -2,6 +2,12 @@
 
 安装器使用 `/var/backups/formawatch` 保存升级前的一致性备份。目录仅 root 可读，每个受管理目录含 Manifest、原二进制、TOML、主 Unit、sysusers 配置（若存在）及实际 SQLite 数据库快照。凭据留在生产凭据目录。备份包含使用者的本地交易及通知资料，复制到其他主机时也须限制访问。
 
+## 管理命令与手动备份
+
+从 v0.8.0 起，`sudo formawatchctl backup` 在上述目录下创建 `manual-*`，保存 `config` 和经完整性检查的 `database`，不会停止运行中的服务。用 `sudo formawatchctl backups` 列出目录。凭据、二进制和 systemd 文件需另行保管。`configure` 创建的 `config-*` 只含旧配置。这两类手动备份都不参与自动升级备份轮换，也不能作为 `rollback` 的目标。定期核对空间并将需要的备份移到独立的私有位置，卸载会删除整个备份目录。
+
+`sudo formawatchctl recover` 尝试恢复未完成的升级或回滚。`sudo formawatchctl rollback --yes` 恢复上次已提交升级前的状态，包含当时的管理脚本（若有）。回滚后新产生的数据不会自动合并。若管理命令不可用，可使用可信发行包中的安装器按下文操作。
+
 ## 核对备份
 
 ```bash
@@ -46,7 +52,7 @@ sudo bash deploy/install.sh rollback --yes
 sudo bash deploy/install.sh uninstall --yes
 ```
 
-命令停止并禁用 `formawatch.service`，移除二进制、systemd 主 Unit 与专属 drop-in、sysusers 配置、系统用户和组。它会清除 `/etc/formawatch`、`/var/lib/formawatch`、`/var/backups/formawatch`，以及实际配置的 SQLite 文件和对应的 WAL、SHM、写入锁与运行状态文件。自定义数据库位于其他目录时，只删除对应的数据库文件及伴随文件，同目录其他文件继续保留。
+命令停止并禁用 `formawatch.service`，移除二进制、管理脚本 `/usr/local/bin/formawatchctl`（若有）、systemd 主 Unit 与专属 drop-in、sysusers 配置、系统用户和组。它会清除 `/etc/formawatch`、`/var/lib/formawatch`、`/var/backups/formawatch`，以及实际配置的 SQLite 文件和对应的 WAL、SHM、写入锁与运行状态文件。自定义数据库位于其他目录时，只删除对应的数据库文件及伴随文件，同目录其他文件继续保留。
 
 如果旧二进制无法从损坏或缺失的配置、数据库中识别路径，请显式提供原数据库文件的绝对路径。例如：
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -66,7 +67,7 @@ func (c *Client) GetChat(ctx context.Context) error {
 	if err := c.call(ctx, "getChat", map[string]string{"chat_id": c.recipient}, &chat); err != nil {
 		return err
 	}
-	if chat.ID == 0 {
+	if chat.ID == 0 || strconv.FormatInt(chat.ID, 10) != c.recipient {
 		return c.protocolError()
 	}
 	return nil

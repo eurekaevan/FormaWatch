@@ -53,3 +53,15 @@ func TestRateLimitAndRedaction(t *testing.T) {
 		t.Fatalf("incorrect network error: %v", err)
 	}
 }
+
+func TestGetChatRequiresConfiguredDestination(t *testing.T) {
+	client := testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"id":-42}}`)
+	})
+	if err := New(testhttp.URL, "123:fake", "-42", client).GetChat(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(testhttp.URL, "123:fake", "42", client).GetChat(t.Context()); err == nil {
+		t.Fatal("accepted another chat")
+	}
+}

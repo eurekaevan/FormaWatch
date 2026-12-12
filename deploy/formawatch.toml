@@ -16,7 +16,7 @@ id = "rolling-guard-sell"
 slug = "rolling_guard"
 side = "sell"
 rank = 0
-seller_status = "ingame"
+seller_status = "online"
 target_platinum = 15
 
 [realtime]

@@ -4,13 +4,18 @@ FormaWatch 使用新单事件缩短发现时间，价格判断由共享 REST 客
 
 ## 启用
 
-在现有 TOML 加入以下配置，校验后重启服务。到 Telegram 的规则详情为指定规则切换为 `hybrid`。旧规则默认使用周期检查。可在 Telegram 的偏好中设置新规则的默认方式，并随时关闭实例的实时加速。
+修改 TOML 中已有的 `[realtime]` 段，若缺少该段再追加。下面的配置允许建立实时连接，新建规则默认仍按周期检查。
 
 ```toml
 [realtime]
 enabled = true
 default_execution = "polling"
 ```
+
+1. [校验配置并重启服务](telegram.md)。发送 `/settings`，进入「实时监控」。若页面显示「启用实时连接」，点击它打开实例总开关。
+2. 从 `/list` 选择一条兼容规则，切换到混合执行。也可发送 `/edit rolling-guard-sell execution=hybrid priority=2`，请替换规则 ID。
+3. 在 `/status` 核对连接和订阅，再看规则详情的最近周期采样与提前确认时间。订阅成功后需要遇到匹配的新单才会有事件确认。
+4. 若希望以后新建的兼容规则都使用混合执行，在「实时监控」选择「默认混合」。要恢复单条规则的周期执行，发送 `/edit rolling-guard-sell execution=polling`。「关闭实时连接」影响整个实例。
 
 阈值、观测新低和有效买价新高支持提前确认。新低和新高先由周期检查建立基准。滚动低价、智能低价和离线筛选使用周期检查。机会预览是用户偏好，默认关闭，请从监控详情查看。预览是短期候选价，正式提醒来自 REST 快照。 [Telegram 使用指南](telegram.md)
 

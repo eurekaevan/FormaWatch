@@ -26,8 +26,8 @@ cd -- "$dist"
 amd64="formawatch_${version}_linux_amd64.tar.gz"
 arm64="formawatch_${version}_linux_arm64.tar.gz"
 mapfile -t checksums < checksums.txt
-[[ ${#checksums[@]} == 2 ]] || fail 'Expected two checksums.'
-for archive in "$amd64" "$arm64"; do
+[[ ${#checksums[@]} == 3 ]] || fail 'Expected checksums for two archives and the installer.'
+for archive in "$amd64" "$arm64" install.sh; do
     matches=0
     for entry in "${checksums[@]}"; do
         if [[ ${entry:0:64} =~ ^[[:xdigit:]]{64}$ && ( ${entry:64} == "  $archive" || ${entry:64} == " *$archive" ) ]]; then
@@ -67,6 +67,7 @@ for arch in amd64 arm64; do
         [[ -f "$path/$executable" && $(stat -c %a "$path/$executable") == 755 ]] ||
             fail "$archive is missing an executable: $executable"
     done
+    cmp -- install.sh "$path/deploy/install.sh"
     for script in "$path"/deploy/*.sh "$path"/tests/deploy/*.sh; do
         bash -n "$script"
     done

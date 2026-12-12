@@ -88,7 +88,9 @@ jobs:
             RELEASE_TITLE='Performance, Scalability & Observability'
           elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.7.5 ]]; then
             RELEASE_TITLE='Market Statistics, Telegram UX & Clean Uninstall'
+          elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.8.0 ]]; then
+            RELEASE_TITLE='Deployment & Management'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \
-            "formawatch_${version}_linux_amd64.tar.gz" "formawatch_${version}_linux_arm64.tar.gz" checksums.txt
+            "formawatch_${version}_linux_amd64.tar.gz" "formawatch_${version}_linux_arm64.tar.gz" checksums.txt install.sh

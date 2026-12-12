@@ -1,4 +1,25 @@
-# 从 v0.7.0 升级到 v0.7.5
+# 升级 FormaWatch
+
+## 在线升级至 v0.8.0 或更新版本
+
+v0.8.0 沿用 Schema 7。**待该版本发布后**，已安装旧版的用户先按 [README](../README.md#中文安装向导) 下载并审阅新版独立 `install.sh`，无需重新输入 Bot 凭据。先执行第一条命令，核对版本、数据库路径和服务状态并确认预检成功后，再执行第二条。
+
+```bash
+sudo bash install.sh preflight --version v0.8.0
+sudo bash install.sh upgrade --version v0.8.0
+```
+
+新版在 `/usr/local/bin/formawatchctl` 安装同一管理脚本。之后可直接执行以下命令。省略版本时每次分别解析 GitHub 最新稳定标签，若需确保升级目标与预检相同，请为两条命令都指定相同的 `--version vX.Y.Z`。
+
+```bash
+sudo formawatchctl check-update
+sudo formawatchctl preflight
+sudo formawatchctl upgrade
+```
+
+预检和升级也接受 `--archive FILE --checksums FILE`，与 `--version` 互斥。新版向导与在线升级需要包含管理脚本的发行包。安装旧版请使用该版本随附的安装器。已有配置、凭据、开机启动状态和数据库内的监控条件保留。回滚至没有管理脚本的旧版会移除该命令，请保留新版安装器以备恢复。降级请使用[备份回滚](recovery.md)。
+
+## 手动升级示例（v0.7.0 至 v0.7.5）
 
 目标为运行 systemd 247+（推荐 252+）的 Linux AMD64 或 ARM64 VPS（兼容 Ubuntu 22.04+、Debian 11+、RHEL 9+ 等主流 LTS 发行版）。v0.6.0、v0.7.0 与 v0.7.5 均使用 Schema 7，v0.5.0 与 v0.5.5 均使用 Schema 6，正式 v0.4.0（Schema 5）和 v0.3.0（Schema 4）均可连续迁移到 Schema 7。现有 TOML、Telegram 凭据、动态规则、价格历史和通知状态继续使用。安装器从现有 TOML 解析数据库路径，并保留服务停用、启用及自定义 systemd drop-in 状态。升级入口核对服务身份及标准二进制、TOML 与凭据路径。自定义 SQLite 路径须为绝对路径、允许服务用户写入、被 systemd 沙箱允许，并能安全恢复主文件与 WAL/SHM。将自定义的沙箱路径放在 systemd drop-in，发行包会更新主 Unit。
 

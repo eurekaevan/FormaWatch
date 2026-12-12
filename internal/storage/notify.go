@@ -133,6 +133,10 @@ func (s *Store) CurrentNotification(ctx context.Context, n Notification) (bool, 
 	var current bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rules r JOIN notifications n ON n.rule_id=r.id
 	    WHERE r.id=? AND n.id=? AND n.suppress_retry=0 AND r.removed=0 AND r.completed_at IS NULL
-	    AND (? OR (r.revision=n.rule_revision AND r.active=1)))`, n.RuleID, n.ID, n.NewLow || n.PriceEvent).Scan(&current)
+	    AND (n.low_event_id IS NOT NULL OR n.price_event_id IS NOT NULL OR (
+	        n.state='sending' AND r.revision=n.rule_revision AND r.active=1 AND n.expires_at>? AND EXISTS (
+	            SELECT 1 FROM order_state s WHERE s.rule_id=n.rule_id AND s.order_id=n.order_id
+	            AND s.present=1 AND s.qualifying=1 AND s.handled=1 AND (n.price IS NULL OR s.price=n.price)
+	        ))))`, n.RuleID, n.ID, time.Now().UnixMilli()).Scan(&current)
 	return current, err
 }

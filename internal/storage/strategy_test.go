@@ -293,7 +293,7 @@ func TestStrategyResetClearsCooldownAndSubMillisecondBounds(t *testing.T) {
 
 	// Sub-millisecond [from, to) query bounds must exclude samples before from and include samples before to.
 	series := r.SeriesKey("buy")
-	from := t0.Add(500 * time.Microsecond) // strictly after t0 (0ms)
+	from := t0.Add(500 * time.Microsecond)           // strictly after t0 (0ms)
 	to := t0.Add(time.Minute + 500*time.Microsecond) // strictly after t0+1m
 	points, quality, err := s.AnalyticalSeries(ctx, series, from, to, false)
 	if err != nil {
@@ -603,5 +603,87 @@ func BenchmarkHistoryRanges(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestClaimedThresholdRequiresCurrentOrder(t *testing.T) {
+	for _, change := range []string{"missing", "price", "offline", "expired"} {
+		t.Run(change, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now()
+			r := marketRule(domain.Threshold)
+			r.Interval, r.Target, r.Status = time.Minute, 20, "online"
+			s, _ := priceFixture(t, r, now)
+			checkPrice(t, s, r, now, 15, false)
+			n, _, err := s.Claim(ctx, "chat", now)
+			if err != nil || n.ID == 0 {
+				t.Fatal(n, err)
+			}
+			if ok, err := s.CurrentNotification(ctx, n); err != nil || !ok {
+				t.Fatal(ok, err)
+			}
+			orders := []domain.Order{listing("sell", 15)}
+			switch change {
+			case "missing":
+				orders = nil
+			case "price":
+				orders[0].Platinum = 14
+			case "offline":
+				orders[0].User.Status = "offline"
+			case "expired":
+				if _, err := s.db.ExecContext(ctx, "UPDATE notifications SET expires_at=? WHERE id=?", now.UnixMilli(), n.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if change != "expired" {
+				if _, err := s.Observe(ctx, r, domain.Item{Slug: r.Slug}, "test", orders, now.Add(time.Second), "chat", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if ok, err := s.CurrentNotification(ctx, n); err != nil || ok {
+				t.Fatal("stale order valid", ok, err)
+			}
+			if err := s.Complete(ctx, n, "chat", "queued", 0, "retry", now, time.Time{}, now); err != nil {
+				t.Fatal(err)
+			}
+			if retry, _, err := s.Claim(ctx, "chat", now.Add(time.Second)); err != nil || retry.ID != 0 {
+				t.Fatal(retry, err)
+			}
+		})
+	}
+}
+
+func TestScheduledSampleWinsSharedResponse(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now().Truncate(time.Millisecond)
+	r := marketRule(domain.SmartLow)
+	s, _ := priceFixture(t, r, now)
+	for index, sources := range [][]string{{market.Manual, market.Scheduled}, {market.Scheduled, market.Manual}, {market.Manual, market.Manual}} {
+		at := now.Add(time.Duration(index) * time.Hour)
+		for _, source := range sources {
+			sample := market.Snapshot{At: at, Source: source, Version: "v2", Orders: []domain.Order{listing("sell", 15)}}
+			if source == market.Scheduled {
+				if _, err := s.ObserveSnapshot(ctx, r, domain.Item{Slug: r.Slug}, sample, "chat", false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := s.RecordPriceSample(ctx, r, sample); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	shared := market.Snapshot{At: now.Add(3 * time.Hour), Source: market.Manual, Version: "v2", Orders: []domain.Order{listing("sell", 15)}}
+	done := make(chan error, 1)
+	go func() { done <- s.RecordPriceSample(ctx, r, shared) }()
+	scheduled := shared
+	scheduled.Source = market.Scheduled
+	_, err := s.ObserveSnapshot(ctx, r, domain.Item{Slug: r.Slug}, scheduled, "chat", false)
+	if manualErr := <-done; manualErr != nil || err != nil {
+		t.Fatal(manualErr, err)
+	}
+	for manual, want := range map[bool]int{false: 3, true: 4} {
+		points, _, err := s.AnalyticalSeries(ctx, r.SeriesKey("sell"), now, now.Add(4*time.Hour), manual)
+		if err != nil || len(points) != want {
+			t.Fatal(manual, points, err)
+		}
 	}
 }

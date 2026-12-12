@@ -4,10 +4,10 @@
 
 ## 添加规则
 
-在 Telegram 私聊中发送商品名称或 slug。按提示选择适用的 Rank 和其他交易属性，在商品详情点击「盯新低价」。创建成功页会展示有效条件和检查周期，首次有效采样由调度器执行。若已有等价规则，打开已有规则即可恢复或重新激活。高级创建保留 `/watch` 向导和带参数调用：
+在 Telegram 私聊中发送商品名称或 slug。按提示选择适用的 Rank 和其他交易属性，在商品详情点击「盯新低价」。创建成功页会展示有效条件和检查周期，首次有效采样由调度器执行。若已有等价规则，打开已有规则即可恢复或重新激活。也可以用 `/watch` 向导或直接发送以下命令，同时监控网站在线和游戏内在线的卖家。
 
 ```text
-/watch rolling_guard new_low 0 status=ingame
+/watch rolling_guard new_low 0 status=online
 ```
 
 首次部署时可用 TOML 导入。已有数据库的运行规则通过 Telegram 管理。
@@ -18,11 +18,11 @@ id = "rolling-guard-record"
 slug = "rolling_guard"
 mode = "new_low"
 rank = 0
-seller_status = "ingame"
+seller_status = "online"
 min_quantity = 1
 ```
 
-新低价只监控卖单。它使用完整可见订单接口，并在采样中应用平台、Crossplay、Rank、交易属性、在线状态和库存条件。纪录涵盖通过这些条件的观测挂牌。Warframe Market 的可见订单接口有自身范围限制，采样之间也可能有未观察到的报价。成交数据不参与计算。[Warframe Market 订单接口](https://docs.warframe.market/docs/api/orders/)
+若只关注游戏内在线，将示例中的 `online` 改为 `ingame`。新低价只监控卖单。它使用完整可见订单接口，并在采样中应用平台、Crossplay、Rank、交易属性、在线状态和库存条件。纪录涵盖通过这些条件的观测挂牌。Warframe Market 的可见订单接口有自身范围限制，采样之间也可能有未观察到的报价。成交数据不参与计算。[Warframe Market 订单接口](https://docs.warframe.market/docs/api/orders/)
 
 ## 保留和重置纪录
 

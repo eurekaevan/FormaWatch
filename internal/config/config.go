@@ -99,6 +99,7 @@ type Config struct {
 	HTTP       HTTP     `toml:"http"`
 	Market     Market   `toml:"market"`
 	Monitoring struct {
+		Status   string   `toml:"seller_status"`
 		Interval Duration `toml:"interval"`
 		Cooldown Duration `toml:"cooldown"`
 		Workers  int      `toml:"workers"`
@@ -120,6 +121,7 @@ func Load(path string) (Config, []domain.Rule, error) {
 	var c Config
 	c.HTTP = HTTP{Duration{10 * time.Second}, Duration{30 * time.Second}, 3, Duration{time.Second}, Duration{20 * time.Second}}
 	c.Market = Market{"pc", true, "en", 1, "all", Duration{30 * time.Minute}, Duration{24 * time.Hour}}
+	c.Monitoring.Status = "online"
 	c.Monitoring.Interval = Duration{time.Minute}
 	c.Monitoring.Cooldown = Duration{time.Hour}
 	c.Monitoring.Workers = 4
@@ -210,6 +212,10 @@ func (c Config) validate() error {
 		return errors.New("market.forbidden_probe_interval must be 5m–168h")
 	case c.Market.MetadataTTL.Duration < time.Hour || c.Market.MetadataTTL.Duration > 30*24*time.Hour:
 		return errors.New("market.metadata_ttl must be 1h–720h")
+	case !slices.Contains([]string{"any", "offline", "online", "ingame"}, c.Monitoring.Status):
+		return errors.New("invalid monitoring.seller_status")
+	case c.Monitoring.Status == "offline" && c.Market.Source == "top":
+		return errors.New("offline monitoring requires order_source=all")
 	case !validInterval(c.Monitoring.Interval.Duration):
 		return errors.New("monitoring.interval must be 10s–168h")
 	case !validCooldown(c.Monitoring.Cooldown.Duration):
@@ -247,7 +253,7 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 		ID: w.ID, Slug: w.Slug, Side: w.Side, Rank: w.Rank, Target: w.Target, Mode: w.Mode,
 		Charges: w.Charges, AmberStars: w.AmberStars, CyanStars: w.CyanStars, Subtype: w.Subtype,
 		Platform: inherit(w.Platform, c.Market.Platform), Language: inherit(w.Language, c.Market.Language),
-		Source: inherit(w.Source, c.Market.Source), Status: inherit(w.Status, "ingame"),
+		Source: inherit(w.Source, c.Market.Source), Status: inherit(w.Status, inherit(c.Monitoring.Status, "online")),
 		Crossplay: value(w.Crossplay, c.Market.Crossplay), Enabled: value(w.Enabled, true),
 		MinQuantity: value(w.MinQuantity, 1), Interval: value(w.Interval, c.Monitoring.Interval).Duration,
 		Cooldown: value(w.Cooldown, c.Monitoring.Cooldown).Duration,

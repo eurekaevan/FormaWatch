@@ -44,6 +44,9 @@ func (i *interaction) preferences(ctx context.Context) (preferences, error) {
 
 func (i *interaction) location(ctx context.Context) *time.Location {
 	p, err := i.preferences(ctx)
+	if p.Zone == "" {
+		p.Zone = i.bot.Config.Telegram.DefaultTimezone
+	}
 	if err == nil && p.Zone != "" {
 		if zone, err := time.LoadLocation(p.Zone); err == nil {
 			return zone
@@ -237,7 +240,7 @@ func (i *interaction) preferenceGroup(ctx context.Context, group string) error {
 		[]choice{button(markSelected(r.Crossplay, "开启跨平台"), "pref-set "+group+"/crossplay true"),
 			button(markSelected(!r.Crossplay, "关闭跨平台"), "pref-set "+group+"/crossplay false")},
 		[]choice{button(markSelected(r.Status == "ingame", "游戏内"), "pref-set "+group+"/status ingame"),
-			button(markSelected(r.Status == "online", "在线"), "pref-set "+group+"/status online"),
+			button(markSelected(r.Status == "online", "网站或游戏内在线"), "pref-set "+group+"/status online"),
 			button(markSelected(r.Status == "any", "不限状态"), "pref-set "+group+"/status any"),
 			button(markSelected(r.Status == "offline", "离线"), "pref-set "+group+"/status offline")},
 		[]choice{button("📦 最低库存", "pref-input "+group+"/min_quantity"),

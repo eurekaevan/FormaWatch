@@ -149,7 +149,11 @@ func savePriceSample(ctx context.Context, tx *sql.Tx, r domain.Rule, sample mark
 		return nil
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO price_samples(series,collected_at,price,listings,api_version,observation_source)
-		VALUES(?,?,NULLIF(?,0),?,?,?),(?,?,NULLIF(?,0),?,?,?) ON CONFLICT DO NOTHING`,
+		VALUES(?,?,NULLIF(?,0),?,?,?),(?,?,NULLIF(?,0),?,?,?)
+		ON CONFLICT(series,collected_at) DO UPDATE SET observation_source='scheduled'
+		WHERE price_samples.observation_source='manual' AND excluded.observation_source='scheduled'
+		  AND price_samples.price IS excluded.price AND price_samples.listings=excluded.listings
+		  AND price_samples.api_version=excluded.api_version`,
 		r.SeriesKey("buy"), sample.At.UnixMilli(), buy.Order.Platinum, buy.Count, sample.Version, sample.SampleSource(),
 		r.SeriesKey("sell"), sample.At.UnixMilli(), sell.Order.Platinum, sell.Count, sample.Version, sample.SampleSource())
 	return err

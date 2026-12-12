@@ -15,6 +15,7 @@ type Telegram struct {
 	AllowedChatIDs  []int64  `toml:"allowed_chat_ids"`
 	PollTimeout     Duration `toml:"poll_timeout"`
 	ConversationTTL Duration `toml:"conversation_ttl"`
+	DefaultTimezone string   `toml:"default_timezone"`
 	DefaultLocale   string   `toml:"default_locale"`
 	CatalogInterval Duration `toml:"catalog_refresh_interval"`
 	QueryTTL        Duration `toml:"query_cache_ttl"`
@@ -31,6 +32,9 @@ func telegramDefaults() Telegram {
 }
 
 func (t Telegram) validate() error {
+	if _, err := time.LoadLocation(t.DefaultTimezone); err != nil || t.DefaultTimezone == "Local" || len(t.DefaultTimezone) > 64 {
+		return errors.New("invalid telegram.default_timezone, use an IANA zone such as Asia/Taipei")
+	}
 	switch {
 	case t.Interactive && (!t.Enabled || len(t.AllowedUserIDs) == 0):
 		return errors.New("telegram.interactive requires enabled=true and allowed_user_ids")

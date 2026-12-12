@@ -30,19 +30,20 @@ systemd-detect-virt --vm --quiet || fail 'a disposable virtual machine is requir
 [[ -f /etc/formawatch-disposable-test ]] || fail 'missing disposable VM marker'
 assert_eq formawatch-systemd-acceptance "$(< /etc/formawatch-disposable-test)"
 systemctl list-units --no-legend >/dev/null
-for cmd in curl flock journalctl openssl python3 setsid sha256sum sqlite3 systemd-run systemd-sysusers tar; do
+for cmd in curl flock journalctl openssl python3 script setsid sha256sum sqlite3 systemd-run systemd-sysusers tar; do
     command -v "$cmd" >/dev/null || fail "required tool missing: $cmd"
 done
 
 unit=formawatch.service
 installed=/usr/local/bin/formawatch
+ctl=/usr/local/bin/formawatchctl
 conf=/etc/formawatch
 control=/var/lib/formawatch-acceptance
 db="$control/prices.db"
 backup=/var/backups/formawatch
 work=/opt/formawatch-acceptance
 dropin=/etc/systemd/system/$unit.d
-for path in "$installed" "$conf" "$control" "$backup" "$work" "$dropin" /etc/systemd/system/"$unit"; do
+for path in "$installed" "$ctl" "$conf" "$control" "$backup" "$work" "$dropin" /etc/systemd/system/"$unit"; do
     [[ ! -e "$path" && ! -L "$path" ]] || fail "VM contains existing state at $path"
 done
 if systemctl cat "$unit" >/dev/null 2>&1 || getent passwd formawatch >/dev/null; then
@@ -350,6 +351,12 @@ enable_due_digest() {
 printf '\nInstall verified %s with the custom configuration\n' "${baseline_tag:-v$target_version}"
 bash "$initial/deploy/install.sh"
 if $fresh; then
+    cmp "$ctl" "$candidate/deploy/install.sh"
+    "$ctl" status
+    "$ctl" backup
+    "$ctl" backups
+    "$installed" db-check --database "$backup"/manual-*/database
+    cmp "$conf/formawatch.toml" "$backup"/manual-*/config
     fresh_state=$(systemctl show "$unit" -p StatusText --value)
     target_schema=$(sql -readonly 'PRAGMA user_version')
     [[ $target_schema =~ ^[0-9]+$ && $target_schema -ge 7 ]] || fail 'missing trading schema'
@@ -420,7 +427,7 @@ if $fresh; then
     [[ -f $db && -f $conf/formawatch.toml ]] || fail 'uninstall deleted files while another process held the database lock'
     systemctl start "$unit"
     "${uninstall[@]}" --yes
-    for path in "$installed" "$conf" "$backup" /var/lib/formawatch "$db" "$db-wal" "$db-shm" "$db-journal" \
+    for path in "$installed" "$ctl" "$conf" "$backup" /var/lib/formawatch "$db" "$db-wal" "$db-shm" "$db-journal" \
         "$db.lock" "$db.runtime.json" "$dropin" "/etc/systemd/system/$unit" "/etc/systemd/system/multi-user.target.wants/$unit" \
         /etc/sysusers.d/formawatch.conf /run/formawatch-install.lock; do
         [[ ! -e "$path" && ! -L "$path" ]] || fail "uninstall left $path"
@@ -450,6 +457,36 @@ if $fresh; then
     "${uninstall[@]}" --yes --database "$db"
     [[ ! -e $db && ! -e $conf && ! -e $installed ]] || fail 'explicit uninstall left an incomplete installation'
     assert_eq keep "$(< "$control/unrelated.txt")"
+    printf '\nExercise first-run setup with a pseudo-terminal and loopback Telegram.\n'
+    export SSL_CERT_FILE="$work/fixture.crt" NO_PROXY=api.telegram.org
+    export candidate archive checksums
+    wizard_input() {
+        printf '%s\n' y bad 42 y y 987654321:offline_acceptance_fixture 42 y y switch all online 60s 1h 90 Asia/Taipei n n y "$1"
+    }
+    setup='bash "$candidate/deploy/install.sh" setup --archive "$archive" --checksums "$checksums"'
+    if wizard_input n | script -qec "$setup" -E never /dev/null; then fail 'accepted cancellation'; fi
+    [[ ! -e $installed && ! -e $conf && ! -e $ctl ]] || fail 'cancelled setup wrote installation files'
+    wizard_input y | script -qec "$setup" -E never "$work/wizard.log"
+    if grep -q offline_acceptance_fixture "$work/wizard.log"; then fail 'credential in wizard output'; fi
+    assert_eq enabled "$(systemctl is-enabled "$unit")"
+    assert_eq active "$(systemctl is-active "$unit")"
+    assert_eq 0 "$(sqlite3 -readonly /var/lib/formawatch/formawatch.db 'SELECT count(*) FROM rules')"
+    grep -Fxq 'crossplay = false' "$conf/formawatch.toml"
+    grep -Fxq 'default_timezone = "Asia/Taipei"' "$conf/formawatch.toml"
+    grep -Fxq 'allowed_user_ids = [42]' "$conf/formawatch.toml"
+    export EDITOR="$work/edit-config"
+    cat > "$EDITOR" <<'EDITOR'
+#!/bin/bash
+sed -i 's/interval = "60s"/interval = "90s"/' "$1"
+EDITOR
+    chmod 0755 "$EDITOR"
+    printf 'y\n' | script -qec '/usr/local/bin/formawatchctl configure' -E never /dev/null
+    grep -Fxq 'interval = "90s"' "$conf/formawatch.toml"
+    grep -Fxq 'interval = "60s"' "$backup"/config-*
+    "$ctl" stop
+    "$ctl" start
+    "$ctl" uninstall --yes
+    [[ ! -e $ctl && ! -e $conf ]] || fail 'management uninstall incomplete'
     printf '\nPASS first installation, repeated install, digest delivery and uninstall on %s.\n' "$(uname -m)"
     exit 0
 fi
@@ -700,6 +737,7 @@ sha256sum -c -- "$work/config.sha256"
 stat -c '%a %u %g %n' -- "$conf/formawatch.toml" "$conf/credentials" "$conf/credentials/"* | diff - "$work/config.permissions"
 assert_eq 1 "$(getent passwd formawatch | wc -l | tr -d ' ')"
 
+cmp "$ctl" "$candidate/deploy/install.sh"
 committed_manifest=$(grep -l -x 'status=committed' "$backup"/*/manifest)
 [[ $committed_manifest == "$backup/"* && -f $committed_manifest ]] || fail 'expected one committed upgrade backup'
 upgrade_backup=${committed_manifest%/manifest}/database
@@ -848,6 +886,8 @@ assert_eq 804 "$(sql -readonly "SELECT value FROM service_state WHERE key='fixtu
 assert_eq '' "$(sql -readonly "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
 manual_manifest=$(grep -l -x 'operation=manual-rollback' "$backup"/*/manifest)
 manual_backup=${manual_manifest%/manifest}/database
+cmp "$candidate/deploy/install.sh" "${manual_manifest%/manifest}/ctl"
+[[ ! -e $ctl ]] || fail 'rollback to a legacy installation left the management CLI'
 assert_eq "$target_schema" "$(sqlite3 -readonly -bail "$manual_backup" 'PRAGMA user_version')"
 assert_eq ok "$(sqlite3 -readonly -bail "$manual_backup" 'PRAGMA integrity_check')"
 assert_eq 940 "$(sqlite3 -readonly -bail "$manual_backup" "SELECT value FROM service_state WHERE key='fixture-after-upgrade'")"
