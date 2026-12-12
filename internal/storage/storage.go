@@ -260,6 +260,13 @@ func (s *Store) Prune(ctx context.Context, before, ordersBefore time.Time) error
 				return err
 			}
 		}
-		return nil
+		_, err := tx.ExecContext(ctx, `DELETE FROM rules WHERE removed=1
+			AND NOT EXISTS (SELECT 1 FROM listing_snapshots WHERE rule_id=rules.id)
+			AND NOT EXISTS (SELECT 1 FROM order_state WHERE rule_id=rules.id)
+			AND NOT EXISTS (SELECT 1 FROM notifications WHERE rule_id=rules.id)
+			AND NOT EXISTS (SELECT 1 FROM bot_callbacks WHERE rule_id=rules.id)
+			AND NOT EXISTS (SELECT 1 FROM low_price_events WHERE rule_id=rules.id)
+			AND NOT EXISTS (SELECT 1 FROM price_events WHERE rule_id=rules.id)`)
+		return err
 	})
 }

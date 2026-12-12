@@ -29,6 +29,11 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		if has {
 			notice = "已取消收藏。"
 		}
+		i.keepPage = true
+		if i.loading {
+			i.result.Toast = notice
+			notice = "正在获取挂牌价…"
+		}
 		return i.itemPage(ctx, notice)
 	case "collection":
 		group, n, _ := strings.Cut(arg, " ")
@@ -113,6 +118,9 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 		return i.collectionPage(ctx, group, page-1)
 	}
 	title := map[string]string{"favorite": "⭐ <b>收藏商品</b>", "search": "🕘 <b>最近搜索</b>", "visit": "👁 <b>最近访问</b>"}[group]
+	if i.english {
+		title = map[string]string{"favorite": "⭐ <b>Favorites</b>", "search": "🕘 <b>Recent searches</b>", "visit": "👁 <b>Recently viewed</b>"}[group]
+	}
 	var rows [][]choice
 	validEntries := make([]storage.CollectionEntry, 0, len(entries))
 	for _, entry := range entries {
@@ -156,9 +164,17 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 		}
 	}
 	if len(validEntries) == 0 {
-		title += "\n\n<i>暂无记录。</i>"
+		if i.english {
+			title += "\n\n<i>No entries yet.</i>"
+		} else {
+			title += "\n\n<i>暂无记录。</i>"
+		}
 	} else {
-		title += fmt.Sprintf("\n<i>第 %d 页 · 点击下方条目快速打开：</i>", page+1)
+		if i.english {
+			title += fmt.Sprintf("\n<i>Page %d · Choose an item below.</i>", page+1)
+		} else {
+			title += fmt.Sprintf("\n<i>第 %d 页 · 点击下方条目快速打开：</i>", page+1)
+		}
 	}
 	last := page
 	if more {

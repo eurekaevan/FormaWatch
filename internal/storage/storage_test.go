@@ -374,3 +374,38 @@ func TestRetentionBoundsDatabaseGrowthAcrossVirtualWeeks(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPruneRemovesUnreferencedDeletedRules(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "tombstone.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	now := time.Now().Truncate(time.Millisecond)
+	r := domain.Rule{ID: "gone", Slug: "rolling_guard", Side: "sell", Target: 50, Platform: "pc", Language: "en",
+		Source: "all", Status: "online", MinQuantity: 1, Interval: time.Minute, Enabled: true, Revision: 1}
+	if err := s.BootstrapRules(ctx, []domain.Rule{r}, "chat", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Observe(ctx, r, domain.Item{ID: "i1", Slug: r.Slug, Name: "Rolling Guard"}, "test", nil, now, "chat", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ChangeRule(ctx, RuleChange{Rule: r, Delete: true}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	// While a snapshot still references the deleted rule, Prune keeps the rule row.
+	if err := s.Prune(ctx, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Rule(ctx, r.ID, true); err != nil || got.ID != r.ID {
+		t.Fatalf("referenced deleted rule lost: %+v %v", got, err)
+	}
+	// Once all referencing rows age out, Prune reclaims the tombstone row too.
+	if err := s.Prune(ctx, now.Add(time.Hour), now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Rule(ctx, r.ID, true); err != nil || got.ID != "" {
+		t.Fatalf("unreferenced tombstone survived prune: %+v %v", got, err)
+	}
+}

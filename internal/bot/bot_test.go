@@ -151,8 +151,21 @@ func TestConversationAuthorizationPaginationAndRateLimit(t *testing.T) {
 	if !strings.Contains(nextPage.Text, "2/2") {
 		t.Fatal(nextPage.Text)
 	}
+	for n := 2; n < 8; n++ {
+		label := "上一页"
+		if n%2 == 1 {
+			label = "下一页"
+		}
+		nextPage = d.click(d.button(nextPage, label), owner)
+		if nextPage.Toast != "" {
+			t.Fatal("premature button limit", nextPage)
+		}
+	}
 	if r := d.click(d.button(nextPage, "上一页"), owner); r.Toast != "操作太快，请稍候" {
 		t.Fatal("expected per-user rate limiting", r)
+	}
+	if r := d.send("/start"); !strings.Contains(r.Text, "FormaWatch") {
+		t.Fatal("button usage blocked text", r)
 	}
 }
 

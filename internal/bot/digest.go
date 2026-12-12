@@ -67,7 +67,14 @@ func (i *interaction) digestSettings(p storage.DigestPreference) error {
 		icon, state, toggle = "🟢", "已启用", "⏸ 暂停"
 	}
 	text := fmt.Sprintf("📰 <b>市场简报</b> · %s <code>%s</code>\n<blockquote>频率 <code>%s</code> · 时间 <code>%02d:%02d</code>\n时区 <code>%s</code> · 商品池 <code>%s</code></blockquote>\n\n<i>简报汇总所选商品池的 Warframe Market Statistics。</i>",
-		icon, state, esc(p.Cadence), p.Minute/60, p.Minute%60, esc(p.Zone), esc(p.Pool))
+		icon, state, esc(p.Cadence), p.Minute/60, p.Minute%60, esc(p.Zone), esc(poolLabel(p.Pool)))
+	if i.english {
+		pool := poolLabel(p.Pool)
+		if !strings.HasPrefix(p.Pool, "custom/") {
+			pool = i.ui(pool)
+		}
+		text = fmt.Sprintf("📰 <b>Market digest</b> · %s %s\n<blockquote>%s at %02d:%02d · %s\nItem pool: %s</blockquote>\n<i>Based on Warframe Market Statistics.</i>", icon, i.ui(state), esc(p.Cadence), p.Minute/60, p.Minute%60, esc(p.Zone), esc(pool))
+	}
 	return i.view(text, "digest",
 		[]choice{button(toggle, "digest-toggle"), button("✏️ 修改时间和商品池", "digest-config"), button("▶ 立即查看", "digest-run")},
 		[]choice{button("🔥 市场机会", "screener"), button("🏠 主菜单", "cmd start")})
@@ -137,12 +144,18 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 	if p.Cadence == "weekly" {
 		period = "7d"
 	}
+	zone := i.location(ctx)
+	if p.Zone != "" && p.Zone != "Local" {
+		if configured, err := time.LoadLocation(p.Zone); err == nil {
+			zone = configured
+		}
+	}
 	window := statisticsPeriod(period)
 	from, to := window.bounds(at)
 	rows := i.marketSummaries(rules, window, at)
 	now := time.Now()
-	text := fmt.Sprintf("📰 <b>FormaWatch · 市场简报</b>\n<i>Warframe Market Statistics · %s · %s\n%s 至 %s（UTC）</i>\n%s",
-		esc(p.Pool), period, from.Format("01-02 15:04"), to.Format("01-02 15:04"), marketCoverage(rows, window, now))
+	text := fmt.Sprintf("📰 <b>FormaWatch · 市场简报</b>\n<i>Warframe Market Statistics · %s · %s\n%s 至 %s（%s）</i>\n%s",
+		esc(poolLabel(p.Pool)), period, from.In(zone).Format("01-02 15:04"), to.In(zone).Format("01-02 15:04"), esc(zone.String()), marketCoverage(rows, window, now))
 	if truncated {
 		text += " · 商品池读取上限 100。"
 	}
@@ -163,7 +176,7 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 			telegram.Link(top.rule.Slug, itemURL(top.rule.Slug)+"/statistics")+" · "+lead)
 		lines := make([]string, 0, 3)
 		for _, row := range ranked[:min(3, len(ranked))] {
-			line := row.line(window)
+			line := row.line(window, zone)
 			if snapshot, ok := i.bot.Market.LastSnapshot(row.rule.Query()); ok &&
 				!snapshot.At.After(now) && now.Sub(snapshot.At) <= domain.QuoteFreshness {
 				buy, sell := row.rule.BestListings(snapshot.Orders)
@@ -175,7 +188,7 @@ func (i *interaction) digestText(ctx context.Context, p storage.DigestPreference
 					quotes = append(quotes, fmt.Sprintf("卖 %d p", sell.Order.Platinum))
 				}
 				if len(quotes) > 0 {
-					line += fmt.Sprintf("\n本机盘口 %s · %s UTC", strings.Join(quotes, " / "), snapshot.At.UTC().Format("01-02 15:04"))
+					line += fmt.Sprintf("\n本机盘口 %s · %s", strings.Join(quotes, " / "), snapshot.At.In(zone).Format("01-02 15:04 MST"))
 				}
 			}
 			lines = append(lines, line)

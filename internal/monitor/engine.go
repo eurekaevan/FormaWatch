@@ -141,7 +141,8 @@ func (e *Engine) check(ctx context.Context, rules []domain.Rule, trigger market.
 				default:
 					observed, _, _, stateErr = e.Store.ObservationTimes(ctx, r.ID)
 				}
-				if stateErr != nil || observed.Before(sampleAt) || r.Interval > 0 {
+				if stateErr != nil || observed.Before(sampleAt) ||
+					r.Interval > 0 && !observed.IsZero() && time.Since(observed) >= r.Interval {
 					sample, err = e.Market.FreshSnapshot(ctx, q)
 					break
 				}

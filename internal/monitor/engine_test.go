@@ -56,7 +56,7 @@ func TestSchedulerSharesRequestsAndDoesNotStoreFailedSamples(t *testing.T) {
 					mode, side = domain.NewHigh, "buy"
 				}
 				rules = append(rules, domain.Rule{ID: fmt.Sprint(n), Slug: fmt.Sprintf("item-%d", n%tc.queries),
-					Mode: mode, Side: side, Language: "en", Source: "all", Status: "any", Enabled: true, Revision: 1})
+					Mode: mode, Side: side, Language: "en", Source: "all", Status: "any", Interval: time.Minute, Enabled: true, Revision: 1})
 			}
 			if err := store.BootstrapRules(ctx, rules, "", start); err != nil {
 				t.Fatal(err)

@@ -156,7 +156,7 @@ func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
 	if id, err := c.Send(t.Context(), "legacy <Seller>"); err != nil || id != 7 || c.Availability() != "ok" {
 		t.Fatalf("HTML fallback Send failed: id=%d err=%v avail=%s", id, err, c.Availability())
 	}
-	if err := c.EditText(t.Context(), 42, 7, "legacy <Seller>", nil); err != nil {
+	if err := c.EditText(t.Context(), 42, 7, "<b>legacy</b> <Seller>", nil); err != nil {
 		t.Fatalf("HTML fallback EditText failed: %v", err)
 	}
 	card := ExpandableQuote("<b>详情</b>\n<code>&lt;Seller&gt;</code>")
@@ -174,11 +174,18 @@ func TestTelegramHTMLFallbackAndFitHTML(t *testing.T) {
 		t.Fatalf("unexpected plain-text retries: %q", got)
 	}
 
+	exact := "<b>&amp;&#x1F525;</b>"
+	if got := FitHTML(exact, 3, "…"); got != exact || StripHTML(got) != "&🔥" {
+		t.Fatal(got)
+	}
+	if got := FitHTML(exact+"!", 2, "…"); got != "<b>&amp;</b>…" {
+		t.Fatal(got)
+	}
 	// FitHTML preserves tags, entities, UTF-16 limit, and auto-closes open tags.
 	src := "<b>标题</b>\n" + ExpandableQuote("🔥 &lt;Seller&gt; "+strings.Repeat("价", 60))
 	fitted := FitHTML(src, 64, "…")
-	if UTF16Len(fitted) > 64 {
-		t.Fatalf("FitHTML exceeded limit: utf16=%d text=%q", UTF16Len(fitted), fitted)
+	if UTF16Len(StripHTML(fitted)) != 64 {
+		t.Fatalf("FitHTML exceeded limit: utf16=%d text=%q", UTF16Len(StripHTML(fitted)), fitted)
 	}
 	if !strings.HasSuffix(fitted, "</blockquote>…") || !strings.Contains(fitted, "&lt;Seller&gt;") {
 		t.Fatalf("FitHTML broke tag or entity balance: %q", fitted)

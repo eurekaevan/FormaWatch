@@ -93,9 +93,9 @@ func (s *Store) CommitUpdate(ctx context.Context, bot string, id int64, action B
 					action.SaveSession = true
 				}
 			case errors.Is(err, ErrRuleChanged):
-				action.Reply, action.SaveSession = action.Conflict, false
+				action.Reply, action.SaveSession, action.Generation, action.Collections = action.Conflict, false, "", nil
 			case errors.Is(err, ErrRuleLimit):
-				action.Reply, action.SaveSession = action.LimitReply, false
+				action.Reply, action.SaveSession, action.Generation, action.Collections = action.LimitReply, false, "", nil
 			case err != nil:
 				return err
 			default:

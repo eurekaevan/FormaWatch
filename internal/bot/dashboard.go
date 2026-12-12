@@ -57,6 +57,15 @@ func (i *interaction) menu(ctx context.Context) error {
 		statusIcon, status, esc(i.time(ctx, marketHealth.LastData)), h.Active, h.Paused, count)
 	text := fmt.Sprintf("📊 <b>FormaWatch v%s</b>\n\n<blockquote>%s</blockquote>\n\n<i>直接发送商品中英文名称或 slug 即可搜索行情。</i>",
 		esc(i.bot.Version), summary)
+	if i.english {
+		status = "Available"
+		if marketHealth.Error != "" {
+			status = "Unavailable"
+		} else if marketHealth.LastSuccess.IsZero() {
+			status = "Waiting for data"
+		}
+		text = fmt.Sprintf("📊 <b>FormaWatch v%s</b>\n\n<blockquote>%s <b>Market API</b> %s · Last data <code>%s</code>\n📡 <b>Watches</b> %d active · %d paused\n🔔 <b>Price alerts today</b> %d</blockquote>\n\n<i>Send an item name or slug to check prices.</i>", esc(i.bot.Version), statusIcon, status, esc(i.time(ctx, marketHealth.LastData)), h.Active, h.Paused, count)
+	}
 	return i.view(text, "menu",
 		[]choice{button("🔍 搜索商品", "cmd search"), button("📋 我的监控", "cmd list")},
 		[]choice{button("🔥 市场机会", "screener"), button("📰 市场简报", "digest")},
@@ -107,6 +116,9 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 	sortName := map[string]string{"": "最近预警", "warning": "最近预警", "created": "最近创建", "price": "当前价格", "drop": "纪录跌幅", "state": "运行状态"}[i.session.Sort]
 	text := fmt.Sprintf("📋 <b>我的监控</b> · <code>%d</code> 条 · 第 <code>%d/%d</code> 页\n<i>筛选：%s · 排序：%s</i>",
 		total, page+1, last+1, filterName, sortName)
+	if i.english {
+		text = fmt.Sprintf("📋 <b>My watches</b> · %d · Page %d/%d\n<i>Filter: %s · Sort: %s</i>", total, page+1, last+1, i.ui(filterName), i.ui(sortName))
+	}
 	rows := [][]choice{
 		{button(markSelected(f == "" || f == "all", "全部"), "watch-filter all"),
 			button(markSelected(f == "active", "运行中"), "watch-filter active"),
@@ -121,7 +133,7 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 	for _, w := range list {
 		r := w.Rule
 		name := displaySummaryName(w, locale)
-		header := fmt.Sprintf("%s <b>%s</b> · <code>%s</code>", lifecycleIcon(r), esc(name), esc(modeLabel(r)))
+		header := fmt.Sprintf("%s <b>%s</b> · <code>%s</code>", lifecycleIcon(r), esc(name), esc(i.ui(modeLabel(r))))
 		if attr := attributes(r); attr != "" {
 			header += " · <code>" + esc(attr) + "</code>"
 		}
@@ -162,7 +174,7 @@ func (i *interaction) dashboard(ctx context.Context, page int) error {
 		rows = append(rows, row)
 	}
 	if len(list) == 0 {
-		text += "\n\n<i>暂无符合条件的监控。</i>"
+		text += "\n\n<i>" + i.ui("暂无符合条件的监控。") + "</i>"
 	}
 	rows = append(rows, pager(page, last, "watch-page "), []choice{button("🧰 批量管理", "batch-menu"), button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
 	return i.view(text, "watchlist", rows...)
@@ -215,6 +227,9 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 		return err
 	}
 	text := fmt.Sprintf("🔔 <b>最近预警</b> · <i>历史采样（%s）</i>", esc(period))
+	if i.english {
+		text = fmt.Sprintf("🔔 <b>Recent alerts</b> · %s", esc(period))
+	}
 	rows := [][]choice{
 		{button(markSelected(filter == "all", "全部"), "alerts all "+period+" 0"),
 			button(markSelected(filter == "new_low", "新低价"), "alerts new_low "+period+" 0"),
@@ -239,11 +254,15 @@ func (i *interaction) alertPage(ctx context.Context, arg string) error {
 			label = displayName(item, i.locale(ctx))
 		}
 		text += fmt.Sprintf("\n\n<b>%s</b> · <code>%s</code> · <b>%s</b>\n<blockquote>🕒 %s · %s</blockquote>",
-			esc(label), esc(kindText), esc(priceValue(alertPrice(a))), esc(i.time(ctx, a.At)), esc(alertStatus(a)))
+			esc(label), esc(i.ui(kindText)), esc(priceValue(alertPrice(a))), esc(i.time(ctx, a.At)), esc(alertStatus(a)))
 		rows = append(rows, []choice{button(label, "alert-detail "+strconv.Itoa(n))})
 	}
 	if len(list) == 0 {
-		text += "\n\n<i>暂无预警记录。</i>"
+		if i.english {
+			text += "\n\n<i>No alerts yet.</i>"
+		} else {
+			text += "\n\n<i>暂无预警记录。</i>"
+		}
 	}
 	last := page
 	if more {

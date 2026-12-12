@@ -162,6 +162,9 @@ func TestHighStateDurableAndNotificationConsistent(t *testing.T) {
 	if err != nil || !notice.PriceEvent || notice.NewLow {
 		t.Fatalf("claim: %+v %v", notice, err)
 	}
+	if strings.Count(notice.Text, "/w Trader ") != 1 {
+		t.Fatalf("expected one whisper: %s", notice.Text)
+	}
 	next := at.Add(time.Second)
 	if err := s.Complete(t.Context(), notice, "chat", "queued", 0, "server error", next, time.Time{}, at); err != nil {
 		t.Fatal(err)

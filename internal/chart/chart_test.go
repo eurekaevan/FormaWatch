@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image/color"
 	"image/png"
 	"testing"
 	"time"
@@ -110,5 +111,78 @@ func TestRenderFiltersOutOfWindowAndDrawsIsolatedBaseline(t *testing.T) {
 	cancel()
 	if out, err := Render(cancelled, "cancelled", "attr", start, end, data); !errors.Is(err, context.Canceled) || out != nil {
 		t.Fatalf("cancelled Render returned len=%d err=%v, want nil, context.Canceled", len(out), err)
+	}
+}
+
+func TestSparseChartLegendAndTimeZone(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	points := []domain.PricePoint{{At: start, Price: 50}, {At: start.Add(time.Hour), Price: 55}}
+	render := func(at time.Time, events []domain.PricePoint) []byte {
+		t.Helper()
+		payload, err := Render(t.Context(), "测试商品", "pc", at, at.Add(6*time.Hour), Series{Sell: points, Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return payload
+	}
+	plain := render(start, nil)
+	if bytes.Equal(plain, render(start.In(time.FixedZone("Taipei", 8*3600)), nil)) {
+		t.Fatal("timezone ignored")
+	}
+	for _, tc := range []struct {
+		payload []byte
+		events  bool
+	}{{plain, false}, {render(start, points), true}} {
+		im, err := png.Decode(bytes.NewReader(tc.payload))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found bool
+		for y := height - 28; y < height; y++ {
+			for x := 0; x < width; x++ {
+				switch color.RGBAModel.Convert(im.At(x, y)) {
+				case median, bid:
+					t.Fatal("legend contains a missing series")
+				case event:
+					found = true
+				}
+			}
+		}
+		if found != tc.events {
+			t.Fatalf("event legend=%v", found)
+		}
+	}
+}
+
+func TestRenderStatisticsFiltersClampsAndASCIIFallback(t *testing.T) {
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(6 * time.Hour)
+	if _, err := RenderStatistics(t.Context(), "empty", start, end, time.Hour,
+		[]StatisticsPoint{{At: start.Add(-2 * time.Hour), Median: 10}}, nil, nil); err == nil {
+		t.Fatal("expected error when all statistics points are outside window")
+	}
+	payload, err := RenderStatistics(t.Context(), "item | All variants", start, end, time.Hour,
+		[]StatisticsPoint{
+			{At: start.Add(-3 * time.Hour), Median: 999},
+			{At: start.Add(time.Hour), Median: 0},
+			{At: start.Add(2 * time.Hour), Median: 40},
+			{At: end.Add(3 * time.Hour), Median: 999},
+		}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	im, err := png.Decode(bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for y := 70; y < height-65; y++ {
+		for x := 0; x < 80; x++ {
+			if color.RGBAModel.Convert(im.At(x, y)) == median {
+				t.Fatalf("out-of-window trace leaked into left margin at (%d,%d)", x, y)
+			}
+		}
+	}
+	if got := asciiFallback("商品汇总 | Rank 5"); got != "???? | Rank 5" {
+		t.Fatalf("asciiFallback = %q", got)
 	}
 }

@@ -37,18 +37,26 @@ func (i *interaction) loadMarketHistory(ctx context.Context, r domain.Rule) {
 		if attrs := attributes(r); attrs != "" {
 			i.analysisText += " · <code>" + esc(attrs) + "</code>"
 		}
-		i.analysisText += "\n获取时间 <code>" + history.FetchedAt.Format("01-02 15:04 UTC") + "</code>"
+		i.analysisText += "\n获取时间 <code>" + i.time(ctx, history.FetchedAt) + "</code>"
 		return
 	}
 	i.analysisText = i.marketHistoryText(ctx, r, history, variant, window, from, end)
 }
 
 func statisticsVariantLabel(variant market.HistoryVariant) string {
+	return statisticsVariantTitle(variant, false)
+}
+
+func statisticsVariantTitle(variant market.HistoryVariant, ascii bool) string {
+	amber, cyan, fallback, sep := "琥珀星", "青蓝星", "商品汇总", " · "
+	if ascii {
+		amber, cyan, fallback, sep = "Amber", "Cyan", "All variants", " | "
+	}
 	var labels []string
 	for _, a := range []struct {
 		label string
 		value int
-	}{{"Rank", variant.Rank}, {"琥珀星", variant.AmberStars}, {"青蓝星", variant.CyanStars}} {
+	}{{"Rank", variant.Rank}, {amber, variant.AmberStars}, {cyan, variant.CyanStars}} {
 		if a.value >= 0 {
 			labels = append(labels, fmt.Sprintf("%s %d", a.label, a.value))
 		}
@@ -57,19 +65,20 @@ func statisticsVariantLabel(variant market.HistoryVariant) string {
 		labels = append(labels, trim(variant.Subtype, 40))
 	}
 	if len(labels) == 0 {
-		labels = append(labels, "商品汇总")
+		labels = append(labels, fallback)
 	}
-	return strings.Join(labels, " · ")
+	return strings.Join(labels, sep)
 }
 
 func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, history market.MarketHistory, variant market.HistoryVariant, window statisticsWindow, from, end time.Time) string {
-	dateFormat, interval := "01-02", "天"
+	zone := i.location(ctx)
+	dateFormat, interval := "01-02 15:04", "天"
 	if window.step == time.Hour {
-		dateFormat, interval = "01-02 15:00", "小时"
+		interval = "小时"
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "<b>%s</b> · 每%s汇总\n窗口 <code>%s</code> 至 <code>%s</code>（UTC，结束时间不含）\n获取时间 <code>%s</code>\n",
-		esc(statisticsVariantLabel(variant)), interval, from.Format(dateFormat), end.Format(dateFormat), history.FetchedAt.Format("01-02 15:04 UTC"))
+	fmt.Fprintf(&out, "<b>%s</b> · 每%s汇总\n窗口 <code>%s</code> 至 <code>%s</code>（%s，结束时间不含）\n获取时间 <code>%s</code>\n",
+		esc(statisticsVariantLabel(variant)), interval, from.In(zone).Format(dateFormat), end.In(zone).Format(dateFormat), esc(zone.String()), i.time(ctx, history.FetchedAt))
 	if time.Since(history.FetchedAt) >= market.HistoryFreshness {
 		out.WriteString("<i>上游刷新未成功，显示过期缓存。</i>\n")
 	}
@@ -126,8 +135,8 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 		if series.side == "" {
 			fmt.Fprintf(&out, " · 关单量 %d", volume)
 		}
-		fmt.Fprintf(&out, "\n最近桶 <code>%s UTC</code> · 中位价 <code>%g p</code>\n窗口价格范围 <code>%g–%g p</code>\n",
-			last.At.UTC().Format(dateFormat), last.Median, low, high)
+		fmt.Fprintf(&out, "\n最近桶 <code>%s</code> · 中位价 <code>%g p</code>\n窗口价格范围 <code>%g–%g p</code>\n",
+			last.At.In(zone).Format(dateFormat+" MST"), last.Median, low, high)
 		if i.analysisKind != "market-history" {
 			continue
 		}
@@ -162,9 +171,9 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 			if r.Crossplay {
 				scope += " crossplay"
 			}
-			variantTitle := fmt.Sprintf("rank %d / amber %d / cyan %d %s", variant.Rank, variant.AmberStars, variant.CyanStars, variant.Subtype)
+			variantTitle := statisticsVariantTitle(variant, i.english || !chart.HasCJKFont())
 			var err error
-			i.analysisMedia, err = chart.RenderStatistics(ctx, r.Slug+" | "+scope+" | "+variantTitle, from, end, window.step, data[0], data[1], data[2])
+			i.analysisMedia, err = chart.RenderStatistics(ctx, r.Slug+" | "+scope+" | "+variantTitle, from.In(zone), end, window.step, data[0], data[1], data[2])
 			if err != nil {
 				i.bot.Log.Warn("statistics_chart_failed", "slug", r.Slug, "error", err)
 				out.WriteString("\n图表生成失败。")
@@ -210,8 +219,11 @@ func (i *interaction) renderMarketHistory(r domain.Rule, notice string) error {
 	title := map[string]string{"market-history": "市场历史与趋势", "market-chart": "市场价格图表", "market-export": "导出市场汇总"}[i.analysisKind]
 	text := fmt.Sprintf("🌐 <b>%s</b> · <code>%s</code>\n<i>Warframe Market Statistics · %s · %s\n按来源提供的变体汇总，无法按充能次数、每笔件数、在线状态或库存筛选。可在商品页切换变体。</i>",
 		title, esc(r.Slug), esc(strings.ToUpper(r.Platform)), crossplay)
+	if i.english {
+		text = fmt.Sprintf("🌐 <b>%s</b> · <code>%s</code>\n<i>Warframe Market Statistics · %s · %s\nGrouped by available variants. Charges, trade quantity, status and stock filters do not apply.</i>", i.ui(title), esc(r.Slug), esc(strings.ToUpper(r.Platform)), i.ui(crossplay))
+	}
 	if notice != "" {
-		text += "\n\n⏳ <i>" + esc(notice) + "</i>"
+		text += "\n\n⏳ <i>" + esc(i.ui(notice)) + "</i>"
 	} else {
 		text += "\n\n" + i.analysisText
 	}

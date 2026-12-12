@@ -32,11 +32,17 @@ var analysisPeriods = map[string]time.Duration{
 
 func (i *interaction) analysisMenu(ctx context.Context) error {
 	r := i.analysisRule()
-	meta := fmt.Sprintf("%s · 每笔 <code>%d</code> 件", esc(filterDescription(r)), r.TradeUnit())
+	meta := fmt.Sprintf("%s · 每笔 <code>%d</code> 件", esc(i.filterLabel(r)), r.TradeUnit())
 	if a := attributes(r); a != "" {
 		meta = "<code>" + esc(a) + "</code>\n" + meta
 	}
-	text := "📊 <b>市场分析</b> · <code>" + esc(r.Slug) + "</code>\n<blockquote>" + meta + "</blockquote>"
+	if i.english {
+		meta = fmt.Sprintf("%s · <code>%d</code> items per trade", esc(i.filterLabel(r)), r.TradeUnit())
+		if a := attributes(r); a != "" {
+			meta = "<code>" + esc(a) + "</code>\n" + meta
+		}
+	}
+	text := "📊 <b>" + i.ui("市场分析") + "</b> · <code>" + esc(r.Slug) + "</code>\n<blockquote>" + meta + "</blockquote>"
 	rows := [][]choice{
 		{button("🌐 市场历史与趋势", "analysis market-history 90d"), button("🖼 市场价格图表", "analysis market-chart 30d")},
 		{button("📚 市场深度", "analysis depth"), button("📥 导出市场汇总", "analysis market-export 30d")},
@@ -290,7 +296,7 @@ func (i *interaction) prepareAnalysisMedia(ctx context.Context, from, to time.Ti
 	if r.Subtype != "" {
 		parts = append(parts, r.Subtype)
 	}
-	i.analysisMedia, err = chart.Render(ctx, trim(r.Slug, 105)+" | "+i.analysisPeriod, strings.Join(parts, "  "), from, to,
+	i.analysisMedia, err = chart.Render(ctx, trim(r.Slug, 105)+" | "+i.analysisPeriod, strings.Join(parts, "  "), from.In(i.location(ctx)), to,
 		chart.Series{Buy: buy.Points, Sell: sell.Points, Events: append(events, sellEvents...)})
 	return err
 }
@@ -333,9 +339,9 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 	return nil
 }
 
-func (i *interaction) sendAnalysisMedia(ctx context.Context) bool {
+func (i *interaction) sendAnalysisMedia(ctx context.Context) {
 	if len(i.analysisMedia) == 0 {
-		return false
+		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -347,7 +353,7 @@ func (i *interaction) sendAnalysisMedia(ctx context.Context) bool {
 	case "ledger-export":
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>FormaWatch 交易导出</b> · <code>"+esc(i.analysisPeriod)+"</code> · UTC", i.analysisMedia)
 	case "replay-chart":
-		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🧪 <b>挂牌信号回放</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🧪 <b>挂牌信号回放</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.location(ctx).String()), i.analysisMedia)
 	case "replay-export":
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>挂牌信号回放 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
 	case "market-chart":
@@ -355,17 +361,20 @@ func (i *interaction) sendAnalysisMedia(ctx context.Context) bool {
 	case "market-export":
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>市场汇总 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC · Warframe Market Statistics", i.analysisMedia)
 	case "chart":
-		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 "+caption+"\n<i>UTC 半小时末次有效挂牌价</i>", i.analysisMedia)
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 "+caption+"\n<i>半小时末次有效挂牌价 · "+esc(i.location(ctx).String())+"</i>", i.analysisMedia)
 	default:
 		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 "+caption+"\n<i>UTC 原始采样</i>", i.analysisMedia)
 	}
+	sep := ""
+	if i.analysisText != "" && !strings.HasSuffix(i.analysisText, "\n") {
+		sep = "\n"
+	}
 	if err != nil {
 		i.bot.Log.Warn("analysis_attachment_failed", "kind", i.analysisKind, "error", err)
-		i.analysisText += "附件发送失败，可重新选择时间范围重试。"
-		return false
+		i.analysisText += sep + i.ui("附件发送失败，可重新选择时间范围重试。")
+		return
 	}
-	i.analysisText += "已发送独立附件。"
-	return true
+	i.analysisText += sep + i.ui("已发送独立附件。")
 }
 
 func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
@@ -392,9 +401,9 @@ func (i *interaction) renderAnalysis(_ context.Context, notice string) error {
 		r.Mode, r.Source = domain.Threshold, "all"
 	}
 	titles := map[string]string{"history": "📜 历史行情", "trend": "📈 价格趋势", "depth": "📚 市场深度", "chart": "🖼 价格图表", "export": "📥 导出采样", "opportunity": "🎯 交易机会评分"}
-	text := fmt.Sprintf("<b>%s</b> · <code>%s</code>\n<i>%s</i>", titles[i.analysisKind], esc(r.Slug), esc(filterDescription(r)))
+	text := fmt.Sprintf("<b>%s</b> · <code>%s</code>\n<i>%s</i>", i.ui(titles[i.analysisKind]), esc(r.Slug), esc(i.filterLabel(r)))
 	if notice != "" {
-		text += "\n\n⏳ <i>" + esc(notice) + "</i>"
+		text += "\n\n⏳ <i>" + esc(i.ui(notice)) + "</i>"
 	} else if i.analysisText != "" {
 		text += "\n\n" + i.analysisText
 	}

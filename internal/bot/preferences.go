@@ -57,7 +57,7 @@ func (i *interaction) location(ctx context.Context) *time.Location {
 
 func (i *interaction) time(ctx context.Context, t time.Time) string {
 	if t.IsZero() {
-		return "暂无"
+		return i.ui("暂无")
 	}
 	return t.In(i.location(ctx)).Format("01-02 15:04:05 MST")
 }
@@ -194,31 +194,41 @@ func (i *interaction) preferenceView(ctx context.Context, notice string) error {
 	if locale == "" {
 		locale = i.bot.Config.Telegram.DefaultLocale
 	}
+	i.english = locale == "en"
 	title := "⚙️ <b>偏好设置</b>"
 	if locale == "en" {
 		title = "⚙️ <b>Settings</b>"
 	}
 	if notice != "" {
-		title += " · <i>" + esc(notice) + "</i>"
+		title += " · <i>" + esc(i.ui(notice)) + "</i>"
 	}
 	discount := p.SmartDiscount
 	if discount == 0 {
 		discount = 15
 	}
-	body := fmt.Sprintf("🌐 <b>显示语言</b>：<code>%s</code> · <b>时区</b>：<code>%s</code>\n🔔 <b>监控默认</b>：%s\n⏱ <b>周期</b>：<code>%s</code> · <b>冷却</b>：<code>%s</code>\n💰 <b>报价默认</b>：%s\n🎯 <b>智能低价默认折价</b>：<code>%d%%</code>",
-		esc(locale), esc(i.location(ctx).String()), esc(filterDescription(watch)), esc(watch.Interval.String()), esc(watch.Cooldown.String()), esc(filterDescription(quote)), discount)
+	format := "🌐 <b>显示语言</b>：<code>%s</code> · <b>时区</b>：<code>%s</code>\n🔔 <b>监控默认</b>：%s\n⏱ <b>周期</b>：<code>%s</code> · <b>冷却</b>：<code>%s</code>\n💰 <b>报价默认</b>：%s\n🎯 <b>智能低价默认折价</b>：<code>%d%%</code>"
+	if i.english {
+		format = "🌐 <b>Language</b> <code>%s</code> · <b>Time zone</b> <code>%s</code>\n🔔 <b>Watch defaults</b> %s\n⏱ <b>Interval</b> <code>%s</code> · <b>Cooldown</b> <code>%s</code>\n💰 <b>Quote defaults</b> %s\n🎯 <b>Smart low discount</b> <code>%d%%</code>"
+	}
+	body := fmt.Sprintf(format,
+		esc(locale), esc(i.location(ctx).String()), esc(i.filterLabel(watch)), esc(watch.Interval.String()), esc(watch.Cooldown.String()), esc(i.filterLabel(quote)), discount)
 	text := title + "\n\n<blockquote>" + body + "</blockquote>"
-	intervalStr := watch.Interval.String()
+	intervalButtons := make([]choice, 0, 4)
+	for _, v := range []string{"30s", "60s", "2m"} {
+		d, err := time.ParseDuration(v)
+		intervalButtons = append(intervalButtons, button(markSelected(err == nil && watch.Interval == d, v), "pref-set watch/interval "+v))
+	}
+	intervalButtons = append(intervalButtons, button("✏️ 自定义周期", "pref-input watch/interval"))
 	return i.view(text, "settings",
 		[]choice{button(markSelected(locale == "zh-hans", "简体中文"), "locale zh-hans"),
 			button(markSelected(locale == "en", "English"), "locale en"),
 			button("🕒 时区", "pref-input zone")},
-		preferenceRow("watch", "interval", "✏️ 自定义周期", intervalStr, "30s", "60s", "2m"),
+		intervalButtons,
 		[]choice{button("🎛 监控过滤", "pref-group watch"), button("💰 报价过滤", "pref-group quote")},
 		[]choice{button("🔕 通知冷却", "pref-input watch/cooldown"), button("🔄 刷新目录", "refresh"), button("⚡ 实时监控", "realtime-settings")},
-		[]choice{button(markSelected(discount == 25, "Conservative 25%"), "pref-set smart-discount 25"),
-			button(markSelected(discount == 15, "Balanced 15%"), "pref-set smart-discount 15"),
-			button(markSelected(discount == 10, "Sensitive 10%"), "pref-set smart-discount 10")},
+		[]choice{button(markSelected(discount == 25, "保守 25%"), "pref-set smart-discount 25"),
+			button(markSelected(discount == 15, "均衡 15%"), "pref-set smart-discount 15"),
+			button(markSelected(discount == 10, "灵敏 10%"), "pref-set smart-discount 10")},
 		[]choice{button("↩ 恢复默认值", "pref-confirm"), button("🏠 主菜单", "cmd start")})
 }
 

@@ -75,12 +75,6 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			continue
 		}
 		started := time.Now()
-		var keys telegram.Keyboard
-		text := n.Text
-		if controller != nil && !n.Digest {
-			text = controller.NotificationText(ctx, sender.RecipientID(), text)
-			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n, text)
-		}
 		if ctx.Err() != nil {
 			if requeueErr := s.saveCompletion(ctx, store, n, destination, "queued", 0, "shutdown before send", time.Now(), time.Time{}, time.Now()); requeueErr != nil {
 				s.Log.Warn("notification_requeue_failed", "notification", n.ID, "error", requeueErr)
@@ -121,6 +115,12 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 			}
 			return ctx.Err()
 		}
+		var keys telegram.Keyboard
+		text := n.Text
+		if controller != nil && !n.Digest {
+			text = controller.NotificationText(ctx, sender.RecipientID(), text)
+			keys = controller.NotificationKeys(ctx, sender.RecipientID(), n, text)
+		}
 		var messageID int64
 		if !n.QueuedAt.IsZero() {
 			metrics.Observe(ctx, metrics.NotifyQueue, time.Since(n.QueuedAt))
@@ -131,7 +131,7 @@ func (s Service) dispatchWithBot(ctx context.Context, store *storage.Store, send
 		}
 		sendDone := metrics.Time(ctx, metrics.NotifySend)
 		if n.Digest {
-			messageID, err = sender.SendKeyboard(ctx, n.Recipient, text, nil)
+			messageID, err = sender.SendKeyboard(ctx, n.Recipient, text, controller.NotificationKeys(ctx, n.Recipient, n, text))
 		} else if len(keys) > 0 {
 			messageID, err = sender.SendKeyboard(ctx, sender.RecipientID(), text, keys)
 		} else {

@@ -38,6 +38,20 @@ type screenRow struct {
 	Change *float64
 }
 
+func poolLabel(pool string) string {
+	switch pool {
+	case "active":
+		return "活跃监控"
+	case "favorite":
+		return "收藏商品"
+	case "visit":
+		return "最近访问"
+	case "holdings":
+		return "已停用的持仓池"
+	}
+	return strings.TrimPrefix(pool, "custom/")
+}
+
 func (i *interaction) screenerMenu(ctx context.Context) error {
 	pools, _, err := i.bot.Store.Collection(ctx, i.key, "pools", 0, 12)
 	if err != nil {
@@ -48,7 +62,7 @@ func (i *interaction) screenerMenu(ctx context.Context) error {
 		rows = append(rows, []choice{button("🗂 "+p.Entry, "screen-pool custom/"+p.Entry)})
 	}
 	rows = append(rows, []choice{button("➕ 新建商品池", "screen-create"), button("📰 市场简报", "digest"), button("🏠 主菜单", "cmd start")})
-	return i.view("🔥 <b>市场机会 · 选择商品池</b>\n<i>可查看市场涨跌与活跃度，或筛选当前挂牌机会。</i>", "screener", rows...)
+	return i.view(i.ui("🔥 <b>市场机会 · 选择商品池</b>\n<i>可查看市场涨跌与活跃度，或筛选当前挂牌机会。</i>"), "screener", rows...)
 }
 
 func (i *interaction) screenOptions() error {
@@ -65,7 +79,7 @@ func (i *interaction) screenOptions() error {
 			meta += "\n<i>最低分条件只筛完整评分。</i>"
 		}
 	}
-	label := fmt.Sprintf("🔥 <b>市场机会</b> · <code>%s</code>\n<blockquote>%s</blockquote>", esc(i.session.ScreenPool), meta)
+	label := fmt.Sprintf("🔥 <b>市场机会</b> · <code>%s</code>\n<blockquote>%s</blockquote>", esc(poolLabel(i.session.ScreenPool)), meta)
 	rows := [][]choice{
 		{button("🌐 市场涨跌与活跃度", "screen-market volume")},
 		{button(markSelected(i.session.ScreenSide != "buy", "🟢 买入方向"), "screen-side sell"),
@@ -517,9 +531,10 @@ func (i *interaction) loadScreener(ctx context.Context) {
 		if truncated {
 			i.session.ScreenSummary += " · 商品池读取上限 100。"
 		}
+		zone := i.location(ctx)
 		for _, row := range ranked {
 			i.session.ScreenResults = append(i.session.ScreenResults, row.rule)
-			i.session.ScreenLines = append(i.session.ScreenLines, row.line(window))
+			i.session.ScreenLines = append(i.session.ScreenLines, row.line(window, zone))
 		}
 		return
 	}
@@ -619,7 +634,7 @@ func (i *interaction) loadScreener(ctx context.Context) {
 }
 
 func (i *interaction) renderScreener(notice string) error {
-	text := "🔥 <b>市场机会</b> · <code>" + esc(i.session.ScreenPool) + "</code>"
+	text := "🔥 <b>市场机会</b> · <code>" + esc(poolLabel(i.session.ScreenPool)) + "</code>"
 	if i.session.ScreenMarket != "" {
 		text += "\n<i>Warframe Market Statistics</i>"
 	}

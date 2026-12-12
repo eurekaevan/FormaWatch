@@ -372,6 +372,7 @@ func (i *interaction) history(ctx context.Context, r domain.Rule, period string)
 }
 
 func (i *interaction) status(ctx context.Context) error {
+	i.preserveJob = true
 	h, err := i.bot.Store.Health(ctx)
 	dbIcon, db := "🟢", "SQLite 可读"
 	if err != nil {
@@ -398,6 +399,9 @@ func (i *interaction) status(ctx context.Context) error {
 		h.Active, h.Paused, esc(i.time(ctx, market.LastData)), h.Pending, float64(mem.RSS)/(1<<20))
 	text := fmt.Sprintf("🩺 <b>FormaWatch v%s</b> · 已运行 <code>%s</code>\n\n<blockquote>%s</blockquote>\n\n<blockquote>%s</blockquote>",
 		esc(i.bot.Version), esc(time.Since(i.bot.Started).Truncate(time.Second).String()), connBlock, runtimeBlock)
+	if i.english {
+		text = fmt.Sprintf("🩺 <b>FormaWatch v%s</b> · Uptime <code>%s</code>\n\n<blockquote>%s %s\n%s Market REST: %s · WebSocket: %s\nTelegram %s %s</blockquote>\n\n<blockquote>Watches: %d active / %d paused\nLast data: %s\nPending alerts: %d · RSS %.1f MiB</blockquote>", esc(i.bot.Version), time.Since(i.bot.Started).Truncate(time.Second), dbIcon, i.ui(db), restIcon, esc(i.ui(rest)), esc(string(state.State)), esc(polling), esc(recent), h.Active, h.Paused, esc(i.time(ctx, market.LastData)), h.Pending, float64(mem.RSS)/(1<<20))
+	}
 	return i.view(text, "menu", []choice{button("⚡ 性能诊断", "ops perf"), button("🗄 存储诊断", "ops storage")},
 		[]choice{button("🧮 分析任务", "ops jobs"), button("⚠️ 最近异常", "ops errors")},
 		[]choice{button("🔄 刷新", "cmd status"), button("🏠 主菜单", "cmd start")})
@@ -491,6 +495,7 @@ func (i *interaction) operationalPage(ctx context.Context, page string) error {
 	var actions []choice
 	switch page {
 	case "perf":
+		i.preserveJob = true
 		hit, miss := m.Counter["market_cache_hit"], m.Counter["market_cache_miss"]
 		cacheLine := fmt.Sprintf("行情缓存命中 <code>%d</code> / 未命中 <code>%d</code> · 合并 <code>%d</code>", hit, miss, m.Counter["market_coalesced"])
 		if hit+miss > 0 {
@@ -510,6 +515,7 @@ func (i *interaction) operationalPage(ctx context.Context, page string) error {
 			"\n通知排队至发送：" + esc(latencyLine(m.Latency["notification_queue"]))
 		text = "⚡ <b>性能诊断</b> · <i>本次进程</i>\n\n<blockquote>" + summary + "</blockquote>" + warn + "\n\n<b>⏱ 延迟分布</b>\n<blockquote>" + latencies + "</blockquote>"
 	case "storage":
+		i.preserveJob = true
 		db, err := i.bot.Store.Diagnostics(ctx)
 		if err != nil {
 			text = "🗄 <b>存储诊断</b>\n<i>存储诊断暂不可用。</i>"
@@ -523,6 +529,7 @@ func (i *interaction) operationalPage(ctx context.Context, page string) error {
 			"\n最近确认的升级备份 " + esc(i.upgradeBackupTime(ctx))
 		text = "🗄 <b>存储诊断</b>\n\n<blockquote>" + summary + "</blockquote>\n\n<blockquote>" + latencies + "</blockquote>"
 	case "jobs":
+		i.preserveJob = true
 		summary := fmt.Sprintf("运行 <code>%d</code> · 等候 <code>%d</code> · 已取消 <code>%d</code> · 已超时 <code>%d</code> · 队满拒绝 <code>%d</code>",
 			m.Gauge["analytics_running"], m.Gauge["analytics_queued"], m.Counter["analytics_cancelled"], m.Counter["analytics_timed_out"], m.Counter["analytics_rejected"])
 		for _, work := range i.bot.analysisWorkLines(i.now) {
@@ -538,6 +545,7 @@ func (i *interaction) operationalPage(ctx context.Context, page string) error {
 	case "cancel":
 		text = "🛑 <b>已请求取消本会话的分析任务。</b>"
 	case "errors":
+		i.preserveJob = true
 		health := i.bot.Market.Health()
 		marketStatus := health.Error
 		if marketStatus == "" {

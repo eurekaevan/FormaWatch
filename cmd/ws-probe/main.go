@@ -38,7 +38,7 @@ func main() {
 	httpClient := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	client := ws.New("FormaWatch/0.7.5 (public protocol probe)", httpClient, 10*time.Second, time.Second)
+	client := ws.New("FormaWatch/0.8.0 (public protocol probe)", httpClient, 10*time.Second, time.Second)
 	client.SetSubscriptions([]ws.Subscription{{Platform: *platform, Crossplay: *crossplay}})
 	done := make(chan struct{})
 	events := make(chan ws.Event, 1)

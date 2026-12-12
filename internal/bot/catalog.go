@@ -159,6 +159,13 @@ func (i *interaction) searchInput() error {
 	if i.session.Mode == "watch" {
 		title = "🔔 <b>添加监控 · 搜索商品</b>\n<i>请输入商品中英文名称或 slug。</i>"
 	}
+	if i.english {
+		title = "🔍 <b>Search items</b>"
+		if i.session.Mode == "watch" {
+			title = "🔔 <b>Add watch · Search items</b>"
+		}
+		title += "\n<i>Enter a Chinese or English item name or slug.</i>"
+	}
 	return i.view(title, "search-input", []choice{button("🕘 最近搜索", "collection search 0"), button("🏠 主菜单", "cmd start"), button("✖ 取消", "cmd cancel")})
 }
 func (i *interaction) search(ctx context.Context, query string, page int) error {
@@ -176,6 +183,9 @@ func (i *interaction) search(ctx context.Context, query string, page int) error 
 	}
 	found := matchItems(items, query)
 	if len(found) == 0 {
+		if i.english {
+			return i.view("🔍 <b>No matches</b>\n<i>Try another name for </i><code>"+esc(query)+"</code>", "search-input", []choice{button("🔄 刷新目录", "refresh"), button("🕘 最近搜索", "collection search 0"), button("🏠 主菜单", "cmd start")})
+		}
 		return i.view("🔍 <b>未找到匹配商品</b>\n<i>没有匹配</i> <code>"+esc(query)+"</code> <i>的商品，请更换关键词重试。</i>", "search-input",
 			[]choice{button("🔄 刷新目录", "refresh"), button("🕘 最近搜索", "collection search 0"), button("🏠 主菜单", "cmd start")})
 	}

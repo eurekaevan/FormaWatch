@@ -268,6 +268,9 @@ func changeRule(ctx context.Context, tx *sql.Tx, change RuleChange, now time.Tim
 		return err
 	}
 	if !change.Delete && !change.Complete {
+		if _, err := tx.ExecContext(ctx, `UPDATE rule_observations SET scheduled_at=NULL WHERE rule_id=?`, r.ID); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE notifications SET rule_revision=? WHERE state IN ('queued','sending') AND rule_id=?
 			AND (low_event_id IS NOT NULL OR (price_event_id IS NOT NULL AND NOT ?))`, r.Revision+1, r.ID, resetStrategy); err != nil {
 			return err

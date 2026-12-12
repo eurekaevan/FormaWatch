@@ -60,18 +60,14 @@ func FuzzCallbackData(f *testing.F) {
 	f.Add("s:"+sessionToken+":-1", true)
 	f.Add("s:"+sessionToken+":18446744073709551616", true)
 	f.Add("n:unknown:complete", true)
+	f.Add("nav:open:cmd start", true)
+	f.Add("nav:open:cmd help", true)
+	f.Add("nav:open:cmd help", false)
+	f.Add("nav:new:cmd help", false)
+	f.Add("nav:new:cmd pause", true)
 	f.Add("s:"+strings.Repeat("a", 63)+":0", true)
 
-	db, err := storage.Open(context.Background(), filepath.Join(f.TempDir(), "callback.db"))
-	if err != nil {
-		f.Fatal(err)
-	}
-	f.Cleanup(func() {
-		if err := db.Close(); err != nil {
-			f.Error(err)
-		}
-	})
-	b := &Bot{Store: db}
+	b, _ := fixture(f)
 	f.Fuzz(func(t *testing.T, data string, currentMessage bool) {
 		if len(data) > 4096 {
 			t.Skip()
@@ -88,6 +84,10 @@ func FuzzCallbackData(f *testing.F) {
 		suffix, sessionRoute := strings.CutPrefix(data, "s:"+sessionToken+":")
 		index, err := strconv.ParseInt(suffix, 10, 64)
 		wantNavigation := currentMessage && sessionRoute && len(data) <= 64 && err == nil && index == 0
+		route, action, _ := strings.Cut(strings.TrimPrefix(data, "nav:"), ":")
+		if strings.HasPrefix(data, "nav:") && navigationAction(action) {
+			wantNavigation = route == "new" || currentMessage && route == "open"
+		}
 		if wantNavigation {
 			if !i.save || i.result.Text == "" || len(i.result.Keys) == 0 || i.result.Toast != "" {
 				t.Fatal("valid callback did not open the bound page")
@@ -320,7 +320,7 @@ func TestNavigationEditsPersistsAndRecovers(t *testing.T) {
 			var request struct {
 				ID int64 `json:"message_id"`
 			}
-			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ID != 40 {
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.ID != 42 {
 				t.Errorf("edit=%v err=%v", request, err)
 			}
 			w.WriteHeader(http.StatusBadRequest)
@@ -358,13 +358,24 @@ func TestNavigationEditsPersistsAndRecovers(t *testing.T) {
 	b.Store = db
 	put(2, "/search")
 	put(3, "/settings")
-	if sends.Load() != 1 || edits.Load() != 2 {
+	if sends.Load() != 3 || edits.Load() != 0 {
 		t.Fatal(sends.Load(), edits.Load())
 	}
-	put(4, "/list")
+	for id := int64(4); id <= 6; id++ {
+		u := telegram.Update{ID: id, Callback: &telegram.Callback{ID: "callback", Data: "nav:open:cmd start", From: telegram.User{ID: owner}, Message: &telegram.Message{ID: 42, Chat: telegram.Chat{ID: owner, Type: "private"}}}}
+		if err := b.handle(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.deliver(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sends.Load() != 4 || edits.Load() != 3 {
+		t.Fatal(sends.Load(), edits.Load())
+	}
 	key := storage.BotKey{Bot: b.Out.BotID(), Chat: owner, User: owner}
 	nav, err := b.Store.Navigation(ctx, key)
-	if err != nil || nav.Message != 41 || nav.Generation == "" {
+	if err != nil || nav.Message != 43 || nav.Generation == "" {
 		t.Fatal(nav, err)
 	}
 }
@@ -661,7 +672,7 @@ func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
 	b, d := interactionFixture(t)
 	ctx := t.Context()
 	settings := d.text("/settings")
-	if got := d.press(settings, "Sensitive"); !strings.Contains(got.Text, "10%") {
+	if got := d.press(settings, "灵敏"); !strings.Contains(got.Text, "10%") {
 		t.Fatal(got.Text)
 	}
 	item := d.text("burston_prime_set")
@@ -678,7 +689,7 @@ func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
 		t.Fatal(draft.Text)
 	}
 	draft = d.press(draft, "30 天")
-	draft = d.press(draft, "Conservative 25%")
+	draft = d.press(draft, "保守 25%")
 	newSmart := d.press(draft, "创建监控")
 	if !strings.Contains(newSmart.Text, "30 天") {
 		t.Fatal(newSmart.Text)
@@ -1882,5 +1893,292 @@ func TestQuoteAndOrdersRespectTradeUnitAndSource(t *testing.T) {
 				t.Fatal(filtered.Text)
 			}
 		}
+	}
+}
+
+func TestLoadingPageSurvivesHintsAndFavorite(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	b.quotes = make(chan quoteTask, 1)
+	b.quoteJobs = make(map[storage.BotKey]runningQuote)
+	pending := d.text("burston_prime_set")
+	queued := func() quoteTask {
+		t.Helper()
+		select {
+		case task := <-b.quotes:
+			return task
+		default:
+			t.Fatal("missing background task")
+			return quoteTask{}
+		}
+	}
+	task := queued()
+	key := task.page.key
+	for _, input := range []string{"/foo", strings.Repeat("长", 65)} {
+		r := d.text(input)
+		if !r.NewMessage || r.Generation != "" || strings.Contains(r.Text, "正在获取") || len(r.Keys) == 0 {
+			t.Fatalf("bad hint: %+v", r)
+		}
+	}
+	fav := d.press(pending, "收藏商品")
+	if task.ctx.Err() != nil || fav.Generation != pending.Generation || !strings.Contains(fav.Text, "正在获取") {
+		t.Fatal("favorite replaced pending quote", fav)
+	}
+	task.page.session.Quote = summarizeItemQuote(task.page.session.Item, market.Snapshot{At: time.Now(), Orders: []domain.Order{
+		{ID: "offer", Side: "sell", Quantity: 1, Platinum: 28, User: domain.User{Name: "Trader", Status: "online"}},
+	}})
+	finish := func(task quoteTask) reply {
+		t.Helper()
+		if err := b.finishQuote(ctx, task, ""); err != nil {
+			t.Fatal(err)
+		}
+		id, raw, err := b.Store.PendingReply(ctx, key.Bot, time.Now())
+		var got reply
+		if err != nil || id != -task.update || json.Unmarshal(raw, &got) != nil || got.NewMessage {
+			t.Fatalf("completion: %d %s %v", id, raw, err)
+		}
+		if err := b.Store.CompleteReply(ctx, key.Bot, id); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	final := finish(task)
+	if !strings.Contains(final.Text, "28 p") || strings.Contains(final.Text, "正在获取") {
+		t.Fatal(final.Text)
+	}
+	d.button(final, "取消收藏")
+	// Token stayed stable across favorite + background completion, so pre-completion buttons remain valid.
+	menu := d.press(fav, "市场分析")
+	analysis := d.press(menu, "市场价格图表")
+	if !strings.Contains(analysis.Text, "正在准备") {
+		t.Fatal(analysis)
+	}
+	task = queued()
+	d.text("/foo")
+	if task.ctx.Err() != nil {
+		t.Fatal("hint cancelled analysis")
+	}
+	b.Out = telegram.New(testhttp.URL, "123:fake", fmt.Sprint(owner), testhttp.Client(func(w http.ResponseWriter, req *http.Request) {
+		if !strings.HasSuffix(req.URL.Path, "/sendPhoto") {
+			t.Errorf("unexpected method: %s", req.URL.Path)
+		}
+		if _, err := fmt.Fprint(w, `{"ok":true,"result":{"message_id":45}}`); err != nil {
+			t.Error(err)
+		}
+	}))
+	task.page.analysisMedia = []byte("chart")
+	task.page.sendAnalysisMedia(ctx)
+	if r := finish(task); !strings.Contains(r.Text, "已发送独立附件") || strings.Contains(r.Text, "正在准备") {
+		t.Fatal(r)
+	}
+}
+
+func TestExpiredNavigationAndPrivateActions(t *testing.T) {
+	b, d := interactionFixture(t)
+	menu := d.text("/start")
+	expire := func() {
+		t.Helper()
+		if err := b.Store.PruneBot(t.Context(), time.Now().Add(24*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expire()
+	if r := d.press(menu, "搜索商品"); !strings.Contains(r.Text, "请输入") {
+		t.Fatal(r)
+	}
+	item := d.text("burston_prime_set")
+	expire()
+	if r := d.press(item, "收藏商品"); !strings.Contains(r.Toast, "失效") {
+		t.Fatal("expired action", r)
+	}
+	if r := d.click("nav:open:favorite", owner); !strings.Contains(r.Toast, "失效") {
+		t.Fatal("unbound write", r)
+	}
+	if r := d.press(item, "主菜单"); !strings.Contains(r.Text, "FormaWatch") {
+		t.Fatal(r)
+	}
+	keys := b.NotificationKeys(t.Context(), owner, storage.Notification{Digest: true}, "")
+	if len(keys) != 1 || len(keys[0]) != 3 {
+		t.Fatal("missing digest navigation", keys)
+	}
+	if r := d.press(reply{Keys: keys}, "简报设置"); !r.NewMessage || !strings.Contains(r.Text, "简报") {
+		t.Fatal(r)
+	}
+}
+
+func TestPoisonUpdateAndCancellation(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	u := telegram.Update{ID: 1, Message: &telegram.Message{From: &telegram.User{ID: owner}, Chat: telegram.Chat{ID: owner, Type: "private"}, Text: "/start"}}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	for n := 0; n < 4; n++ {
+		if err := b.handle(cancelled, u); err == nil {
+			t.Fatal("cancelled request accepted")
+		}
+	}
+	client := b.Market
+	b.Market = nil // panic while rendering the menu, before committing the update
+	for n := 1; n <= 3; n++ {
+		err := b.handle(ctx, u)
+		if (err != nil) != (n < 3) {
+			t.Fatalf("attempt %d: %v", n, err)
+		}
+		offset, _, err := b.Store.Offset(ctx, b.Out.BotID())
+		if err != nil || n < 3 && offset != 0 || n == 3 && offset != 2 {
+			t.Fatal(offset, err)
+		}
+	}
+	b.Market = client
+	d.id = 1
+	if r := d.text("/start"); !strings.Contains(r.Text, "FormaWatch") {
+		t.Fatal(r)
+	}
+}
+
+func TestEnglishNavigationAndLocalRecoveryTime(t *testing.T) {
+	b, d := interactionFixture(t)
+	settings := d.text("/settings locale en")
+	if !strings.Contains(settings.Text, "Watch defaults") {
+		t.Fatal(settings.Text)
+	}
+	menu := d.press(settings, "Main menu")
+	if !strings.Contains(menu.Text, "Price alerts today") {
+		t.Fatal(menu.Text)
+	}
+	if r := d.press(menu, "Search items"); !strings.Contains(r.Text, "Enter a Chinese or English") {
+		t.Fatal(r)
+	}
+	item := d.text("burston_prime_set")
+	d.button(item, "Refresh prices")
+	if !strings.Contains(item.Text, "Market unavailable") {
+		t.Fatal(item.Text)
+	}
+	b.Config.Telegram.DefaultTimezone = "Asia/Taipei"
+	text := b.NotificationText(t.Context(), owner, "🕒 <b>试探恢复时间</b>：<code>2026-01-01T00:00:00Z</code> 之后低频试探恢复。</blockquote>")
+	if !strings.Contains(text, "08:00:00") || strings.Contains(text, "T00:00:00Z") {
+		t.Fatal(text)
+	}
+}
+
+func TestAuditFixesV080(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+
+	// 1. Settings marks ✓ on 60s default and 2m intervals.
+	settings := d.text("/settings")
+	d.button(settings, "✓ 60s")
+	settings = d.press(settings, "2m")
+	d.button(settings, "✓ 2m")
+
+	// 2. Digest renders in digest_preferences.zone rather than general timezone.
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	i := interaction{bot: b, key: key, now: now}
+	p := storage.DigestPreference{Cadence: "daily", Minute: 20 * 60, Zone: "Asia/Taipei", Pool: "favorite"}
+	digestBody, err := i.digestText(ctx, p, nil, false, now)
+	if err != nil || !strings.Contains(digestBody, "Asia/Taipei") || !strings.Contains(digestBody, "20:00") {
+		t.Fatalf("digestText ignored digest zone: %s (err=%v)", digestBody, err)
+	}
+
+	// 3. Complete notification button emits Toast (Chinese & English).
+	b.Config.Telegram.MaxRules = 1
+	d.press(d.text("burston_prime_set"), "盯新低价")
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 1 {
+		t.Fatalf("rules=%+v err=%v", rules, err)
+	}
+	nKeys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: rules[0].ID, Revision: rules[0].Revision, Slug: rules[0].Slug, NewLow: true}, "alert")
+	completeRes := d.step(telegram.Update{Callback: &telegram.Callback{
+		ID: "cb-complete", Data: nKeys[2][2].Data, From: telegram.User{ID: owner},
+		Message: &telegram.Message{ID: 600, Chat: telegram.Chat{ID: owner, Type: "private"}},
+	}})
+	if completeRes.Toast != "已完成监控" {
+		t.Fatalf("complete toast = %q, want 已完成监控", completeRes.Toast)
+	}
+
+	// 4. ErrRuleLimit returns localized standalone reply without overwriting navigation generation.
+	d.text("/settings locale en")
+	navBefore, err := b.Store.Navigation(ctx, key)
+	if err != nil || navBefore.Generation == "" {
+		t.Fatalf("navBefore = %+v err=%v", navBefore, err)
+	}
+	limitReply := d.text("/watch rolling_guard sell 100 0")
+	if !limitReply.NewMessage || limitReply.Generation != "" || !strings.Contains(limitReply.Text, "Watch limit reached") || len(limitReply.Keys) == 0 {
+		t.Fatalf("bad English limit reply: %+v", limitReply)
+	}
+	navAfter, err := b.Store.Navigation(ctx, key)
+	if err != nil || navAfter.Generation != navBefore.Generation {
+		t.Fatalf("limit reply overwrote navigation generation: %q -> %q", navBefore.Generation, navAfter.Generation)
+	}
+
+	// 5. /edit rejects explicit =0 on positive signal/per_trade fields, and replay enforces 365d cooldown cap.
+	b.Config.Telegram.MaxRules = 10
+	d.text("/settings locale zh-hans")
+	badEdit := d.text("/edit " + rules[0].ID + " window_days=0")
+	if !strings.Contains(badEdit.Text, "无效") {
+		t.Fatalf("window_days=0 was not rejected: %s", badEdit.Text)
+	}
+	badPerTrade := d.text("/edit " + rules[0].ID + " per_trade=0")
+	if !strings.Contains(badPerTrade.Text, "无效") {
+		t.Fatalf("per_trade=0 was not rejected: %s", badPerTrade.Text)
+	}
+	ri := interaction{bot: b, key: key, now: now, session: session{Replay: rules[0]}}
+	if err := ri.replaySet(ctx, []string{"cooldown=8761h"}); err != nil || !strings.Contains(ri.result.Text, "无效") {
+		t.Fatalf("replay accepted cooldown > 365d: text=%q err=%v", ri.result.Text, err)
+	}
+
+	// 6. refreshMarketPool preserves Language header on statistics requests.
+	var gotLang atomic.Value
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		gotLang.Store(r.Header.Get("Language"))
+		_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[],"90days":[]},"statistics_live":{"48hours":[],"90days":[]}}}`)
+	}))
+	i.refreshMarketPool(ctx, rules)
+	if lang, _ := gotLang.Load().(string); lang == "" {
+		t.Fatalf("refreshMarketPool sent empty Language header")
+	}
+
+	// 7. /status -> ops jobs preserves the user's running job until ops cancel is clicked.
+	_, stopWorkers := b.startQuoteWorkers(ctx)
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
+	b.registerQuote(key, runningQuote{generation: "running-gen", kind: "replay", queuedAt: now.Add(-10 * time.Second), startedAt: now.Add(-5 * time.Second), cancel: jobCancel})
+	statusPage := d.text("/status")
+	jobsPage := d.press(statusPage, "分析任务")
+	if jobCtx.Err() != nil {
+		t.Fatal("opening /status -> ops jobs prematurely cancelled the user's own job")
+	}
+	if !strings.Contains(jobsPage.Text, "策略回测") {
+		t.Fatalf("ops jobs did not list running job: %s", jobsPage.Text)
+	}
+	d.press(jobsPage, "取消本会话任务")
+	if jobCtx.Err() == nil {
+		t.Fatal("ops cancel did not cancel the user's running job")
+	}
+	stopWorkers()
+
+	// 8. English quote filter translates status labels (no raw "ingame") & attachment notice uses newline separator.
+	d.text("/settings locale en")
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/top") {
+			_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":{"buy":[],"sell":[{"id":"s1","type":"sell","platinum":42,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Tenno","status":"ingame"}}]},"error":null}`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"apiVersion":"test","data":[{"id":"s1","type":"sell","platinum":42,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"Tenno","status":"ingame"}}],"error":null}`)
+	}))
+	enPrefs := d.press(d.text("/settings"), "Quote filters")
+	d.press(enPrefs, "In game")
+	enItem := d.text("burston_prime_set")
+	if strings.Contains(enItem.Text, "Current filter · ingame") || !strings.Contains(enItem.Text, "Current filter · In game") {
+		t.Fatalf("English quote status not translated: %s", enItem.Text)
+	}
+	b.Out = telegram.New(testhttp.URL, "123:fake", fmt.Sprint(owner), testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":99}}`)
+	}))
+	att := interaction{bot: b, key: key, analysisKind: "ledger-export", analysisText: "done", analysisMedia: []byte("csv")}
+	att.sendAnalysisMedia(ctx)
+	if !strings.HasPrefix(att.analysisText, "done\n") {
+		t.Fatalf("missing newline separator before attachment notice: %q", att.analysisText)
 	}
 }

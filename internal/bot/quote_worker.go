@@ -107,11 +107,10 @@ func (b *Bot) enqueueQuote(task quoteTask) (accepted bool) {
 }
 
 type quoteTask struct {
-	ctx       context.Context
-	page      interaction
-	update    int64
-	notice    string
-	mediaSent bool
+	ctx    context.Context
+	page   interaction
+	update int64
+	notice string
 }
 
 func (task quoteTask) heavy() bool {
@@ -222,7 +221,7 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 				b.Log.Warn("analysis_attachment_current_check_failed", "error", err)
 				task.notice = "读取状态失败，附件未发送。"
 			case current:
-				task.mediaSent = task.page.sendAnalysisMedia(task.ctx)
+				task.page.sendAnalysisMedia(task.ctx)
 			}
 		}
 	} else if task.page.orderRequested {
@@ -248,7 +247,6 @@ func (b *Bot) finishQuote(ctx context.Context, task quoteTask, notice string) er
 	i.result.NewMessage = false
 	oldToken, oldActions := i.session.Token, i.session.Actions
 	if i.analysisKind != "" {
-		i.result.NewMessage = task.mediaSent
 		err = i.renderAnalysis(ctx, notice)
 	} else if i.orderRequested {
 		err = i.renderOrders(ctx, notice)

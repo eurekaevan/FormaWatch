@@ -80,12 +80,13 @@ func (i *interaction) refreshMarketPool(ctx context.Context, rules []domain.Rule
 	seen := make(map[domain.Query]bool)
 	attempts := 0
 	for _, r := range rules {
-		q := market.HistoryQuery(r.Query())
+		raw := r.Query()
+		q := market.HistoryQuery(raw)
 		if seen[q] || !i.bot.Market.HistoryDue(q) {
 			continue
 		}
 		seen[q] = true
-		err := i.bot.Market.RefreshHistory(ctx, q)
+		err := i.bot.Market.RefreshHistory(ctx, raw)
 		if err != nil && !errors.Is(err, market.ErrIdleBudget) && ctx.Err() == nil {
 			i.bot.Log.Warn("statistics_refresh_failed", "slug", q.Slug, "platform", q.Platform, "error", err)
 		}
@@ -197,7 +198,7 @@ func marketCoverage(rows []marketSummary, window statisticsWindow, now time.Time
 		len(rows)-missing-stale-sparse, len(rows), missing, stale, sparse)
 }
 
-func (r marketSummary) line(window statisticsWindow) string {
+func (r marketSummary) line(window statisticsWindow, zone *time.Location) string {
 	variant := statisticsVariantLabel(r.variant)
 	marketScope := strings.ToUpper(r.rule.Platform)
 	if r.rule.Crossplay {
@@ -207,6 +208,6 @@ func (r marketSummary) line(window statisticsWindow) string {
 	if r.change != nil {
 		change = fmt.Sprintf("%+.1f%%", 100**r.change)
 	}
-	return fmt.Sprintf("<b>%s</b> · %s · %s\n<code>%s</code> · 关单量 <code>%d</code> · 关单参考价 <code>%.2f p</code>\n覆盖 %d/%d 桶 · 最新 %s UTC",
-		esc(r.rule.Slug), esc(marketScope), esc(variant), change, r.volume, r.price, r.current, window.count, r.latest.Format("01-02 15:04"))
+	return fmt.Sprintf("<b>%s</b> · %s · %s\n<code>%s</code> · 关单量 <code>%d</code> · 关单参考价 <code>%.2f p</code>\n覆盖 %d/%d 桶 · 最新 %s",
+		esc(r.rule.Slug), esc(marketScope), esc(variant), change, r.volume, r.price, r.current, window.count, r.latest.In(zone).Format("01-02 15:04 MST"))
 }

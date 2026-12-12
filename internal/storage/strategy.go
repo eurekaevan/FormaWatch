@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"formawatch/internal/domain"
@@ -164,13 +163,6 @@ func recordStrategyEvent(ctx context.Context, tx *sql.Tx, r domain.Rule, item do
 	}
 	var id int64
 	message := sample.Notice(domain.IntelligenceNotification(item, r, order, collected, baseline, state.Count, state.Coverage, distribution, cutoff, reason), order.ID)
-	whisperName := item.EnglishName
-	if whisperName == "" {
-		whisperName = item.Name
-	}
-	if trade := domain.TradeCommand(whisperName, order); trade != "" {
-		message += "\n<code>" + strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(trade) + "</code>"
-	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO price_events(rule_id,rule_revision,strategy,slug,series,collected_at,price,baseline,statistics,
 		sample_count,covered_ms,reason,summary,delivery_status,observation_source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING RETURNING id`,
 		r.ID, max(r.Revision, 1), r.WatchMode(), r.Slug, r.SeriesKey(r.Side), at, order.Platinum, baseline, string(stats),

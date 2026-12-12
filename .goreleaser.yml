@@ -18,6 +18,7 @@ archives:
       - README.md
       - LICENSE
       - licenses/golang.org-x-image.txt
+      - licenses/golang.org-x-text.txt
       - licenses/github.com-coder-websocket.txt
       - CHANGELOG.md
       - docs/analytics.md

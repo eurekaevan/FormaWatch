@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"html"
 	"strings"
 	"unicode/utf8"
 )
@@ -8,7 +9,6 @@ import (
 var (
 	htmlTextReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 	htmlAttrReplacer = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;")
-	htmlUnescaper    = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&quot;", `"`, "&#39;", "'", "&amp;", "&")
 )
 
 // Escape escapes HTML text content for Telegram's HTML parse_mode.
@@ -46,112 +46,76 @@ func UTF16Len(text string) int {
 	return units
 }
 
-// StripHTML removes HTML tags and decodes common Telegram HTML entities.
+// htmlPart consumes a formatting tag, an escaped entity or one visible rune.
+// Unknown angle-bracket strings can be player names in older notifications.
+func htmlPart(s string) (size int, visible, tag string) {
+	if s[0] == '<' {
+		if end := strings.IndexByte(s, '>'); end > 0 {
+			inner := strings.TrimSpace(s[1:end])
+			name := tagName(strings.TrimPrefix(inner, "/"))
+			switch name {
+			case "a", "b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "blockquote", "tg-spoiler", "tg-emoji", "span":
+				if inner == "/"+name {
+					return end + 1, "", inner
+				}
+				if inner == name || strings.HasPrefix(inner, name+" ") {
+					return end + 1, "", name
+				}
+			}
+		}
+	}
+	if s[0] == '&' {
+		if end := entityEnd(s); end > 0 {
+			entity := s[:end]
+			if strings.HasPrefix(entity, "&#") || entity == "&lt;" || entity == "&gt;" || entity == "&amp;" || entity == "&quot;" {
+				return end, html.UnescapeString(entity), ""
+			}
+		}
+	}
+	_, size = utf8.DecodeRuneInString(s)
+	return size, s[:size], ""
+}
+
 func StripHTML(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
-	for i := 0; i < len(text); {
-		if text[i] == '<' {
-			if end := strings.IndexByte(text[i+1:], '>'); end >= 0 {
-				i += end + 2
-				continue
-			}
-		}
-		b.WriteByte(text[i])
-		i++
+	for len(text) > 0 {
+		n, visible, _ := htmlPart(text)
+		b.WriteString(visible)
+		text = text[n:]
 	}
-	return htmlUnescaper.Replace(b.String())
+	return b.String()
 }
 
-// FitHTML truncates text to at most limit UTF-16 code units without splitting
-// HTML tags or entities, closing any open tags before appending suffix.
+// FitHTML limits visible UTF-16 units and preserves complete tags and entities.
 func FitHTML(text string, limit int, suffix string) string {
-	if limit <= 0 || UTF16Len(text) <= limit {
+	if limit <= 0 || UTF16Len(text) <= limit || UTF16Len(StripHTML(text)) <= limit {
 		return text
 	}
-	suffixLen := UTF16Len(suffix)
-	if suffixLen >= limit {
+	budget := limit - UTF16Len(suffix)
+	if budget <= 0 {
 		return truncatePlainUTF16(suffix, limit)
 	}
-	budget := limit - suffixLen
-	var b strings.Builder
 	var stack []string
-	used := 0
-	closingLen := func(extra string) int {
-		n := 0
-		for _, tag := range stack {
-			n += len(tag) + 3 // "</" + tag + ">"
-		}
-		if extra != "" {
-			n += len(extra) + 3
-		}
-		return n
-	}
-	for i := 0; i < len(text); {
-		if text[i] == '<' {
-			if end := strings.IndexByte(text[i+1:], '>'); end >= 0 {
-				tok := text[i : i+end+2]
-				tokLen := UTF16Len(tok)
-				inner := strings.TrimSpace(text[i+1 : i+end+1])
-				if strings.HasPrefix(inner, "/") {
-					name := tagName(inner[1:])
-					if used+tokLen > budget {
-						break
-					}
-					if idx := lastIndex(stack, name); idx >= 0 {
-						stack = stack[:idx]
-					}
-					b.WriteString(tok)
-					used += tokLen
-					i += len(tok)
-					continue
-				}
-				name := tagName(inner)
-				extra := ""
-				if name != "" && !strings.HasSuffix(inner, "/") {
-					extra = name
-				}
-				if used+tokLen+closingLen(extra) > budget {
-					break
-				}
-				if extra != "" {
-					stack = append(stack, extra)
-				}
-				b.WriteString(tok)
-				used += tokLen
-				i += len(tok)
-				continue
-			}
-		}
-		if text[i] == '&' {
-			if end := entityEnd(text[i:]); end > 0 {
-				tok := text[i : i+end]
-				tokLen := UTF16Len(tok)
-				if used+tokLen+closingLen("") > budget {
-					break
-				}
-				b.WriteString(tok)
-				used += tokLen
-				i += end
-				continue
-			}
-		}
-		r, size := utf8.DecodeRuneInString(text[i:])
-		w := 1
-		if r > 0xFFFF {
-			w = 2
-		}
-		if used+w+closingLen("") > budget {
+	var b strings.Builder
+	for len(text) > 0 {
+		n, visible, tag := htmlPart(text)
+		budget -= UTF16Len(visible)
+		if budget < 0 {
 			break
 		}
-		b.WriteString(text[i : i+size])
-		used += w
-		i += size
+		if name, close := strings.CutPrefix(tag, "/"); close {
+			if idx := lastIndex(stack, name); idx >= 0 {
+				stack = stack[:idx]
+			}
+		} else if tag != "" {
+			stack = append(stack, tag)
+		}
+		b.WriteString(text[:n])
+		text = text[n:]
 	}
 	for j := len(stack) - 1; j >= 0; j-- {
-		b.WriteString("</")
-		b.WriteString(stack[j])
-		b.WriteByte('>')
+		b.WriteString("</" + stack[j] + ">")
 	}
 	b.WriteString(suffix)
 	return b.String()
@@ -182,7 +146,7 @@ func lastIndex(stack []string, target string) int {
 
 func entityEnd(s string) int {
 	// Match short HTML entities like &lt;, &gt;, &amp;, &quot;, &#39;, &#x27;.
-	limit := min(len(s), 10)
+	limit := min(len(s), 12)
 	for i := 1; i < limit; i++ {
 		if s[i] == ';' && i > 1 {
 			return i + 1

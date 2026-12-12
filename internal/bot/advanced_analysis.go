@@ -176,8 +176,8 @@ func (i *interaction) opportunityMarketReference(ctx context.Context, r domain.R
 		return ref + "<i>近 7 天无匹配的站内关单数据。</i>"
 	}
 	price := statisticsMedian(closed)
-	ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n近 7 天关单参考价 <b>%.2f p</b> · %d/%d 桶\n最新关单桶 %s UTC",
-		esc(statisticsVariantLabel(variant)), price, len(closed), window.count, closed[len(closed)-1].At.UTC().Format("01-02"))
+	ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n近 7 天关单参考价 <b>%.2f p</b> · %d/%d 桶\n最新关单桶 %s",
+		esc(statisticsVariantLabel(variant)), price, len(closed), window.count, closed[len(closed)-1].At.In(i.location(ctx)).Format("01-02 15:04 MST"))
 	if time.Since(history.FetchedAt) >= market.HistoryFreshness {
 		ref += " · 缓存过期"
 	} else if o.Fresh && o.Price > 0 && len(closed) >= window.minimum() && r.TradeUnit() == 1 && r.Charges == nil &&
@@ -253,7 +253,7 @@ func (i *interaction) replaySet(ctx context.Context, fields []string) error {
 		return i.say(err.Error())
 	}
 	mode := r.WatchMode()
-	if r.Side != "buy" && r.Side != "sell" || r.Cooldown < 0 ||
+	if r.Side != "buy" && r.Side != "sell" || r.Cooldown < 0 || r.Cooldown > 365*24*time.Hour ||
 		mode == domain.Threshold && (r.Target < 1 || r.Target > 900000) ||
 		mode == domain.NewHigh && r.Side != "buy" ||
 		(mode == domain.NewLow || mode == domain.RollingLow || mode == domain.SmartLow) && r.Side != "sell" {
@@ -482,7 +482,7 @@ func (i *interaction) loadReplay(ctx context.Context) {
 		if data.Baseline == nil {
 			data.Baseline = []domain.PricePoint{}
 		}
-		i.analysisMedia, err = chart.Render(ctx, r.Slug+" | signal replay", string(r.WatchMode()), from, to, data)
+		i.analysisMedia, err = chart.Render(ctx, r.Slug+" | signal replay", string(r.WatchMode()), from.In(i.location(ctx)), to, data)
 		if err != nil {
 			i.bot.Log.Warn("replay_chart_failed", "error", err)
 			i.analysisText += "\n图表生成失败。"

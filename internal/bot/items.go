@@ -116,6 +116,9 @@ func (i *interaction) nextAttribute(ctx context.Context, item market.CatalogItem
 
 func (i *interaction) attributePage(ctx context.Context, item market.CatalogItem, field string) error {
 	title := "⚙️ <b>" + esc(displayName(item, i.locale(ctx))) + "</b>\n选择" + esc(attributeLabel(field))
+	if i.english {
+		title = "⚙️ <b>" + esc(displayName(item, "en")) + "</b>\nSelect " + i.ui(attributeLabel(field))
+	}
 	var rows [][]choice
 	if field == "subtype" {
 		for _, v := range item.Subtypes {
@@ -134,7 +137,11 @@ func (i *interaction) attributePage(ctx context.Context, item market.CatalogItem
 				first = append(first, button("✏️ 其他等级", "item-attr-input "+field))
 			}
 			rows = append(rows, first)
-			title += fmt.Sprintf("<i>（0–%d，可直接输入数字）</i>", *a.max)
+			if i.english {
+				title += fmt.Sprintf(" <i>(0–%d, or enter a number)</i>", *a.max)
+			} else {
+				title += fmt.Sprintf("<i>（0–%d，可直接输入数字）</i>", *a.max)
+			}
 			i.session.FilterDraft = field
 		}
 	}
@@ -342,10 +349,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			}
 			heading := "当前筛选 · " + filterStatus(r.Status)
 			if locale == "en" {
-				heading = "Current filter · " + r.Status
-				if r.Status == "online" {
-					heading = "Current filter · Online or in game"
-				}
+				heading = "Current filter · " + i.ui(filterStatus(r.Status))
 			}
 			quoteLines = append(quoteLines, "<b>"+esc(heading)+"</b>")
 			line := fmt.Sprintf(format,
@@ -353,7 +357,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 				listingPrice(q.Prices.Buy.Max, q.Prices.BuyUnit, locale),
 				q.Prices.Sell.Count, q.Prices.Buy.Count, esc(i.time(ctx, q.At)))
 			if q.Cached {
-				line += " · <i>缓存</i>"
+				line += " · <i>" + i.ui("缓存") + "</i>"
 			}
 			quoteLines = append(quoteLines, line)
 			if !q.Failed && q.Prices.Sell.Count+q.Prices.Buy.Count == 0 {
@@ -390,18 +394,18 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 		}
 		if q.Failed {
 			if q.At.IsZero() {
-				quoteLines = append(quoteLines, "⚠️ 市场暂不可用，暂无有效报价。")
+				quoteLines = append(quoteLines, i.ui("⚠️ 市场暂不可用，暂无有效报价。"))
 			} else {
-				quoteLines = append(quoteLines, "⚠️ 刷新失败，以上为上次报价。")
+				quoteLines = append(quoteLines, i.ui("⚠️ 刷新失败，以上为上次报价。"))
 			}
 		}
 		if len(quoteLines) > 0 {
 			text += "\n\n<blockquote>" + strings.Join(quoteLines, "\n") + "</blockquote>"
 		}
 	}
-	text += "\n<i>" + esc(filterDescription(r)) + "</i>"
+	text += "\n<i>" + esc(i.filterLabel(r)) + "</i>"
 	if notice != "" {
-		text += "\n💬 <i>" + esc(notice) + "</i>"
+		text += "\n💬 <i>" + esc(i.ui(notice)) + "</i>"
 	}
 	if q != nil && !q.At.IsZero() && len(q.Examples) > 0 {
 		var exampleLines []string
@@ -410,10 +414,10 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 			if o.Side == "buy" {
 				badge = "🟢"
 			}
-			exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%s</b> · %s · %s · 库存 <code>%d</code>",
-				badge, sideLabel(o.Side), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+			exampleLines = append(exampleLines, fmt.Sprintf("%s %s <b>%s</b> · %s · %s · "+i.ui("库存")+" <code>%d</code>",
+				badge, i.ui(sideLabel(o.Side)), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(i.ui(statusLabel(o.User.Status))), o.Quantity))
 		}
-		text += "\n\n" + telegram.ExpandableQuote(fmt.Sprintf("<b>📌 精选挂牌 · %d 条</b>\n", len(exampleLines))+strings.Join(exampleLines, "\n"))
+		text += "\n\n" + telegram.ExpandableQuote(fmt.Sprintf(i.ui("<b>📌 精选挂牌 · %d 条</b>\n"), len(exampleLines))+strings.Join(exampleLines, "\n"))
 		now := time.Now()
 		if !q.Failed && !q.At.After(now) && now.Sub(q.At) <= domain.QuoteFreshness {
 			seen := make(map[string]bool, 2)
@@ -547,7 +551,7 @@ func (i *interaction) quickWatch(ctx context.Context, side string, target int) e
 	fresh := r
 	fresh.Revision = 1
 	label := modeLabel(r)
-	text := fmt.Sprintf("✅ <b>%s</b> · <code>%s</code>\n<blockquote>%s · 周期 <code>%s</code>", esc(displayName(item, i.locale(ctx))), esc(label), esc(filterDescription(r)), esc(r.Interval.String()))
+	text := fmt.Sprintf("✅ <b>%s</b> · <code>%s</code>\n<blockquote>%s · 周期 <code>%s</code>", esc(displayName(item, i.locale(ctx))), esc(label), esc(i.filterLabel(r)), esc(r.Interval.String()))
 	if target == 0 {
 		text += "\n监控已创建，等待首次有效价格采样。</blockquote>"
 	} else {
@@ -655,7 +659,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 			badge = "🟢"
 		}
 		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%s</b> · %s · %s · 库存 <code>%d</code>",
-			start+n+1, badge, sideLabel(o.Side), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(statusLabel(o.User.Status)), o.Quantity))
+			start+n+1, badge, i.ui(sideLabel(o.Side)), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(i.ui(statusLabel(o.User.Status))), o.Quantity))
 		trade := domain.TradeCommand(item.Name("en"), o)
 		if btn, ok := copyContact(fmt.Sprintf("复制 #%d · %s %d p", start+n+1, sideLabel(o.Side), o.Platinum), trade); ok {
 			copies = append(copies, btn)
@@ -777,7 +781,7 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 		page, _ := parseInt(num)
 		return i.ordersPage(ctx, source, page)
 	case "item-filters":
-		return i.view("🎛 <b>报价过滤</b>\n<blockquote>"+esc(filterDescription(r))+"</blockquote>",
+		return i.view("🎛 <b>报价过滤</b>\n<blockquote>"+esc(i.filterLabel(r))+"</blockquote>",
 			"item-filters",
 			[]choice{button(markSelected(r.Platform == "pc", "PC"), "item-filter platform=pc"),
 				button(markSelected(r.Platform == "ps4", "PlayStation"), "item-filter platform=ps4"),

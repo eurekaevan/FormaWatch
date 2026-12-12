@@ -17,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"formawatch/internal/bot"
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/market"
@@ -339,5 +340,60 @@ func TestSQLiteCompletionLockDoesNotRepeatTelegramSend(t *testing.T) {
 	}
 	if requests.Load() != 1 {
 		t.Fatalf("Telegram send was repeated: %d requests", requests.Load())
+	}
+}
+
+func TestCancelledNotificationDoesNotPersistCallback(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "callbacks.db")
+	store, err := storage.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = store.Close() }()
+
+	now := time.Now().Truncate(time.Millisecond)
+	r := domain.Rule{ID: "r1", Slug: "rolling_guard", Mode: domain.Threshold, Side: "sell", Target: 50,
+		Platform: "pc", Language: "en", Source: "all", Status: "online", MinQuantity: 1, Interval: time.Minute, Enabled: true, Revision: 1}
+	if err := store.BootstrapRules(ctx, []domain.Rule{r}, "100", now); err != nil {
+		t.Fatal(err)
+	}
+	order := domain.Order{ID: "o1", Side: "sell", Platinum: 40, Quantity: 1, UpdatedAt: now, User: domain.User{Name: "Seller", Status: "online"}}
+	if _, err := store.Observe(ctx, r, domain.Item{ID: "i1", Slug: r.Slug, Name: "Rolling Guard"}, "v2", []domain.Order{order}, now.Add(time.Second), "100", false); err != nil {
+		t.Fatal(err)
+	}
+	// Supersede rule revision before dispatch runs so the queued notification is cancelled.
+	r.Target = 20
+	if err := store.ChangeRule(ctx, storage.RuleChange{Rule: r}, now.Add(2*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var sent atomic.Int64
+	tgClient := telegram.New(testhttp.URL, "123:token", "100", testhttp.Client(func(w http.ResponseWriter, _ *http.Request) {
+		sent.Add(1)
+		_, _ = fmt.Fprint(w, `{"ok":true,"result":{"message_id":1}}`)
+	}))
+	cfg := config.Config{
+		HTTP:     config.HTTP{RetryBase: config.Duration{Duration: time.Millisecond}, RetryMax: config.Duration{Duration: time.Second}},
+		Telegram: config.Telegram{AllowedUserIDs: []int64{100}, AllowedChatIDs: []int64{100}},
+	}
+	controller := &bot.Bot{Config: cfg, Store: store, Out: tgClient, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	svc := Service{Config: cfg, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	if err := svc.dispatchWithBot(ctx, store, tgClient, "100", true, controller, nil); err != nil {
+		t.Fatal(err)
+	}
+	if sent.Load() != 0 {
+		t.Fatalf("superseded notification was sent %d times", sent.Load())
+	}
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	var callbacks int
+	if err := raw.QueryRowContext(ctx, `SELECT count(*) FROM bot_callbacks`).Scan(&callbacks); err != nil {
+		t.Fatal(err)
+	}
+	if callbacks != 0 {
+		t.Fatalf("cancelled notification created %d orphan bot_callbacks rows", callbacks)
 	}
 }

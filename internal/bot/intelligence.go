@@ -3,7 +3,6 @@ package bot
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -37,9 +36,9 @@ func (i *interaction) intelligenceSettings(ctx context.Context) error {
 		body += fmt.Sprintf("\n窗口 <code>%d 天</code> · 至少 <code>%d</code> 个样本", p.Days, p.MinSamples)
 		if r.WatchMode() == domain.SmartLow {
 			body += fmt.Sprintf(" · 中位数折价 <b>%d%%</b> · <code>P%d</code> · 最小降价 <code>%d p</code>", p.Discount, p.Percentile, p.MinChange)
-			rows = append(rows, []choice{button(markSelected(p.Discount == 25, "Conservative 25%"), "signal-field discount_percent=25"),
-				button(markSelected(p.Discount == 15, "Balanced 15%"), "signal-field discount_percent=15"),
-				button(markSelected(p.Discount == 10, "Sensitive 10%"), "signal-field discount_percent=10")})
+			rows = append(rows, []choice{button(markSelected(p.Discount == 25, "保守 25%"), "signal-field discount_percent=25"),
+				button(markSelected(p.Discount == 15, "均衡 15%"), "signal-field discount_percent=15"),
+				button(markSelected(p.Discount == 10, "灵敏 10%"), "signal-field discount_percent=10")})
 		}
 		var windows []choice
 		for _, days := range []int{1, 7, 30} {
@@ -131,7 +130,7 @@ func (i *interaction) saveSignal(ctx context.Context) error {
 	if !r.WatchMode().Intelligent() || r.ID == "" || r.Revision != 0 {
 		return i.say("请重新选择监控类型。")
 	}
-	if _, err := i.patch(ctx, r, []string{"per_trade=" + strconv.Itoa(r.PerTrade)}); err != nil {
+	if err := i.validateRule(ctx, r); err != nil {
 		return i.say(err.Error())
 	}
 	r = i.withDefaultExecution(ctx, r)

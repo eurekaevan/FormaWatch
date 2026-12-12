@@ -73,47 +73,67 @@ type session struct {
 	ThresholdSource                       string
 }
 type interaction struct {
-	ledgerPageLoaded                           bool
-	digest                                     *storage.DigestPreference
-	opportunityScore                           *domain.Opportunity
-	opportunityCopy                            string
-	realtimeEnabled                            *bool
-	analysisKind, analysisPeriod, analysisText string
-	analysisMedia                              []byte
-	exportFrom, exportTo, exportNext           time.Time
-	orderRequested, orderExact                 bool
-	orderSource                                string
-	orderPage                                  int
-	orderSample                                market.Snapshot
-	orderFailed                                bool
-	quoteRequested, quoteFresh                 bool
-	bot                                        *Bot
-	key                                        storage.BotKey
-	now                                        time.Time
-	session                                    session
-	result                                     reply
-	save                                       bool
-	pref                                       []byte
-	change                                     *storage.RuleChange
-	nav                                        storage.Navigation
-	callbackMessage                            int64
-	collections                                []storage.CollectionChange
-	batch                                      []storage.RuleChange
-	resolveRule                                func(domain.Rule)
-	resolveBatch                               func(int, int)
+	ledgerPageLoaded                              bool
+	digest                                        *storage.DigestPreference
+	opportunityScore                              *domain.Opportunity
+	opportunityCopy                               string
+	realtimeEnabled                               *bool
+	analysisKind, analysisPeriod, analysisText    string
+	analysisMedia                                 []byte
+	exportFrom, exportTo, exportNext              time.Time
+	orderRequested, orderExact                    bool
+	orderSource                                   string
+	orderPage                                     int
+	orderSample                                   market.Snapshot
+	orderFailed                                   bool
+	quoteRequested, quoteFresh                    bool
+	bot                                           *Bot
+	key                                           storage.BotKey
+	now                                           time.Time
+	session                                       session
+	result                                        reply
+	save, keepPage, preserveJob, loading, english bool
+	pref                                          []byte
+	change                                        *storage.RuleChange
+	nav                                           storage.Navigation
+	callbackMessage                               int64
+	collections                                   []storage.CollectionChange
+	batch                                         []storage.RuleChange
+	resolveRule                                   func(domain.Rule)
+	resolveBatch                                  func(int, int)
 }
 
 func (i *interaction) say(text string) error {
-	banner := "💬 " + telegram.Italic(text)
+	banner := "💬 " + telegram.Italic(i.ui(text))
 	i.result.Text = fitMessage(banner)
-	if i.session.LastText != "" {
+	if !i.save {
+		i.keepPage = true
+	}
+	if i.result.Callback != "" && i.session.LastText != "" {
 		i.result.Text = fitMessage(banner + "\n\n" + i.session.LastText)
 		i.result.Keys = i.session.LastKeys
+	} else {
+		i.result.Keys = telegram.Keyboard{{{Text: i.ui("🏠 主菜单"), Data: "nav:new:cmd start"}}}
 	}
 	return nil
 }
 func (i *interaction) clear() { i.session = navigatorSession(); i.save = true }
+
+// These destinations are independent of drafts and never mutate a rule.
+func navigationAction(action string) bool {
+	switch action {
+	case "cmd history", "ops perf", "ops storage", "ops jobs", "ops errors",
+		"watch-filter active", "watch-filter paused", "watch-filter completed", "watch-filter all",
+		"watch-filter new_low", "watch-filter intelligent", "watch-filter threshold",
+		"cmd start", "cmd list", "cmd search", "cmd settings", "cmd status", "cmd help", "screener", "digest",
+		"collection favorite 0", "collection search 0", "collection visit 0", "alerts all 7d 0":
+		return true
+	}
+	return false
+}
+
 func (i *interaction) view(text, step string, rows ...[]choice) error {
+	oldToken, oldActions := i.session.Token, i.session.Actions
 	i.result.Text, i.result.Keys = fitMessage(text), nil
 	i.session.Version = sessionVersion
 	i.session.Step, i.session.Token, i.session.Actions = step, token(), nil
@@ -121,8 +141,10 @@ func (i *interaction) view(text, step string, rows ...[]choice) error {
 	for _, row := range rows {
 		var buttons []telegram.Button
 		for _, c := range row {
-			b := telegram.Button{Text: trim(c.label, 64), Style: c.style, URL: c.url, Copy: c.copy}
-			if c.url == "" && c.copy == nil {
+			b := telegram.Button{Text: trim(i.ui(c.label), 64), Style: c.style, URL: c.url, Copy: c.copy}
+			if navigationAction(c.action) {
+				b.Data = "nav:open:" + c.action
+			} else if c.url == "" && c.copy == nil {
 				b.Data = "s:" + i.session.Token + ":" + strconv.Itoa(len(i.session.Actions))
 				i.session.Actions = append(i.session.Actions, c.action)
 			}
@@ -131,6 +153,14 @@ func (i *interaction) view(text, step string, rows ...[]choice) error {
 		if len(buttons) > 0 {
 			i.result.Keys = append(i.result.Keys, buttons)
 		}
+	}
+	if i.keepPage && oldToken != "" && slices.Equal(oldActions, i.session.Actions) {
+		for _, row := range i.result.Keys {
+			for n := range row {
+				row[n].Data = strings.Replace(row[n].Data, i.session.Token, oldToken, 1)
+			}
+		}
+		i.session.Token = oldToken
 	}
 	i.session.LastText, i.session.LastKeys = i.result.Text, i.result.Keys
 	return nil
@@ -234,9 +264,7 @@ func (i *interaction) input(ctx context.Context, text string) error {
 		}
 		return i.edit(ctx, r, strings.Fields(text))
 	}
-	i.clear()
-	i.session.Mode = "search"
-	return i.search(ctx, text, 0)
+	return i.command(ctx, "search", []string{text})
 }
 
 func (i *interaction) command(ctx context.Context, cmd string, args []string) error {
@@ -284,7 +312,11 @@ func (i *interaction) command(ctx context.Context, cmd string, args []string) er
 		i.clear()
 		return i.menu(ctx)
 	case "help":
-		return i.view(help, "menu", []choice{button("🏠 主菜单", "cmd start")})
+		guide := help
+		if i.english {
+			guide = "📖 <b>FormaWatch commands</b>\n\n<blockquote>/search name · Find an item by name or slug\n/price slug [rank] · Check listings\n/watch slug buy|sell price [rank] · Set a target\n/watch slug new_low [rank] · Track new lows</blockquote>\n\n<blockquote>/list [id] · View watches\n/edit id field=value · Edit a watch\n/pause id · /resume id · /unwatch id\n/history id [24h|7d|30d|90d] · Listing history\n/trade · Read-only trade archive</blockquote>\n\n/status · Diagnostics\n/settings · Preferences\n/cancel · Cancel\n/start · Main menu"
+		}
+		return i.view(guide, "menu", []choice{button("🏠 主菜单", "cmd start")})
 	case "search", "price", "watch":
 		if len(args) == 0 {
 			i.clear()
@@ -445,6 +477,16 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 		return nil
 	}
 	switch parts[0] {
+	case "nav":
+		if !navigationAction(parts[2]) {
+			break
+		}
+		if parts[1] == "new" {
+			i.result.NewMessage = true
+		} else if parts[1] != "open" || i.nav.Message > 0 && i.nav.Message != i.callbackMessage {
+			break
+		}
+		return i.action(ctx, parts[2])
 	case "n":
 		if !slices.Contains([]string{"price", "detail", "target", "edit", "pause", "reset-low", "reset-high", "complete"}, parts[2]) {
 			i.result.Toast = "按钮无效"
@@ -472,6 +514,10 @@ func (i *interaction) callback(ctx context.Context, data string) error {
 					case "pause":
 						if i.change != nil {
 							i.result.Toast = "已暂停监控"
+						}
+					case "complete":
+						if i.change != nil {
+							i.result.Toast = "已完成监控"
 						}
 					case "target":
 						if i.session.Step == "edit-input" {
@@ -901,20 +947,22 @@ func (i *interaction) edit(ctx context.Context, r domain.Rule, args []string) er
 	return i.commit(candidate, false, "✅ <b>已更新监控</b> <code>"+esc(r.ID)+"</code>")
 }
 
+func (i *interaction) validateRule(ctx context.Context, r domain.Rule) error {
+	if err := i.bot.Config.ValidateRule(r); err != nil {
+		return err
+	}
+	item, err := i.item(ctx, r.Slug)
+	if err != nil {
+		return err
+	}
+	return validateItem(item, r)
+}
+
 func (i *interaction) patch(ctx context.Context, r domain.Rule, args []string) (domain.Rule, error) {
-	err := applyFields(&r, args)
-	if err == nil {
-		err = i.bot.Config.ValidateRule(r)
+	if err := applyFields(&r, args); err != nil {
+		return r, err
 	}
-	if err == nil {
-		var itemErr error
-		item, itemErr := i.item(ctx, r.Slug)
-		if itemErr != nil {
-			return r, itemErr
-		}
-		err = validateItem(item, r)
-	}
-	return r, err
+	return r, i.validateRule(ctx, r)
 }
 func applyFields(r *domain.Rule, args []string) error {
 	if len(args) == 0 || len(args) > 16 {
@@ -939,22 +987,32 @@ func applyFields(r *domain.Rule, args []string) error {
 			r.Execution = value
 		case "priority":
 			r.Priority, err = strconv.Atoi(value)
-		case "per_trade":
-			r.PerTrade, err = strconv.Atoi(value)
-		case "window_days":
-			r.Signal.Days, err = strconv.Atoi(value)
-		case "min_samples":
-			r.Signal.MinSamples, err = strconv.Atoi(value)
-		case "coverage_percent":
-			r.Signal.CoveragePercent, err = strconv.Atoi(value)
-		case "coverage_hours":
-			r.Signal.CoverageHours, err = strconv.Atoi(value)
-		case "discount_percent":
-			r.Signal.Discount, err = strconv.Atoi(value)
-		case "min_change":
-			r.Signal.MinChange, err = strconv.Atoi(value)
-		case "percentile":
-			r.Signal.Percentile, err = strconv.Atoi(value)
+		case "per_trade", "window_days", "min_samples", "coverage_percent", "coverage_hours", "discount_percent", "min_change", "percentile":
+			var n int
+			n, err = strconv.Atoi(value)
+			if err == nil && n <= 0 {
+				err = fmt.Errorf("positive")
+			}
+			if err == nil {
+				switch key {
+				case "per_trade":
+					r.PerTrade = n
+				case "window_days":
+					r.Signal.Days = n
+				case "min_samples":
+					r.Signal.MinSamples = n
+				case "coverage_percent":
+					r.Signal.CoveragePercent = n
+				case "coverage_hours":
+					r.Signal.CoverageHours = n
+				case "discount_percent":
+					r.Signal.Discount = n
+				case "min_change":
+					r.Signal.MinChange = n
+				case "percentile":
+					r.Signal.Percentile = n
+				}
+			}
 		case "interval":
 			r.Interval, err = time.ParseDuration(value)
 		case "cooldown":

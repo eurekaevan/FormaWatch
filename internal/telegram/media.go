@@ -27,7 +27,7 @@ func (c *Client) upload(ctx context.Context, chat int64, method, field, filename
 	caption = FitHTML(caption, 1024, "…")
 	err := c.uploadOnce(ctx, chat, method, field, filename, caption, "HTML", data)
 	if errors.Is(err, errParseEntities) {
-		err = c.uploadOnce(ctx, chat, method, field, filename, caption, "", data)
+		err = c.uploadOnce(ctx, chat, method, field, filename, StripHTML(caption), "", data)
 	}
 	return err
 }

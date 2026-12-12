@@ -1109,7 +1109,9 @@ manage() {
             stage=$(mktemp -d "$conf_dir/.edit.XXXXXXXX")
             candidate="$stage/formawatch.toml"
             cp -- "$conf" "$candidate"
-            "${EDITOR:-vi}" "$candidate" 9>&-
+            read -r -a editor_cmd <<< "${EDITOR:-vi}"
+            (( ${#editor_cmd[@]} > 0 )) || editor_cmd=(vi)
+            "${editor_cmd[@]}" "$candidate" 9>&-
             safe_file "$candidate" 0 0022
             if cmp -s -- "$candidate" "$conf"; then printf '配置未改变。\n'; return; fi
             [[ $("$bin" validate --database-path --config "$candidate") == "$db" ]] || fail '配置无效或数据库路径变化，请单独迁移数据库。'

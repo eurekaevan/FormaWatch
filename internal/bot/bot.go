@@ -3,8 +3,10 @@ package bot
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -39,7 +41,9 @@ type Bot struct {
 	Changed          chan<- struct{}
 	Refresh          chan struct{}
 	username         string
-	limits           map[int64]*rate.Limiter
+	limits           map[rateKey]*rate.Limiter
+	failedUpdate     int64
+	failures         int
 	mu               sync.Mutex
 	polling, recent  string
 	requested        time.Time
@@ -47,6 +51,11 @@ type Bot struct {
 	analysis         chan quoteTask
 	quoteMu          sync.Mutex
 	quoteJobs        map[storage.BotKey]runningQuote
+}
+
+type rateKey struct {
+	user   int64
+	button bool
 }
 
 type reply struct {
@@ -110,7 +119,7 @@ func (b *Bot) Run(ctx context.Context) {
 	id := b.Out.BotID()
 	quotes, stopQuotes := b.startQuoteWorkers(ctx)
 	defer stopQuotes()
-	b.limits = make(map[int64]*rate.Limiter)
+	b.limits = make(map[rateKey]*rate.Limiter)
 	checked := time.Time{}
 	registered := false
 	var registration time.Time
@@ -285,6 +294,10 @@ func (b *Bot) deliver(ctx context.Context) error {
 				b.Log.Warn("telegram_reply_failed", "error", failure)
 			}
 		}
+		// Standalone notices must not redirect a pending quote to the notice.
+		if result.Generation == "" {
+			sent = 0
+		}
 		if err := b.Store.CompleteNavigationReply(ctx, key, id, sent); err != nil {
 			return err
 		}
@@ -298,9 +311,42 @@ func (b *Bot) allowed(user telegram.User, chat telegram.Chat) bool {
 		slices.Contains(t.AllowedUserIDs, user.ID) && (len(t.AllowedChatIDs) == 0 || slices.Contains(t.AllowedChatIDs, chat.ID))
 }
 
-func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
+// Updates are consumed serially. A malformed update must not block the queue,
+// but a shared database or network outage is never a reason to discard it.
+func (b *Bot) handle(ctx context.Context, u telegram.Update) error {
+	if u.ID != b.failedUpdate {
+		b.failedUpdate, b.failures = u.ID, 0
+	}
+	err := b.processUpdate(ctx, u)
+	if err == nil {
+		b.failures = 0
+		return nil
+	}
+	var dbErr interface{ Code() int }
+	var httpErr *httpx.Error
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, sql.ErrConnDone) || errors.As(err, &dbErr) || errors.As(err, &httpErr) {
+		return err
+	}
+	b.failures++
+	b.Log.Warn("telegram_update_failed", "update_id", u.ID, "attempt", b.failures, "error_type", fmt.Sprintf("%T", err))
+	if b.failures < 3 {
+		return err
+	}
+	if _, commitErr := b.Store.CommitUpdate(ctx, b.Out.BotID(), u.ID, storage.BotAction{}, time.Now()); commitErr != nil {
+		return commitErr
+	}
+	b.Log.Error("telegram_update_skipped", "update_id", u.ID, "attempts", b.failures)
+	return nil
+}
+
+func (b *Bot) processUpdate(ctx context.Context, u telegram.Update) (result error) {
 	defer metrics.Time(ctx, metrics.TelegramUpdate)()
 	defer func() {
+		if r := recover(); r != nil {
+			result = fmt.Errorf("telegram update panic: %T", r)
+			b.Log.Error("telegram_update_panic", "update_id", u.ID, "panic_type", fmt.Sprintf("%T", r))
+		}
 		if u.Callback != nil && result != nil && ctx.Err() == nil {
 			metrics.Inc(ctx, metrics.CallbackErrors)
 		}
@@ -322,47 +368,28 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
 	id := b.Out.BotID()
 	action := storage.BotAction{}
 	var quote *quoteTask
+	preserveJob := false
 	if msg != nil && b.allowed(user, msg.Chat) {
 		key := storage.BotKey{Bot: id, User: user.ID, Chat: msg.Chat.ID}
 		action.Key, action.Expires = key, now.Add(b.Config.Telegram.ConversationTTL.Duration)
 		if b.limits == nil {
-			b.limits = make(map[int64]*rate.Limiter)
+			b.limits = make(map[rateKey]*rate.Limiter)
 		}
-		l := b.limits[user.ID]
+		bucket := rateKey{user.ID, callback != ""}
+		l := b.limits[bucket]
 		if l == nil {
-			l = rate.NewLimiter(rate.Limit(b.Config.Telegram.CommandRate), 4)
-			b.limits[user.ID] = l
+			l = rate.NewLimiter(rate.Limit(b.Config.Telegram.CommandRate), 8)
+			b.limits[bucket] = l
 		}
-		response := reply{Chat: key.Chat, Callback: callback}
-		var oldKeys telegram.Keyboard
-		if !l.Allow() {
+		i := interaction{bot: b, key: key, now: now}
+		i.english = i.locale(ctx) == "en"
+		response := reply{Chat: key.Chat, Callback: callback, NewMessage: callback == ""}
+		if b.failures == 0 && !l.Allow() {
 			if callback != "" {
-				response.Toast = "操作太快，请稍候"
+				response.Toast = i.ui("操作太快，请稍候")
 			} else if strings.TrimSpace(msg.Text) != "" {
-				nav, err := b.Store.Navigation(ctx, key)
-				if err != nil {
-					return err
-				}
-				raw, err := b.Store.Session(ctx, key, now)
-				if err != nil {
-					return err
-				}
-				var last session
-				if len(raw) > 0 {
-					if err = json.Unmarshal(raw, &last); err != nil {
-						b.Log.Warn("telegram_corrupt_session_reset", "user", key.User, "error", err)
-						last = navigatorSession()
-					}
-				}
-				response.Generation = nav.Generation
-				if msg.ID > 0 && nav.Message > 0 && msg.ID > nav.Message+1 {
-					response.NewMessage = true
-				}
-				response.Text = "操作太快，请稍候再试。"
-				if last.LastText != "" {
-					response.Text = fitMessage(response.Text + "\n\n" + last.LastText)
-					response.Keys = last.LastKeys
-				}
+				response.Text = i.ui("操作太快，请稍候再试。")
+				response.Keys = telegram.Keyboard{{{Text: i.ui("🏠 主菜单"), Data: "nav:new:cmd start"}}}
 			}
 		} else {
 			raw, err := b.Store.Session(ctx, key, now)
@@ -382,19 +409,20 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
 			if err != nil {
 				return err
 			}
-			oldKeys = session.LastKeys
-			i := interaction{bot: b, key: key, now: now, session: session, result: response, nav: nav, save: corrupt}
+			i.session, i.result, i.nav, i.save = session, response, nav, corrupt
 			if raw != nil && session.Version != sessionVersion {
 				i.session = navigatorSession()
 				i.save = true
 			}
 			if callback != "" {
+				b.quoteMu.Lock()
+				job, ok := b.quoteJobs[key]
+				b.quoteMu.Unlock()
+				i.loading = ok && job.generation == nav.Generation
 				i.callbackMessage = msg.ID
 				err = i.callback(ctx, data)
+				i.result.Toast = i.ui(i.result.Toast)
 			} else {
-				if msg.ID > 0 && nav.Message > 0 && msg.ID > nav.Message+1 {
-					i.result.NewMessage = true
-				}
 				err = i.input(ctx, msg.Text)
 			}
 			if err != nil {
@@ -404,7 +432,11 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
 			action.Digest = i.digest
 			action.Collections, action.Batch = i.collections, i.batch
 			action.RealtimeEnabled = i.realtimeEnabled
-			if i.result.Text != "" {
+			if i.keepPage {
+				if callback != "" {
+					i.result.Generation = nav.Generation
+				}
+			} else if i.result.Text != "" {
 				i.result.Generation = token()
 				action.Generation = i.result.Generation
 			}
@@ -430,16 +462,26 @@ func (b *Bot) handle(ctx context.Context, u telegram.Update) (result error) {
 				quote = &quoteTask{page: i, update: u.ID}
 			}
 			response = i.result
+			preserveJob = i.preserveJob
 		}
 		if response.Text != "" || response.Callback != "" {
+			conflictKeys := telegram.Keyboard{{{Text: i.ui("📋 监控列表"), Data: "nav:new:cmd list"}, {Text: i.ui("🏠 主菜单"), Data: "nav:new:cmd start"}}}
 			action.Reply, _ = json.Marshal(response)
-			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, NewMessage: response.NewMessage, Text: "规则已更新或删除。请使用 /list 获取最新规则。", Keys: oldKeys})
-			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, Generation: response.Generation, NewMessage: response.NewMessage, Text: "达到监控数量上限。", Keys: oldKeys})
+			action.Conflict, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, NewMessage: true, Text: i.ui("规则已更新或删除。请使用 /list 获取最新规则。"), Keys: conflictKeys})
+			action.LimitReply, _ = json.Marshal(reply{Chat: key.Chat, Callback: callback, NewMessage: true, Text: i.ui("达到监控数量上限。"), Keys: conflictKeys})
 		}
 	}
 	changed, err := b.Store.CommitUpdate(ctx, id, u.ID, action, time.Now())
 	if err == nil && action.Generation != "" && b.quotes != nil {
-		b.cancelQuote(action.Key, "")
+		cancelJob := !preserveJob
+		if cancelJob && action.Rule != nil && !changed {
+			if nav, navErr := b.Store.Navigation(ctx, action.Key); navErr == nil && nav.Generation != action.Generation {
+				cancelJob = false
+			}
+		}
+		if cancelJob {
+			b.cancelQuote(action.Key, "")
+		}
 		if quote != nil {
 			taskCtx, cancel := context.WithCancel(ctx)
 			quote.ctx = taskCtx
@@ -487,6 +529,13 @@ func (b *Bot) NotificationText(ctx context.Context, chat int64, text string) str
 func (i *interaction) localizedNotice(ctx context.Context, text string) string {
 	lines := strings.Split(text, "\n")
 	for n, line := range lines {
+		if prefix, rest, ok := strings.Cut(line, "试探恢复时间</b>：<code>"); ok {
+			stamp, tail, closed := strings.Cut(rest, "</code>")
+			if at, err := time.Parse(time.RFC3339, stamp); closed && err == nil {
+				lines[n] = prefix + "试探恢复时间</b>：<code>" + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST") + "</code>" + tail
+			}
+			continue
+		}
 		for _, marker := range []string{"采集时间</b>：", "采集时间："} {
 			prefix, rest, ok := strings.Cut(line, marker)
 			if !ok {
@@ -508,8 +557,20 @@ func (i *interaction) localizedNotice(ctx context.Context, text string) string {
 }
 
 func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notification, text string) telegram.Keyboard {
+	if chat <= 0 || !b.allowed(telegram.User{ID: chat}, telegram.Chat{ID: chat, Type: "private"}) {
+		return nil
+	}
+	i := interaction{bot: b, key: storage.BotKey{Bot: b.Out.BotID(), User: chat, Chat: chat}}
+	i.english = i.locale(ctx) == "en"
+	if n.Digest {
+		return telegram.Keyboard{{
+			{Text: i.ui("🔥 市场机会"), Data: "nav:new:screener"},
+			{Text: i.ui("📰 简报设置"), Data: "nav:new:digest"},
+			{Text: i.ui("🏠 主菜单"), Data: "nav:new:cmd start"},
+		}}
+	}
 	id, slug, newLow := n.RuleID, n.Slug, n.NewLow
-	if id == "" || chat <= 0 || !b.allowed(telegram.User{ID: chat}, telegram.Chat{ID: chat, Type: "private"}) {
+	if id == "" {
 		return nil
 	}
 	key := token()
@@ -539,6 +600,11 @@ func (b *Bot) NotificationKeys(ctx context.Context, chat int64, n storage.Notifi
 		if strings.HasPrefix(plain, "/w ") && utf16Len(plain) <= 256 {
 			keys[0] = append([]telegram.Button{{Text: "📋 复制联系指令", Style: telegram.Primary, Copy: &telegram.CopyText{Text: plain}}}, keys[0]...)
 			break
+		}
+	}
+	for _, row := range keys {
+		for n := range row {
+			row[n].Text = i.ui(row[n].Text)
 		}
 	}
 	return keys

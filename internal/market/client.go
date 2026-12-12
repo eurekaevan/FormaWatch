@@ -103,12 +103,6 @@ func (c *Client) LimiterSpacing() time.Duration {
 	return time.Duration(float64(time.Second) / limit)
 }
 
-func (c *Client) protocolError() error {
-	err := &httpx.Error{Kind: httpx.Protocol}
-	c.record(err)
-	return err
-}
-
 type earlyRequest struct{}
 
 func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) {
@@ -120,12 +114,14 @@ func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) 
 			Name string `json:"name"`
 		} `json:"i18n"`
 	}
-	err := c.get(ctx, "/v2/item/"+url.PathEscape(q.Slug), q, &data)
+	err := c.get(ctx, "/v2/item/"+url.PathEscape(q.Slug), q, &data, func() error {
+		if data.ID == "" || data.Slug != q.Slug || (data.MaxRank != nil && (*data.MaxRank < 0 || *data.MaxRank > 255)) {
+			return &httpx.Error{Kind: httpx.Protocol}
+		}
+		return nil
+	})
 	if err != nil {
 		return domain.Item{}, fmt.Errorf("item metadata: %w", err)
-	}
-	if data.ID == "" || data.Slug != q.Slug || (data.MaxRank != nil && *data.MaxRank < 0) {
-		return domain.Item{}, c.protocolError()
 	}
 	name := data.Languages[q.Language].Name
 	if name == "" {
@@ -139,7 +135,7 @@ func (c *Client) Item(ctx context.Context, q domain.Query) (domain.Item, error) 
 
 func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, string, error) {
 	path := "/v2/orders/item/" + url.PathEscape(q.Slug)
-	var orders []domain.Order
+	var valid []domain.Order
 	var version string
 	var err error
 	if q.Source == "top" {
@@ -151,35 +147,45 @@ func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, st
 		if q.Rank >= 0 {
 			path += "?rank=" + strconv.Itoa(q.Rank)
 		}
-		version, err = c.fetch(ctx, path, q, &data)
-		if err == nil {
+		version, err = c.fetch(ctx, path, q, &data, func() error {
 			if data.Buy == nil || data.Sell == nil {
-				return nil, "", c.protocolError()
+				return &httpx.Error{Kind: httpx.Protocol}
 			}
 			for _, o := range data.Buy {
 				if o.Side != "buy" {
-					return nil, "", c.protocolError()
+					return &httpx.Error{Kind: httpx.Protocol}
 				}
 			}
 			for _, o := range data.Sell {
 				if o.Side != "sell" {
-					return nil, "", c.protocolError()
+					return &httpx.Error{Kind: httpx.Protocol}
 				}
 			}
-			orders = append(data.Buy, data.Sell...)
-		}
+			var validateErr error
+			valid, validateErr = filterOrders(append(data.Buy, data.Sell...))
+			return validateErr
+		})
 	} else {
-		version, err = c.fetch(ctx, path, q, &orders)
+		var orders []domain.Order
+		version, err = c.fetch(ctx, path, q, &orders, func() error {
+			var validateErr error
+			valid, validateErr = filterOrders(orders)
+			return validateErr
+		})
 	}
 	if err != nil {
 		return nil, "", fmt.Errorf("orders: %w", err)
 	}
+	return valid, version, nil
+}
+
+func filterOrders(orders []domain.Order) ([]domain.Order, error) {
 	seen := make(map[string]bool, len(orders))
 	valid := make([]domain.Order, 0, len(orders))
 	for _, o := range orders {
 		if o.ID == "" || seen[o.ID] || (o.Side != "buy" && o.Side != "sell") ||
 			(o.Rank != nil && *o.Rank < 0) || o.UpdatedAt.IsZero() || o.User.Name == "" || o.User.Status == "" {
-			return nil, "", c.protocolError()
+			return nil, &httpx.Error{Kind: httpx.Protocol}
 		}
 		seen[o.ID] = true
 		if o.Platinum < 1 || o.Platinum > 900000 || o.Quantity < 1 || o.Quantity > 9999 || o.PerTrade < 0 || o.PerTrade > o.Quantity {
@@ -187,17 +193,17 @@ func (c *Client) Orders(ctx context.Context, q domain.Query) ([]domain.Order, st
 		}
 		valid = append(valid, o)
 	}
-	return valid, version, nil
+	return valid, nil
 }
 
-func (c *Client) get(ctx context.Context, path string, q domain.Query, data any) error {
-	_, err := c.fetch(ctx, path, q, data)
+func (c *Client) get(ctx context.Context, path string, q domain.Query, data any, validate func() error) error {
+	_, err := c.fetch(ctx, path, q, data, validate)
 	return err
 }
 
-func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data any) (string, error) {
+func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data any, validate func() error) (string, error) {
 	for attempt := 0; ; attempt++ {
-		version, err := c.once(ctx, path, q, data, attempt)
+		version, err := c.once(ctx, path, q, data, validate, attempt)
 		var failure *httpx.Error
 		if ctx.Value(earlyRequest{}) != nil || ctx.Value(idleRequest{}) != nil || !errors.As(err, &failure) || !failure.Retryable() || attempt >= c.settings.MaxRetries ||
 			failure.RetryAfter > c.settings.RetryMax.Duration {
@@ -209,7 +215,7 @@ func (c *Client) fetch(ctx context.Context, path string, q domain.Query, data an
 	}
 }
 
-func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, attempt int) (_ string, result error) {
+func (c *Client) once(ctx context.Context, path string, q domain.Query, data any, validate func() error, attempt int) (_ string, result error) {
 	waitDone := metrics.Time(ctx, metrics.MarketWait)
 	idle := ctx.Value(idleRequest{}) != nil
 	legacy := strings.HasPrefix(path, "/v1/")
@@ -327,10 +333,26 @@ func (c *Client) once(ctx context.Context, path string, q domain.Query, data any
 		if httpx.Null(envelope.Payload) {
 			return "", &httpx.Error{Kind: httpx.Protocol}
 		}
-		return "v1", httpx.JSON(envelope.Payload, data)
+		if err := httpx.JSON(envelope.Payload, data); err != nil {
+			return "", err
+		}
+		if validate != nil {
+			if err := validate(); err != nil {
+				return "", err
+			}
+		}
+		return "v1", nil
 	}
 	if len(envelope.Version) == 0 || len(envelope.Version) > 64 || httpx.Null(envelope.Data) {
 		return "", &httpx.Error{Kind: httpx.Protocol}
 	}
-	return envelope.Version, httpx.JSON(envelope.Data, data)
+	if err := httpx.JSON(envelope.Data, data); err != nil {
+		return "", err
+	}
+	if validate != nil {
+		if err := validate(); err != nil {
+			return "", err
+		}
+	}
+	return envelope.Version, nil
 }

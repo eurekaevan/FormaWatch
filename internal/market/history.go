@@ -99,11 +99,13 @@ func (c *Client) History(ctx context.Context, q domain.Query) (MarketHistory, er
 	}
 
 	var result MarketHistory
-	err := c.get(ctx, "/v1/items/"+url.PathEscape(q.Slug)+"/statistics", q, &result)
+	err := c.get(ctx, "/v1/items/"+url.PathEscape(q.Slug)+"/statistics", q, &result, func() error {
+		if !validHistory(result.Closed, false) || !validHistory(result.Live, true) {
+			return &httpx.Error{Kind: httpx.Protocol, Detail: "invalid statistics buckets"}
+		}
+		return nil
+	})
 	now := time.Now().UTC()
-	if err == nil && (!validHistory(result.Closed, false) || !validHistory(result.Live, true)) {
-		err = &httpx.Error{Kind: httpx.Protocol, Detail: "invalid statistics buckets"}
-	}
 	if err != nil && (errors.Is(err, ErrIdleBudget) || errors.Is(ctx.Err(), context.Canceled)) {
 		return MarketHistory{}, err
 	}
@@ -114,13 +116,17 @@ func (c *Client) History(ctx context.Context, q domain.Query) (MarketHistory, er
 		c.history = make(map[domain.Query]historyCache)
 	}
 	if _, exists := c.history[key]; !exists && len(c.history) >= 512 {
-		oldest, at := key, now
+		var oldest domain.Query
+		var at time.Time
+		found := false
 		for k, v := range c.history {
-			if touched := v.value.FetchedAt; !touched.After(at) {
-				oldest, at = k, touched
+			if touched := v.value.FetchedAt; !found || touched.Before(at) {
+				oldest, at, found = k, touched, true
 			}
 		}
-		delete(c.history, oldest)
+		if found {
+			delete(c.history, oldest)
+		}
 	}
 	entry := c.history[key]
 	if err != nil {

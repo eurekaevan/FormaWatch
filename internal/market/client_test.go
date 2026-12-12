@@ -17,6 +17,7 @@ import (
 	"formawatch/internal/config"
 	"formawatch/internal/domain"
 	"formawatch/internal/httpx"
+	"formawatch/internal/metrics"
 	"formawatch/internal/testhttp"
 )
 
@@ -424,5 +425,48 @@ func TestConcurrent429WaitsWithoutSpuriousPausedAndHealthTracksProtocol(t *testi
 	}
 	if c.Health().Error == "" || c.Health().Failures != beforeFailures+1 {
 		t.Fatalf("post-unmarshal protocol error not recorded in health: %+v", c.Health())
+	}
+}
+
+func TestProtocolErrorAccountingAndHistoryEvictionOnClockJump(t *testing.T) {
+	httpClient := testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v2/item/bad_rank":
+			_, _ = fmt.Fprint(w, `{"apiVersion":"2","data":{"id":"i1","slug":"bad_rank","maxRank":256},"error":null}`)
+		case "/v2/orders/item/bad_orders":
+			_, _ = fmt.Fprint(w, `{"apiVersion":"2","data":[{"id":"","type":"sell","platinum":10,"quantity":1,"updatedAt":"2026-12-07T00:00:00Z","user":{"ingameName":"A","status":"online"}}],"error":null}`)
+		case "/v1/items/new_slug/statistics":
+			_, _ = fmt.Fprint(w, `{"payload":{"statistics_closed":{"48hours":[],"90days":[]},"statistics_live":{"48hours":[],"90days":[]}}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+	ctx := metrics.Start(t.Context(), time.Now())
+	c := newTestClient(httpClient, 0, 1000)
+	if _, err := c.Item(ctx, domain.Query{Slug: "bad_rank", Source: "all"}); err == nil {
+		t.Fatal("expected protocol error for maxRank > 255")
+	}
+	if _, _, err := c.Orders(ctx, domain.Query{Slug: "bad_orders", Source: "all"}); err == nil {
+		t.Fatal("expected protocol error for invalid order")
+	}
+	snap := metrics.Read(ctx)
+	if snap.Counter["market_success"] != 0 || snap.Counter["market_failure"] != 2 {
+		t.Fatalf("protocol errors miscounted: success=%d failure=%d", snap.Counter["market_success"], snap.Counter["market_failure"])
+	}
+	if !c.Health().LastSuccess.IsZero() || c.Health().Failures != 2 {
+		t.Fatalf("protocol error updated LastSuccess: %+v", c.Health())
+	}
+	// Pre-fill 512 history entries with future timestamps (backward clock jump).
+	future := time.Now().UTC().Add(2 * time.Hour)
+	c.history = make(map[domain.Query]historyCache, 512)
+	for n := range 512 {
+		k := HistoryQuery(domain.Query{Slug: fmt.Sprintf("item_%03d", n), Platform: "pc", Crossplay: true})
+		c.history[k] = historyCache{value: MarketHistory{FetchedAt: future.Add(time.Duration(n) * time.Second)}}
+	}
+	if _, err := c.History(ctx, domain.Query{Slug: "new_slug", Platform: "pc", Crossplay: true, Language: "en"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.history) != 512 {
+		t.Fatalf("history cache exceeded bound after backward clock jump: len=%d", len(c.history))
 	}
 }
