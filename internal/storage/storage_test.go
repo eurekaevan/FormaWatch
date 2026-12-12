@@ -385,27 +385,35 @@ func TestPruneRemovesUnreferencedDeletedRules(t *testing.T) {
 	now := time.Now().Truncate(time.Millisecond)
 	r := domain.Rule{ID: "gone", Slug: "rolling_guard", Side: "sell", Target: 50, Platform: "pc", Language: "en",
 		Source: "all", Status: "online", MinQuantity: 1, Interval: time.Minute, Enabled: true, Revision: 1}
-	if err := s.BootstrapRules(ctx, []domain.Rule{r}, "chat", now); err != nil {
+	recent := r
+	recent.ID = "recent-deleted"
+	if err := s.BootstrapRules(ctx, []domain.Rule{r, recent}, "chat", now); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Observe(ctx, r, domain.Item{ID: "i1", Slug: r.Slug, Name: "Rolling Guard"}, "test", nil, now, "chat", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ChangeRule(ctx, RuleChange{Rule: r, Delete: true}, now.Add(time.Second)); err != nil {
-		t.Fatal(err)
+	for _, del := range []domain.Rule{r, recent} {
+		if err := s.ChangeRule(ctx, RuleChange{Rule: del, Delete: true}, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// While a snapshot still references the deleted rule, Prune keeps the rule row.
+	// Within the retention window, both referenced and unreferenced deleted rules survive Prune.
 	if err := s.Prune(ctx, now.Add(-time.Hour), now.Add(-time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Rule(ctx, r.ID, true); err != nil || got.ID != r.ID {
-		t.Fatalf("referenced deleted rule lost: %+v %v", got, err)
+	for _, id := range []string{r.ID, recent.ID} {
+		if got, err := s.Rule(ctx, id, true); err != nil || got.ID != id {
+			t.Fatalf("deleted rule %q lost within retention window: %+v %v", id, got, err)
+		}
 	}
-	// Once all referencing rows age out, Prune reclaims the tombstone row too.
+	// Once past the retention cutoff and all referencing rows age out, Prune reclaims the tombstones.
 	if err := s.Prune(ctx, now.Add(time.Hour), now.Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Rule(ctx, r.ID, true); err != nil || got.ID != "" {
-		t.Fatalf("unreferenced tombstone survived prune: %+v %v", got, err)
+	for _, id := range []string{r.ID, recent.ID} {
+		if got, err := s.Rule(ctx, id, true); err != nil || got.ID != "" {
+			t.Fatalf("expired unreferenced tombstone %q survived prune: %+v %v", id, got, err)
+		}
 	}
 }
