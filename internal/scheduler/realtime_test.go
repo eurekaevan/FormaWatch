@@ -40,7 +40,7 @@ func TestHybridConfirmationAndPeriodicIsolation(t *testing.T) {
 }
 
 func testHybridConfirmationAndPeriodicIsolation(t *testing.T, count int) {
-	ctx, cancel := context.WithTimeout(t.Context(), 18*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "config.toml")

@@ -22,7 +22,7 @@ func (i *interaction) loadMarketHistory(ctx context.Context, r domain.Rule) {
 		i.bot.Log.Warn("market_history_failed", "slug", r.Slug, "error", err)
 		cached, ok := i.bot.Market.LastHistory(r.Query())
 		if !ok {
-			i.analysisText = "暂时无法读取 Warframe Market 历史，请稍后重试。"
+			i.analysisText = i.tr("暂时无法读取 Warframe Market 历史，请稍后重试。", "Warframe Market history is temporarily unavailable. Please try again later.")
 			return
 		}
 		history = cached
@@ -33,11 +33,11 @@ func (i *interaction) loadMarketHistory(ctx context.Context, r domain.Rule) {
 	variant, found := selectHistoryVariant(history, r)
 	if !found {
 		r.Charges = nil
-		i.analysisText = "当前市场范围或所选变体暂无历史记录。"
-		if attrs := attributes(r); attrs != "" {
+		i.analysisText = i.tr("当前市场范围或所选变体暂无历史记录。", "No history available for this market scope or variant.")
+		if attrs := i.attributes(r); attrs != "" {
 			i.analysisText += " · <code>" + esc(attrs) + "</code>"
 		}
-		i.analysisText += "\n获取时间 <code>" + i.time(ctx, history.FetchedAt) + "</code>"
+		i.analysisText += i.tr("\n获取时间 <code>", "\nFetched <code>") + i.time(ctx, history.FetchedAt) + "</code>"
 		return
 	}
 	i.analysisText = i.marketHistoryText(ctx, r, history, variant, window, from, end)
@@ -72,15 +72,23 @@ func statisticsVariantTitle(variant market.HistoryVariant, ascii bool) string {
 
 func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, history market.MarketHistory, variant market.HistoryVariant, window statisticsWindow, from, end time.Time) string {
 	zone := i.location(ctx)
-	dateFormat, interval := "01-02 15:04", "天"
+	dateFormat, interval := "01-02 15:04", i.tr("天", "day")
 	if window.step == time.Hour {
-		interval = "小时"
+		interval = i.tr("小时", "hour")
 	}
 	var out strings.Builder
-	fmt.Fprintf(&out, "<b>%s</b> · 每%s汇总\n窗口 <code>%s</code> 至 <code>%s</code>（%s，结束时间不含）\n获取时间 <code>%s</code>\n",
-		esc(statisticsVariantLabel(variant)), interval, from.In(zone).Format(dateFormat), end.In(zone).Format(dateFormat), esc(zone.String()), i.time(ctx, history.FetchedAt))
-	if time.Since(history.FetchedAt) >= market.HistoryFreshness {
-		out.WriteString("<i>上游刷新未成功，显示过期缓存。</i>\n")
+	if i.english {
+		fmt.Fprintf(&out, "<b>%s</b> · per-%s summary\nWindow <code>%s</code> to <code>%s</code> (%s, end exclusive)\nFetched <code>%s</code>\n",
+			esc(statisticsVariantTitle(variant, true)), interval, from.In(zone).Format(dateFormat), end.In(zone).Format(dateFormat), esc(zone.String()), i.time(ctx, history.FetchedAt))
+		if time.Since(history.FetchedAt) >= market.HistoryFreshness {
+			out.WriteString("<i>Upstream refresh failed; showing stale cache.</i>\n")
+		}
+	} else {
+		fmt.Fprintf(&out, "<b>%s</b> · 每%s汇总\n窗口 <code>%s</code> 至 <code>%s</code>（%s，结束时间不含）\n获取时间 <code>%s</code>\n",
+			esc(statisticsVariantLabel(variant)), interval, from.In(zone).Format(dateFormat), end.In(zone).Format(dateFormat), esc(zone.String()), i.time(ctx, history.FetchedAt))
+		if time.Since(history.FetchedAt) >= market.HistoryFreshness {
+			out.WriteString("<i>上游刷新未成功，显示过期缓存。</i>\n")
+		}
 	}
 	var data [3][]chart.StatisticsPoint
 	var buf bytes.Buffer
@@ -92,9 +100,9 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 		label, side string
 		rows        []market.HistoryBucket
 	}{
-		{"站内关单", "", history.Closed[window.key]},
-		{"买单挂牌", "buy", history.Live[window.key]},
-		{"卖单挂牌", "sell", history.Live[window.key]},
+		{i.tr("站内关单", "Closed orders"), "", history.Closed[window.key]},
+		{i.tr("买单挂牌", "Live bids"), "buy", history.Live[window.key]},
+		{i.tr("卖单挂牌", "Live asks"), "sell", history.Live[window.key]},
 	} {
 		track := make([]float64, window.count)
 		var last market.HistoryBucket
@@ -127,15 +135,16 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 			count++
 			volume += *row.Volume
 		}
-		fmt.Fprintf(&out, "\n<b>%s</b> · %d/%d 桶", series.label, count, window.count)
+		fmt.Fprintf(&out, i.tr("\n<b>%s</b> · %d/%d 桶", "\n<b>%s</b> · %d/%d buckets"), series.label, count, window.count)
 		if count == 0 {
-			out.WriteString(" · 暂无数据\n")
+			out.WriteString(i.tr(" · 暂无数据\n", " · No data\n"))
 			continue
 		}
 		if series.side == "" {
-			fmt.Fprintf(&out, " · 关单量 %d", volume)
+			fmt.Fprintf(&out, i.tr(" · 关单量 %d", " · Closed vol %d"), volume)
 		}
-		fmt.Fprintf(&out, "\n最近桶 <code>%s</code> · 中位价 <code>%g p</code>\n窗口价格范围 <code>%g–%g p</code>\n",
+		fmt.Fprintf(&out, i.tr("\n最近桶 <code>%s</code> · 中位价 <code>%g p</code>\n窗口价格范围 <code>%g–%g p</code>\n",
+			"\nLatest <code>%s</code> · Median <code>%g p</code>\nRange <code>%g–%g p</code>\n"),
 			last.At.In(zone).Format(dateFormat+" MST"), last.Median, low, high)
 		if i.analysisKind != "market-history" {
 			continue
@@ -145,9 +154,9 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 		middle := slices.IndexFunc(rows, func(row market.HistoryBucket) bool { return !row.At.Before(split) })
 		if middle >= (half+1)/2 && len(rows)-middle >= (window.count-half+1)/2 {
 			change := statisticsMedian(rows[middle:])/statisticsMedian(rows[:middle]) - 1
-			fmt.Fprintf(&out, "前后半窗中位价变化 <code>%+.1f%%</code>\n", 100*change)
+			fmt.Fprintf(&out, i.tr("前后半窗中位价变化 <code>%+.1f%%</code>\n", "Half-window median change <code>%+.1f%%</code>\n"), 100*change)
 		}
-		out.WriteString("<blockquote expandable>中位价走势\n<code>")
+		out.WriteString(i.tr("<blockquote expandable>中位价走势\n<code>", "<blockquote expandable>Median trend\n<code>"))
 		bars := []rune("▁▂▃▄▅▆▇█")
 		for n, price := range track {
 			if n > 0 && n%24 == 0 {
@@ -176,16 +185,16 @@ func (i *interaction) marketHistoryText(ctx context.Context, r domain.Rule, hist
 			i.analysisMedia, err = chart.RenderStatistics(ctx, r.Slug+" | "+scope+" | "+variantTitle, from.In(zone), end, window.step, data[0], data[1], data[2])
 			if err != nil {
 				i.bot.Log.Warn("statistics_chart_failed", "slug", r.Slug, "error", err)
-				out.WriteString("\n图表生成失败。")
+				out.WriteString(i.tr("\n图表生成失败。", "\nFailed to render chart."))
 			}
 		}
 	case "market-export":
 		csvOut.Flush()
 		i.analysisMedia = buf.Bytes()
 	default:
-		out.WriteString("\n<i>走势按各组中位价独立缩放，· 表示缺桶。</i>")
+		out.WriteString(i.tr("\n<i>走势按各组中位价独立缩放，· 表示缺桶。</i>", "\n<i>Each series is scaled independently; · marks missing buckets.</i>"))
 	}
-	out.WriteString("\n<i>关单量来自站内汇总，游戏内成交需另行确认。</i>\n")
+	out.WriteString(i.tr("\n<i>关单量来自站内汇总，游戏内成交需另行确认。</i>\n", "\n<i>Closed volume is site-reported; confirm in-game fills independently.</i>\n"))
 	return out.String()
 }
 

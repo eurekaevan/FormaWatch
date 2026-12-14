@@ -54,81 +54,136 @@ func (i *interaction) loadOpportunity(ctx context.Context, r domain.Rule) {
 	o, _, err := i.opportunity(ctx, r, side, sample, storage.ReferenceQuote{}, now)
 	if err != nil {
 		i.bot.Log.Warn("opportunity_failed", "error", err)
-		i.analysisText = "机会分析失败。"
+		i.analysisText = i.tr("机会分析失败。", "Opportunity analysis failed.")
 		return
 	}
 	i.opportunityScore = &o
-	label := map[string]string{"buy": "🔵 出售机会 · 最高买价", "sell": "🟢 买入机会 · 最低卖价"}[side]
-	hero := fmt.Sprintf("<b>%s</b> · <code>评分 v%s</code>\n<i>每笔 %d 件 · %s</i>", label, esc(o.Version), r.TradeUnit(), esc(sourceLabel(r.Query().Source)))
+	label := map[string]string{"buy": i.tr("🔵 出售机会 · 最高买价", "🔵 Sell opportunity · Highest bid"), "sell": i.tr("🟢 买入机会 · 最低卖价", "🟢 Buy opportunity · Lowest ask")}[side]
+	var hero string
+	if i.english {
+		hero = fmt.Sprintf("<b>%s</b> · <code>Score v%s</code>\n<i>%d items/trade · %s</i>", label, esc(o.Version), r.TradeUnit(), esc(i.ui(sourceLabel(r.Query().Source))))
+	} else {
+		hero = fmt.Sprintf("<b>%s</b> · <code>评分 v%s</code>\n<i>每笔 %d 件 · %s</i>", label, esc(o.Version), r.TradeUnit(), esc(sourceLabel(r.Query().Source)))
+	}
 	var scoreCard []string
 	if o.Score == nil {
-		scoreCard = append(scoreCard, "⚪ <b>综合评分不可用</b>（需新鲜报价与较充分的可比历史）")
+		scoreCard = append(scoreCard, i.tr("⚪ <b>综合评分不可用</b>（需新鲜报价与较充分的可比历史）", "⚪ <b>Score unavailable</b> (requires fresh quote and adequate comparable history)"))
 	} else {
-		tierIcon, tierLabel := "⚪", "价格吸引力较低"
+		tierIcon, tierLabel := "⚪", i.tr("价格吸引力较低", "Low attractiveness")
 		switch {
 		case *o.Score >= 85:
-			tierIcon, tierLabel = "🔥", "价格吸引力较高"
+			tierIcon, tierLabel = "🔥", i.tr("价格吸引力较高", "High attractiveness")
 		case *o.Score >= 70:
-			tierIcon, tierLabel = "✨", "值得关注"
+			tierIcon, tierLabel = "✨", i.tr("值得关注", "Notable")
 		case *o.Score >= 50:
-			tierIcon, tierLabel = "⚖️", "普通机会"
+			tierIcon, tierLabel = "⚖️", i.tr("普通机会", "Moderate")
 		}
-		scoreLine := fmt.Sprintf("%s <b>综合 %.1f/100 · %s</b> · 有效权重 <code>%d/100</code>", tierIcon, *o.Score, tierLabel, o.EffectiveWeight)
-		if o.EffectiveWeight < 100 {
-			scoreLine += " · <i>部分评分</i>"
+		var scoreLine string
+		if i.english {
+			scoreLine = fmt.Sprintf("%s <b>Score %.1f/100 · %s</b> · Weight <code>%d/100</code>", tierIcon, *o.Score, tierLabel, o.EffectiveWeight)
+			if o.EffectiveWeight < 100 {
+				scoreLine += " · <i>Partial</i>"
+			}
+		} else {
+			scoreLine = fmt.Sprintf("%s <b>综合 %.1f/100 · %s</b> · 有效权重 <code>%d/100</code>", tierIcon, *o.Score, tierLabel, o.EffectiveWeight)
+			if o.EffectiveWeight < 100 {
+				scoreLine += " · <i>部分评分</i>"
+			}
 		}
 		scoreCard = append(scoreCard, scoreLine)
 	}
 	if o.Price > 0 {
-		priceLine := fmt.Sprintf("💰 REST 确认 <b>%d p/笔</b> · <code>%s</code> · %s", o.Price, esc(o.QuoteSource), esc(i.time(ctx, o.QuoteAt)))
-		if !o.Fresh && !o.QuoteAt.IsZero() {
-			priceLine += " · ⚠️ 已过期"
+		var priceLine string
+		if i.english {
+			priceLine = fmt.Sprintf("💰 REST confirmed <b>%d p/trade</b> · <code>%s</code> · %s", o.Price, esc(o.QuoteSource), esc(i.time(ctx, o.QuoteAt)))
+			if !o.Fresh && !o.QuoteAt.IsZero() {
+				priceLine += " · ⚠️ Stale"
+			}
+		} else {
+			priceLine = fmt.Sprintf("💰 REST 确认 <b>%d p/笔</b> · <code>%s</code> · %s", o.Price, esc(o.QuoteSource), esc(i.time(ctx, o.QuoteAt)))
+			if !o.Fresh && !o.QuoteAt.IsZero() {
+				priceLine += " · ⚠️ 已过期"
+			}
 		}
 		scoreCard = append(scoreCard, priceLine)
 	} else {
-		scoreCard = append(scoreCard, "💰 暂无可用的合格报价。")
+		scoreCard = append(scoreCard, i.tr("💰 暂无可用的合格报价。", "💰 No eligible quotes available."))
 	}
 	if o.Advantage != nil {
-		scoreCard = append(scoreCard, fmt.Sprintf("📊 较中位数有利方向 <b>%+.1f%%</b> · 价格分位 <code>%.1f%%</code>", 100**o.Advantage, 100**o.Percentile))
-	}
-	scoreParts := []string{"<b>🎯 评分分项</b>"}
-	for _, part := range o.Components {
-		if part.Score == nil {
-			scoreParts = append(scoreParts, fmt.Sprintf("• %s（%d%%）：<i>未知</i>", esc(part.Name), part.Weight))
+		if i.english {
+			scoreCard = append(scoreCard, fmt.Sprintf("📊 vs median advantage <b>%+.1f%%</b> · Percentile <code>%.1f%%</code>", 100**o.Advantage, 100**o.Percentile))
 		} else {
-			scoreParts = append(scoreParts, fmt.Sprintf("• %s（基础权重 %d%%）：<code>%.1f/100</code>", esc(part.Name), part.Weight, *part.Score))
+			scoreCard = append(scoreCard, fmt.Sprintf("📊 较中位数有利方向 <b>%+.1f%%</b> · 价格分位 <code>%.1f%%</code>", 100**o.Advantage, 100**o.Percentile))
+		}
+	}
+	scoreParts := []string{"<b>🎯 " + i.tr("评分分项", "Score breakdown") + "</b>"}
+	for _, part := range o.Components {
+		name := i.ui(part.Name)
+		if part.Score == nil {
+			if i.english {
+				scoreParts = append(scoreParts, fmt.Sprintf("• %s (%d%%): <i>N/A</i>", esc(name), part.Weight))
+			} else {
+				scoreParts = append(scoreParts, fmt.Sprintf("• %s（%d%%）：<i>未知</i>", esc(name), part.Weight))
+			}
+		} else {
+			if i.english {
+				scoreParts = append(scoreParts, fmt.Sprintf("• %s (weight %d%%): <code>%.1f/100</code>", esc(name), part.Weight, *part.Score))
+			} else {
+				scoreParts = append(scoreParts, fmt.Sprintf("• %s（基础权重 %d%%）：<code>%.1f/100</code>", esc(name), part.Weight, *part.Score))
+			}
 		}
 	}
 
 	q, h := o.Quality, o.History
 	var histCard []string
-	histCard = append(histCard,
-		fmt.Sprintf("数据质量 <b>%s</b> · <code>%d</code> 个有效样本 · <code>%d/%d</code> 桶（<code>%.1f%%</code>）", esc(q.Grade.String()), q.Samples, q.Buckets, q.ExpectedBuckets, 100*q.Coverage),
-		fmt.Sprintf("参考窗 %s 至 %s · 跨度 %s · 最长缺口 %s", esc(i.time(ctx, q.From)), esc(i.time(ctx, q.To)), q.Span.Round(time.Minute), q.LongestGap.Round(time.Minute)),
-		fmt.Sprintf("最近有效 %s · <code>%s</code>", esc(i.time(ctx, q.Last)), esc(q.Policy)))
+	if i.english {
+		histCard = append(histCard,
+			fmt.Sprintf("Quality <b>%s</b> · <code>%d</code> samples · <code>%d/%d</code> buckets (<code>%.1f%%</code>)", esc(i.ui(q.Grade.String())), q.Samples, q.Buckets, q.ExpectedBuckets, 100*q.Coverage),
+			fmt.Sprintf("Window %s to %s · Span %s · Max gap %s", esc(i.time(ctx, q.From)), esc(i.time(ctx, q.To)), q.Span.Round(time.Minute), q.LongestGap.Round(time.Minute)),
+			fmt.Sprintf("Latest valid %s · <code>%s</code>", esc(i.time(ctx, q.Last)), esc(q.Policy)))
+	} else {
+		histCard = append(histCard,
+			fmt.Sprintf("数据质量 <b>%s</b> · <code>%d</code> 个有效样本 · <code>%d/%d</code> 桶（<code>%.1f%%</code>）", esc(q.Grade.String()), q.Samples, q.Buckets, q.ExpectedBuckets, 100*q.Coverage),
+			fmt.Sprintf("参考窗 %s 至 %s · 跨度 %s · 最长缺口 %s", esc(i.time(ctx, q.From)), esc(i.time(ctx, q.To)), q.Span.Round(time.Minute), q.LongestGap.Round(time.Minute)),
+			fmt.Sprintf("最近有效 %s · <code>%s</code>", esc(i.time(ctx, q.Last)), esc(q.Policy)))
+	}
 	if q.Legacy {
-		histCard = append(histCard, "<i>参考窗内存在已排除的来源不明旧样本。</i>")
+		histCard = append(histCard, "<i>"+i.tr("参考窗内存在已排除的来源不明旧样本。", "Legacy samples without provenance were excluded.")+"</i>")
 	}
 	if h.Count > 0 {
-		histCard = append(histCard,
-			fmt.Sprintf("P10 <code>%.1f</code> · P25 <code>%.1f</code> · 中位数 <b>%.1f</b> · P75 <code>%.1f</code> · P90 <code>%.1f</code> p", h.P10, h.P25, h.Median, h.P75, h.P90),
-			fmt.Sprintf("IQR <code>%.1f</code> · MAD <code>%.1f</code> p", h.IQR, h.MAD))
+		if i.english {
+			histCard = append(histCard,
+				fmt.Sprintf("P10 <code>%.1f</code> · P25 <code>%.1f</code> · Median <b>%.1f</b> · P75 <code>%.1f</code> · P90 <code>%.1f</code> p", h.P10, h.P25, h.Median, h.P75, h.P90),
+				fmt.Sprintf("IQR <code>%.1f</code> · MAD <code>%.1f</code> p", h.IQR, h.MAD))
+		} else {
+			histCard = append(histCard,
+				fmt.Sprintf("P10 <code>%.1f</code> · P25 <code>%.1f</code> · 中位数 <b>%.1f</b> · P75 <code>%.1f</code> · P90 <code>%.1f</code> p", h.P10, h.P25, h.Median, h.P75, h.P90),
+				fmt.Sprintf("IQR <code>%.1f</code> · MAD <code>%.1f</code> p", h.IQR, h.MAD))
+		}
 	}
 
 	buy, sell := o.Depth.Buy, o.Depth.Sell
 	var depthCard []string
-	depthCard = append(depthCard, fmt.Sprintf("可见卖家 <code>%d</code> · 买家 <code>%d</code> · 最优附近库存/需求 <code>%d/%d</code> 件", sell.Parties, buy.Parties, sell.NearQuantity, buy.NearQuantity))
+	if i.english {
+		depthCard = append(depthCard, fmt.Sprintf("Sellers <code>%d</code> · Buyers <code>%d</code> · Near-best stock/demand <code>%d/%d</code>", sell.Parties, buy.Parties, sell.NearQuantity, buy.NearQuantity))
+	} else {
+		depthCard = append(depthCard, fmt.Sprintf("可见卖家 <code>%d</code> · 买家 <code>%d</code> · 最优附近库存/需求 <code>%d/%d</code> 件", sell.Parties, buy.Parties, sell.NearQuantity, buy.NearQuantity))
+	}
 	book := sell
 	if side == "buy" {
 		book = buy
 	}
 	if book.NextPrice > 0 {
-		depthCard = append(depthCard, fmt.Sprintf("次优独立报价 <code>%d p</code> · 同价 <code>%d</code> 单", book.NextPrice, book.AtBest))
+		if i.english {
+			depthCard = append(depthCard, fmt.Sprintf("Next independent quote <code>%d p</code> · At best <code>%d</code>", book.NextPrice, book.AtBest))
+		} else {
+			depthCard = append(depthCard, fmt.Sprintf("次优独立报价 <code>%d p</code> · 同价 <code>%d</code> 单", book.NextPrice, book.AtBest))
+		}
 	}
 	if o.Depth.Spread != nil {
-		spreadLine := fmt.Sprintf("可见价差 <code>%+d p</code>", *o.Depth.Spread)
+		spreadLine := fmt.Sprintf(i.tr("可见价差 <code>%+d p</code>", "Visible spread <code>%+d p</code>"), *o.Depth.Spread)
 		if *o.Depth.Spread < 0 {
-			spreadLine += " · ⚠️ <i>挂牌可能无法同时成交。</i>"
+			spreadLine += " · ⚠️ <i>" + i.tr("挂牌可能无法同时成交。", "Crossing quotes may not fill simultaneously.") + "</i>"
 		}
 		depthCard = append(depthCard, spreadLine)
 	}
@@ -137,9 +192,9 @@ func (i *interaction) loadOpportunity(ctx context.Context, r domain.Rule) {
 		"\n\n<blockquote>" + strings.Join(scoreCard, "\n") + "</blockquote>" +
 		i.opportunityMarketReference(ctx, r, o, now) +
 		"\n\n" + telegram.ExpandableQuote(strings.Join(scoreParts, "\n")) +
-		"\n\n" + telegram.ExpandableQuote("<b>📈 历史分布与数据质量</b>\n"+strings.Join(histCard, "\n")) +
-		"\n\n" + telegram.ExpandableQuote("<b>📚 盘口深度</b>\n"+strings.Join(depthCard, "\n")) +
-		"\n\n<i>评分衡量挂牌条件，交易仍需玩家自行确认。</i>"
+		"\n\n" + telegram.ExpandableQuote("<b>📈 "+i.tr("历史分布与数据质量", "History distribution & quality")+"</b>\n"+strings.Join(histCard, "\n")) +
+		"\n\n" + telegram.ExpandableQuote("<b>📚 "+i.tr("盘口深度", "Order book depth")+"</b>\n"+strings.Join(depthCard, "\n")) +
+		"\n\n<i>" + i.tr("评分衡量挂牌条件，交易仍需玩家自行确认。", "Score evaluates visible listings; confirm trades in game.") + "</i>"
 	if o.Fresh && book.Orders > 0 {
 		item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
 		if err == nil {
@@ -159,10 +214,10 @@ func (i *interaction) opportunityMarketReference(ctx context.Context, r domain.R
 			i.bot.Log.Warn("opportunity_statistics_failed", "slug", q.Slug, "error", err)
 		}
 	}
-	ref := "\n\n<b>🌐 市场参考价</b>\n"
+	ref := "\n\n<b>🌐 " + i.tr("市场参考价", "Market reference price") + "</b>\n"
 	history, ok := i.bot.Market.LastHistory(q)
 	if !ok {
-		return ref + "<i>Warframe Market Statistics 暂不可用。</i>"
+		return ref + "<i>" + i.tr("Warframe Market Statistics 暂不可用。", "Warframe Market Statistics temporarily unavailable.") + "</i>"
 	}
 	variant, found := selectHistoryVariant(history, r)
 	window := statisticsPeriod("7d")
@@ -173,48 +228,124 @@ func (i *interaction) opportunityMarketReference(ctx context.Context, r domain.R
 	from, end := window.bounds(at)
 	closed := statisticsRows(history.Closed[window.key], variant, "", from, end)
 	if !found || len(closed) == 0 {
-		return ref + "<i>近 7 天无匹配的站内关单数据。</i>"
+		return ref + "<i>" + i.tr("近 7 天无匹配的站内关单数据。", "No matching closed-order data in the last 7 days.") + "</i>"
 	}
 	price := statisticsMedian(closed)
-	ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n近 7 天关单参考价 <b>%.2f p</b> · %d/%d 桶\n最新关单桶 %s",
-		esc(statisticsVariantLabel(variant)), price, len(closed), window.count, closed[len(closed)-1].At.In(i.location(ctx)).Format("01-02 15:04 MST"))
+	if i.english {
+		ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n7d closed ref price <b>%.2f p</b> · %d/%d buckets\nLatest bucket %s",
+			esc(statisticsVariantTitle(variant, true)), price, len(closed), window.count, closed[len(closed)-1].At.In(i.location(ctx)).Format("01-02 15:04 MST"))
+	} else {
+		ref += fmt.Sprintf("<blockquote>Warframe Market Statistics · %s\n近 7 天关单参考价 <b>%.2f p</b> · %d/%d 桶\n最新关单桶 %s",
+			esc(statisticsVariantLabel(variant)), price, len(closed), window.count, closed[len(closed)-1].At.In(i.location(ctx)).Format("01-02 15:04 MST"))
+	}
 	if time.Since(history.FetchedAt) >= market.HistoryFreshness {
-		ref += " · 缓存过期"
+		ref += i.tr(" · 缓存过期", " · Stale cache")
 	} else if o.Fresh && o.Price > 0 && len(closed) >= window.minimum() && r.TradeUnit() == 1 && r.Charges == nil &&
 		(r.Rank != nil || variant.Rank == -1) && (r.AmberStars != nil || variant.AmberStars == -1) &&
 		(r.CyanStars != nil || variant.CyanStars == -1) && r.Subtype == variant.Subtype {
-		ref += fmt.Sprintf("\n当前挂牌较关单参考价 <b>%+.1f%%</b>", 100*(float64(o.Price)/price-1))
+		if i.english {
+			ref += fmt.Sprintf("\nLive quote vs closed ref <b>%+.1f%%</b>", 100*(float64(o.Price)/price-1))
+		} else {
+			ref += fmt.Sprintf("\n当前挂牌较关单参考价 <b>%+.1f%%</b>", 100*(float64(o.Price)/price-1))
+		}
 	}
-	return ref + "\n<i>以各桶中位价的中位数为参考，独立于机会评分。</i></blockquote>"
+	return ref + "\n<i>" + i.tr("以各桶中位价的中位数为参考，独立于机会评分。", "Median of bucket medians; independent of the opportunity score.") + "</i></blockquote>"
+}
+
+func (i *interaction) replayPeriods() []string {
+	days := i.bot.Config.Database.RetentionDays
+	periods := []string{"7d"}
+	if days > 7 {
+		periods = append(periods, "30d")
+	}
+	if days > 30 {
+		periods = append(periods, "90d")
+	}
+	return periods
+}
+
+func (i *interaction) defaultReplayPeriod() string {
+	if i.bot.Config.Database.RetentionDays <= 7 {
+		return "7d"
+	}
+	return "30d"
+}
+
+func (i *interaction) replayEditHelp(r domain.Rule) string {
+	if i.english {
+		switch r.WatchMode() {
+		case domain.Threshold:
+			return "Fields (key=value): target (1–900000), side (sell/buy), cooldown (e.g. 30m), min_bucket_coverage (0–100)."
+		case domain.RollingLow:
+			return "Fields (key=value): window_days, min_samples, coverage_percent, cooldown (e.g. 30m), min_bucket_coverage (0–100)."
+		case domain.SmartLow:
+			return "Fields (key=value): window_days, min_samples, coverage_hours, discount_percent, percentile, min_change, cooldown (e.g. 30m), min_bucket_coverage (0–100)."
+		case domain.NewHigh:
+			return "Fields (key=value): cooldown (e.g. 30m), min_bucket_coverage (0–100)."
+		default:
+			return "Fields (key=value): min_bucket_coverage (0–100; new_low ignores cooldown)."
+		}
+	}
+	switch r.WatchMode() {
+	case domain.Threshold:
+		return "可用参数（字段=值）：target（1–900000）、side（sell/buy）、cooldown（如 30m）、min_bucket_coverage（0–100）。"
+	case domain.RollingLow:
+		return "可用参数（字段=值）：window_days、min_samples、coverage_percent、cooldown（如 30m）、min_bucket_coverage（0–100）。"
+	case domain.SmartLow:
+		return "可用参数（字段=值）：window_days、min_samples、coverage_hours、discount_percent、percentile、min_change、cooldown（如 30m）、min_bucket_coverage（0–100）。"
+	case domain.NewHigh:
+		return "可用参数（字段=值）：cooldown（如 30m）、min_bucket_coverage（0–100）。"
+	default:
+		return "可用参数（字段=值）：min_bucket_coverage（0–100，历史新低忽略冷却）。"
+	}
 }
 
 func (i *interaction) replayMenu() error {
 	r := i.session.Replay
-	policy := "仅周期"
+	policy := i.tr("仅周期", "Scheduled only")
 	if i.session.ReplayManual {
-		policy = "周期与手动"
+		policy = i.tr("周期与手动", "Scheduled + manual")
 	}
-	meta := fmt.Sprintf("模式 <b>%s</b> · %s · 周期 <code>%s</code>", esc(modeLabel(r)), sideLabel(r.Side), esc(i.session.ReplayPeriod))
-	if r.WatchMode() == domain.Threshold {
-		meta += fmt.Sprintf(" · 目标 <code>%d p</code>", r.Target)
+	var meta, text string
+	if i.english {
+		meta = fmt.Sprintf("Mode <b>%s</b> · %s · Period <code>%s</code>\nParams: %s", esc(i.ui(modeLabel(r))), i.ui(sideLabel(r.Side)), esc(i.session.ReplayPeriod), esc(i.replayParamsText(r)))
+		if i.session.ReplayCoverage > 0 {
+			meta += fmt.Sprintf("\nMin bucket coverage <code>%.0f%%</code>", 100*i.session.ReplayCoverage)
+		}
+		meta += "\nSample policy <code>" + policy + "</code>"
+		text = fmt.Sprintf("🧪 <b>Backtest</b> · <code>%s</code>\n<blockquote>%s</blockquote>\n\n<i>Replays last valid best listing price per completed UTC 30m bucket.</i>", esc(r.Slug), meta)
+	} else {
+		meta = fmt.Sprintf("模式 <b>%s</b> · %s · 周期 <code>%s</code>\n参数：%s", esc(modeLabel(r)), sideLabel(r.Side), esc(i.session.ReplayPeriod), esc(i.replayParamsText(r)))
+		if i.session.ReplayCoverage > 0 {
+			meta += fmt.Sprintf("\n最低桶覆盖 <code>%.0f%%</code>", 100*i.session.ReplayCoverage)
+		}
+		meta += "\n样本政策 <code>" + policy + "</code>"
+		text = fmt.Sprintf("🧪 <b>策略回测</b> · <code>%s</code>\n<blockquote>%s</blockquote>\n\n<i>回放已结束的 UTC 半小时桶的末次有效最优挂牌价。</i>", esc(r.Slug), meta)
 	}
-	if r.WatchMode() == domain.RollingLow || r.WatchMode() == domain.SmartLow {
-		meta += fmt.Sprintf("\n窗口 <code>%d 天</code> · 冷却 <code>%s</code>", r.SignalSettings().Days, esc(r.Cooldown.String()))
-	}
-	meta += "\n样本政策 <code>" + policy + "</code>"
-	text := fmt.Sprintf("🧪 <b>策略回测</b> · <code>%s</code>\n<blockquote>%s</blockquote>\n\n<i>回放已结束的 UTC 半小时桶的末次有效最优挂牌价。</i>", esc(r.Slug), meta)
 	mode := r.WatchMode()
-	return i.view(text, "replay-menu",
-		[]choice{button(markSelected(mode == domain.Threshold, "固定阈值"), "replay-mode threshold"),
+	rows := [][]choice{
+		{button(markSelected(mode == domain.Threshold, "固定阈值"), "replay-mode threshold"),
 			button(markSelected(mode == domain.NewLow, "历史新低"), "replay-mode new_low"),
 			button(markSelected(mode == domain.NewHigh, "历史新高"), "replay-mode new_high")},
-		[]choice{button(markSelected(mode == domain.RollingLow, "滚动低价"), "replay-mode rolling_low"),
+		{button(markSelected(mode == domain.RollingLow, "滚动低价"), "replay-mode rolling_low"),
 			button(markSelected(mode == domain.SmartLow, "智能低价"), "replay-mode smart_low")},
-		[]choice{button(markSelected(i.session.ReplayPeriod == "7d", "7 天"), "replay-period 7d"),
-			button(markSelected(i.session.ReplayPeriod == "30d", "30 天"), "replay-period 30d"),
-			button(markSelected(i.session.ReplayPeriod == "90d", "90 天"), "replay-period 90d")},
+	}
+	if mode == domain.Threshold {
+		rows = append(rows, []choice{
+			button(markSelected(r.Side != "buy", "🟢 卖单"), "replay-side sell"),
+			button(markSelected(r.Side == "buy", "🔵 买单"), "replay-side buy"),
+		})
+	}
+	var periodRow []choice
+	periodLabels := map[string]string{"7d": "7 天", "30d": "30 天", "90d": "90 天"}
+	for _, p := range i.replayPeriods() {
+		periodRow = append(periodRow, button(markSelected(i.session.ReplayPeriod == p, periodLabels[p]), "replay-period "+p))
+	}
+	rows = append(rows, periodRow,
 		[]choice{button("⚙️ 参数设置", "replay-edit"), button("🔀 切换样本政策", "replay-source")},
-		[]choice{button("▶ 开始回测", "replay-run replay"), button("⚖️ 比较参数", "replay-run replay-compare")}, i.replayBack())
+		[]choice{button("▶ 开始回测", "replay-run replay"), button("⚖️ 比较参数", "replay-run replay-compare")},
+		i.replayBack())
+	return i.view(text, "replay-menu", rows...)
 }
 
 func (i *interaction) replayBack() []choice {
@@ -227,17 +358,24 @@ func (i *interaction) replayBack() []choice {
 func (i *interaction) replaySet(ctx context.Context, fields []string) error {
 	allowed := []string{"target", "window_days", "min_samples", "coverage_percent", "coverage_hours", "discount_percent", "min_change", "percentile", "cooldown", "side", "min_bucket_coverage"}
 	r := i.session.Replay
+	mode := r.WatchMode()
 	coverage := i.session.ReplayCoverage
 	var params []string
 	for _, field := range fields {
 		key, value, ok := strings.Cut(field, "=")
-		if !ok || !slices.Contains(allowed, key) {
-			return i.say("请选择回测参数。")
+		if !ok {
+			return i.say(i.tr("请使用 字段=值 格式输入回测参数。", "Use key=value format for backtest parameters."))
+		}
+		if !slices.Contains(allowed, key) {
+			return i.say(fmt.Sprintf(i.tr("回测不支持参数 %s。", "Unsupported backtest parameter: %s."), key))
+		}
+		if key == "target" && mode != domain.Threshold {
+			return i.say(i.tr("仅固定阈值模式支持 target 参数。", "target only applies to threshold mode."))
 		}
 		if key == "min_bucket_coverage" {
 			n, ok := parseInt(value)
 			if !ok || n < 0 || n > 100 {
-				return i.say("桶覆盖率须为 0–100 的整数百分比。")
+				return i.say(i.tr("桶覆盖率须为 0–100 的整数百分比。", "min_bucket_coverage must be an integer 0–100."))
 			}
 			coverage = float64(n) / 100
 		} else {
@@ -246,18 +384,23 @@ func (i *interaction) replaySet(ctx context.Context, fields []string) error {
 	}
 	if len(params) > 0 {
 		if err := applyFields(&r, params); err != nil {
-			return i.say(err.Error())
+			return i.say(i.formatRuleError(err))
 		}
 	}
-	if err := r.SignalSettings().Validate(r.WatchMode(), i.bot.Config.Database.RetentionDays); err != nil {
-		return i.say(err.Error())
+	if err := r.SignalSettings().Validate(mode, i.bot.Config.Database.RetentionDays); err != nil {
+		return i.say(i.formatRuleError(err))
 	}
-	mode := r.WatchMode()
-	if r.Side != "buy" && r.Side != "sell" || r.Cooldown < 0 || r.Cooldown > 365*24*time.Hour ||
-		mode == domain.Threshold && (r.Target < 1 || r.Target > 900000) ||
-		mode == domain.NewHigh && r.Side != "buy" ||
-		(mode == domain.NewLow || mode == domain.RollingLow || mode == domain.SmartLow) && r.Side != "sell" {
-		return i.say("回测参数无效。")
+	switch {
+	case r.Side != "buy" && r.Side != "sell":
+		return i.say(i.tr("方向（side）须为 buy 或 sell。", "side must be buy or sell."))
+	case r.Cooldown < 0 || r.Cooldown > 365*24*time.Hour:
+		return i.say(i.tr("回测冷却（cooldown）须在 0s–365d 之间。", "Backtest cooldown must be between 0s and 365d."))
+	case mode == domain.Threshold && (r.Target < 1 || r.Target > 900000):
+		return i.say(i.tr("目标价（target）须为 1–900000 的整数。", "target must be an integer 1–900000."))
+	case mode == domain.NewHigh && r.Side != "buy":
+		return i.say(i.tr("历史新高仅支持买单（side=buy）。", "new_high requires side=buy."))
+	case (mode == domain.NewLow || mode == domain.RollingLow || mode == domain.SmartLow) && r.Side != "sell":
+		return i.say(i.tr("该模式仅支持卖单（side=sell）。", "This mode requires side=sell."))
 	}
 	i.session.Replay, i.session.ReplayCoverage = r, coverage
 	return i.replayMenu()
@@ -268,7 +411,7 @@ func (i *interaction) replayAction(ctx context.Context, kind, arg string) error 
 	case "replay-menu":
 		i.session.Replay = i.analysisRule()
 		i.session.ReplayRevision = 0
-		i.session.ReplayPeriod = "30d"
+		i.session.ReplayPeriod = i.defaultReplayPeriod()
 		i.session.ReplayCoverage = 0
 		i.session.ReplayManual = false
 		r := &i.session.Replay
@@ -281,23 +424,56 @@ func (i *interaction) replayAction(ctx context.Context, kind, arg string) error 
 	case "replay-mode":
 		r := &i.session.Replay
 		r.Mode, r.Signal = domain.WatchMode(arg), domain.SignalPolicy{}
-		if r.Mode == domain.NewHigh {
-			r.Side = "buy"
-		} else if r.Mode != domain.Threshold {
-			r.Side = "sell"
+		if r.Mode == domain.Threshold {
+			r.PerTrade = 0
+			if r.Target == 0 {
+				r.Target = 1
+			}
+		} else {
+			r.Target = 0
+			r.Source = "all"
+			if r.Mode == domain.NewHigh {
+				r.Side = "buy"
+			} else {
+				r.Side = "sell"
+			}
+			if !r.Mode.Intelligent() {
+				r.PerTrade = 0
+			}
+			if r.Mode == domain.SmartLow {
+				if p, err := i.preferences(ctx); err == nil {
+					r.Signal.Discount = p.SmartDiscount
+				}
+			}
 		}
-		if r.Mode == domain.Threshold && r.Target == 0 {
-			r.Target = 1
+	case "replay-side":
+		if i.session.Replay.WatchMode() == domain.Threshold && (arg == "buy" || arg == "sell") {
+			i.session.Replay.Side = arg
 		}
 	case "replay-period":
-		i.session.ReplayPeriod = arg
+		if slices.Contains(i.replayPeriods(), arg) {
+			i.session.ReplayPeriod = arg
+		}
 	case "replay-source":
 		i.session.ReplayManual = !i.session.ReplayManual
 	case "replay-edit":
-		return i.view("✏️ <b>回测参数设置</b>\n<blockquote>"+esc(signalHelp)+"\n额外支持 target、side、cooldown（例如 30m）、min_bucket_coverage（0–100%）。</blockquote>", "replay-edit", []choice{button("⬅ 返回回测", "replay-options")})
+		r := i.session.Replay
+		var current string
+		if i.english {
+			current = fmt.Sprintf("Mode <b>%s</b> · %s", esc(i.ui(modeLabel(r))), esc(i.replayParamsText(r)))
+			if i.session.ReplayCoverage > 0 {
+				current += fmt.Sprintf(" · Min bucket coverage %.0f%%", 100*i.session.ReplayCoverage)
+			}
+		} else {
+			current = fmt.Sprintf("当前模式 <b>%s</b> · %s", esc(modeLabel(r)), esc(i.replayParamsText(r)))
+			if i.session.ReplayCoverage > 0 {
+				current += fmt.Sprintf(" · 最低桶覆盖 %.0f%%", 100*i.session.ReplayCoverage)
+			}
+		}
+		return i.view("✏️ <b>"+i.tr("回测参数设置", "Backtest parameters")+"</b>\n<blockquote>"+current+"\n"+esc(i.replayEditHelp(r))+"</blockquote>", "replay-edit", []choice{button("⬅ 返回回测", "replay-options")})
 	case "replay-run":
 		if i.session.Replay.Slug == "" || analysisPeriods[i.session.ReplayPeriod] == 0 {
-			return i.say("回测选项已失效。")
+			return i.say(i.tr("回测选项已失效。", "Backtest session expired."))
 		}
 		i.analysisKind, i.analysisPeriod = arg, i.session.ReplayPeriod
 		if i.bot.quotes == nil {
@@ -309,7 +485,7 @@ func (i *interaction) replayAction(ctx context.Context, kind, arg string) error 
 	case "replay-apply", "replay-apply-confirm":
 		n, ok := parseInt(arg)
 		if !ok || n < 0 || n >= len(i.session.ReplayChoices) || i.session.ReplayRevision == 0 {
-			return i.say("应用选项已失效。")
+			return i.say(i.tr("应用选项已失效。", "Apply option expired."))
 		}
 		picked := i.session.ReplayChoices[n]
 		rule, err := i.rule(ctx, picked.ID)
@@ -317,26 +493,56 @@ func (i *interaction) replayAction(ctx context.Context, kind, arg string) error 
 			return err
 		}
 		if rule.ID == "" || rule.Revision != i.session.ReplayRevision || rule.WatchMode() != picked.WatchMode() || !rule.ComparableTo(picked) {
-			return i.say("监控已变更或与此回测参数不同。")
+			return i.say(i.tr("监控已变更或与此回测参数不同。", "Watch changed or no longer matches this backtest."))
 		}
 		if kind == "replay-apply" {
-			return i.view("⚠️ <b>确认修改监控参数？</b>\n<blockquote><b>当前</b>："+esc(replayParams(rule))+"\n<b>拟应用</b>："+esc(replayParams(picked))+"</blockquote>", "replay-apply",
+			var prompt string
+			if i.english {
+				prompt = "⚠️ <b>Apply parameters to watch?</b>\n<blockquote><b>Current:</b> " + esc(i.replayParamsText(rule)) + "\n<b>Proposed:</b> " + esc(i.replayParamsText(picked)) + "</blockquote>"
+			} else {
+				prompt = "⚠️ <b>确认修改监控参数？</b>\n<blockquote><b>当前</b>：" + esc(i.replayParamsText(rule)) + "\n<b>拟应用</b>：" + esc(i.replayParamsText(picked)) + "</blockquote>"
+			}
+			return i.view(prompt, "replay-apply",
 				[]choice{button("✅ 确认应用", "replay-apply-confirm "+arg), button("⬅ 返回回测", "replay-options")})
 		}
 		if i.session.Step != "replay-apply" {
-			return i.say("请先确认监控参数变更。")
+			return i.say(i.tr("请先确认监控参数变更。", "Please confirm the parameter change first."))
 		}
 		rule.Target, rule.Signal, rule.Cooldown = picked.Target, picked.Signal, picked.Cooldown
 		if err = i.bot.Config.ValidateRule(rule); err != nil {
-			return i.say(err.Error())
+			return i.say(i.formatRuleError(err))
 		}
-		return i.commit(rule, false, "已应用回测参数。")
+		i.change = &storage.RuleChange{Rule: rule}
+		updated := rule
+		updated.Revision++
+		return i.detailWithNotice(ctx, updated, "✅ <b>"+i.tr("已应用回测参数。", "Backtest parameters applied.")+"</b>")
 	}
 	return i.replayMenu()
 }
 
+func (i *interaction) replayParamsText(r domain.Rule) string {
+	return replayParamsLocalized(r, i.english)
+}
+
 func replayParams(r domain.Rule) string {
+	return replayParamsLocalized(r, false)
+}
+
+func replayParamsLocalized(r domain.Rule, english bool) string {
 	p := r.SignalSettings()
+	if english {
+		text := "Cooldown " + r.Cooldown.String()
+		switch r.WatchMode() {
+		case domain.Threshold:
+			return fmt.Sprintf("Target %d p · %s", r.Target, text)
+		case domain.RollingLow:
+			return fmt.Sprintf("Window %dd · %d samples · %d%% span · %s", p.Days, p.MinSamples, p.CoveragePercent, text)
+		case domain.SmartLow:
+			return fmt.Sprintf("Discount %d%% · P%d · %dd · %d buckets / %dh · Min drop %d p · %s", p.Discount, p.Percentile, p.Days, p.MinSamples, p.CoverageHours, p.MinChange, text)
+		default:
+			return text
+		}
+	}
 	text := "冷却 " + r.Cooldown.String()
 	switch r.WatchMode() {
 	case domain.Threshold:
@@ -359,7 +565,7 @@ func (i *interaction) loadReplay(ctx context.Context) {
 	from := to.Add(-span)
 	retained := to.AddDate(0, 0, -i.bot.Config.Database.RetentionDays)
 	if !retained.Before(to) {
-		i.analysisText = "配置未保留有效历史。"
+		i.analysisText = i.tr("配置未保留有效历史。", "No retained history available.")
 		return
 	}
 	if from.Before(retained) {
@@ -372,7 +578,7 @@ func (i *interaction) loadReplay(ctx context.Context) {
 	points, q, err := i.bot.Store.AnalyticalSeries(ctx, r.SeriesKey(r.Side), warm, to, i.session.ReplayManual)
 	if err != nil {
 		i.bot.Log.Warn("replay_read_failed", "error", err)
-		i.analysisText = "读取回测历史失败。"
+		i.analysisText = i.tr("读取回测历史失败。", "Failed to load backtest history.")
 		return
 	}
 	base := domain.ReplayOptions{Rule: r, From: from, To: to, WarmFrom: warm, MinCoverage: i.session.ReplayCoverage}
@@ -421,30 +627,55 @@ func (i *interaction) loadReplay(ctx context.Context) {
 	results, err := domain.ReplaySignals(ctx, points, variants)
 	if err != nil {
 		i.bot.Log.Warn("replay_failed", "error", err)
-		i.analysisText = "回放失败或超时，请检查参数及时间范围。"
+		i.analysisText = i.tr("回放失败或超时，请检查参数及时间范围。", "Backtest failed or timed out. Check parameters and range.")
 		return
 	}
 	primary := results[0]
-	headerMeta := fmt.Sprintf("评估 %s 至 %s · 预热从 %s\n<code>%s</code> · <code>%d/%d</code> 有效桶（<code>%.1f%%</code>） · 最长缺口 %s",
-		esc(i.time(ctx, from)), esc(i.time(ctx, to)), esc(i.time(ctx, warm)), esc(q.Policy), primary.Quality.Buckets, primary.Quality.ExpectedBuckets, 100*primary.Quality.Coverage, primary.Quality.LongestGap.Round(time.Minute))
-	if q.Legacy {
-		headerMeta += "\n<i>已排除来源不明的旧样本。</i>"
+	var headerMeta string
+	if i.english {
+		headerMeta = fmt.Sprintf("Evaluated %s to %s · Warmup from %s\n<code>%s</code> · <code>%d/%d</code> valid buckets (<code>%.1f%%</code>) · Max gap %s",
+			esc(i.time(ctx, from)), esc(i.time(ctx, to)), esc(i.time(ctx, warm)), esc(q.Policy), primary.Quality.Buckets, primary.Quality.ExpectedBuckets, 100*primary.Quality.Coverage, primary.Quality.LongestGap.Round(time.Minute))
+		if q.Legacy {
+			headerMeta += "\n<i>Legacy samples without provenance were excluded.</i>"
+		}
+		i.analysisText = fmt.Sprintf("<code>%s</code> · <b>%s</b>\n<blockquote>%s</blockquote>\n<i>Listing signal replay; price changes reflect subsequent observed listings.</i>",
+			esc(r.Slug), esc(i.ui(modeLabel(r))), headerMeta)
+	} else {
+		headerMeta = fmt.Sprintf("评估 %s 至 %s · 预热从 %s\n<code>%s</code> · <code>%d/%d</code> 有效桶（<code>%.1f%%</code>） · 最长缺口 %s",
+			esc(i.time(ctx, from)), esc(i.time(ctx, to)), esc(i.time(ctx, warm)), esc(q.Policy), primary.Quality.Buckets, primary.Quality.ExpectedBuckets, 100*primary.Quality.Coverage, primary.Quality.LongestGap.Round(time.Minute))
+		if q.Legacy {
+			headerMeta += "\n<i>已排除来源不明的旧样本。</i>"
+		}
+		i.analysisText = fmt.Sprintf("<code>%s</code> · <b>%s</b>\n<blockquote>%s</blockquote>\n<i>挂牌信号回放，价格变化为后续挂牌观察。</i>",
+			esc(r.Slug), esc(modeLabel(r)), headerMeta)
 	}
-	i.analysisText = fmt.Sprintf("<code>%s</code> · <b>%s</b>\n<blockquote>%s</blockquote>\n<i>挂牌信号回放，价格变化为后续挂牌观察。</i>",
-		esc(r.Slug), esc(modeLabel(r)), headerMeta)
 	if primary.Evaluated == 0 {
-		i.analysisText += "\n\n<i>数据不足，未取得有效挂牌。</i>"
+		i.analysisText += "\n\n<i>" + i.tr("数据不足，未取得有效挂牌。", "Insufficient data; no valid listings observed.") + "</i>"
 		return
 	}
 	for n, result := range results {
 		i.session.ReplayChoices = append(i.session.ReplayChoices, result.Options.Rule)
-		card := fmt.Sprintf("评估 <code>%d</code> · 基准就绪 <code>%d</code> · <b>信号 %d</b>（<code>%.2f/天</code>）\n抑制：冷却 <code>%d</code> · 同状态 <code>%d</code>",
-			result.Evaluated, result.Ready, len(result.Signals), result.DailyFrequency, result.CooldownSuppressed, result.StateSuppressed)
+		var card string
+		if i.english {
+			card = fmt.Sprintf("Evaluated <code>%d</code> · Ready <code>%d</code> · <b>Signals %d</b> (<code>%.2f/d</code>)\nSuppressed: cooldown <code>%d</code> · same state <code>%d</code>",
+				result.Evaluated, result.Ready, len(result.Signals), result.DailyFrequency, result.CooldownSuppressed, result.StateSuppressed)
+		} else {
+			card = fmt.Sprintf("评估 <code>%d</code> · 基准就绪 <code>%d</code> · <b>信号 %d</b>（<code>%.2f/天</code>）\n抑制：冷却 <code>%d</code> · 同状态 <code>%d</code>",
+				result.Evaluated, result.Ready, len(result.Signals), result.DailyFrequency, result.CooldownSuppressed, result.StateSuppressed)
+		}
 		if result.FirstWait != nil {
-			card += fmt.Sprintf("\n首个等待 <code>%s</code> · 均值 <code>%.1f</code> · 中位数 <code>%.1f</code> · 最优 <b>%d p</b>",
-				result.FirstWait.Round(time.Minute), result.Average, result.Median, result.Best)
-			if result.AverageDeviation != nil {
-				card += fmt.Sprintf(" · 较基准 <b>%+.1f%%</b>", 100**result.AverageDeviation)
+			if i.english {
+				card += fmt.Sprintf("\nFirst wait <code>%s</code> · Avg <code>%.1f</code> · Median <code>%.1f</code> · Best <b>%d p</b>",
+					result.FirstWait.Round(time.Minute), result.Average, result.Median, result.Best)
+				if result.AverageDeviation != nil {
+					card += fmt.Sprintf(" · vs baseline <b>%+.1f%%</b>", 100**result.AverageDeviation)
+				}
+			} else {
+				card += fmt.Sprintf("\n首个等待 <code>%s</code> · 均值 <code>%.1f</code> · 中位数 <code>%.1f</code> · 最优 <b>%d p</b>",
+					result.FirstWait.Round(time.Minute), result.Average, result.Median, result.Best)
+				if result.AverageDeviation != nil {
+					card += fmt.Sprintf(" · 较基准 <b>%+.1f%%</b>", 100**result.AverageDeviation)
+				}
 			}
 			for h, horizon := range domain.ReplayHorizons {
 				var sum float64
@@ -456,13 +687,25 @@ func (i *interaction) loadReplay(ctx context.Context) {
 					}
 				}
 				if count > 0 {
-					card += fmt.Sprintf("\n• %s 后挂牌 <code>%+.1f%%</code>（%d/%d）", horizon, 100*sum/float64(count), count, len(result.Signals))
+					if i.english {
+						card += fmt.Sprintf("\n• After %s <code>%+.1f%%</code> (%d/%d)", horizon, 100*sum/float64(count), count, len(result.Signals))
+					} else {
+						card += fmt.Sprintf("\n• %s 后挂牌 <code>%+.1f%%</code>（%d/%d）", horizon, 100*sum/float64(count), count, len(result.Signals))
+					}
 				} else {
-					card += fmt.Sprintf("\n• %s 后挂牌观察不足（0/%d）", horizon, len(result.Signals))
+					if i.english {
+						card += fmt.Sprintf("\n• After %s insufficient observations (0/%d)", horizon, len(result.Signals))
+					} else {
+						card += fmt.Sprintf("\n• %s 后挂牌观察不足（0/%d）", horizon, len(result.Signals))
+					}
 				}
 			}
 		}
-		i.analysisText += fmt.Sprintf("\n\n<b>方案 %d</b> · <code>%s</code>\n<blockquote>%s</blockquote>", n+1, esc(replayParams(result.Options.Rule)), card)
+		if i.english {
+			i.analysisText += fmt.Sprintf("\n\n<b>Option %d</b> · <code>%s</code>\n<blockquote>%s</blockquote>", n+1, esc(i.replayParamsText(result.Options.Rule)), card)
+		} else {
+			i.analysisText += fmt.Sprintf("\n\n<b>方案 %d</b> · <code>%s</code>\n<blockquote>%s</blockquote>", n+1, esc(i.replayParamsText(result.Options.Rule)), card)
+		}
 	}
 	if i.analysisKind == "replay-chart" {
 		var data chart.Series
@@ -485,7 +728,7 @@ func (i *interaction) loadReplay(ctx context.Context) {
 		i.analysisMedia, err = chart.Render(ctx, r.Slug+" | signal replay", string(r.WatchMode()), from.In(i.location(ctx)), to, data)
 		if err != nil {
 			i.bot.Log.Warn("replay_chart_failed", "error", err)
-			i.analysisText += "\n图表生成失败。"
+			i.analysisText += "\n" + i.tr("图表生成失败。", "Failed to render chart.")
 		}
 	}
 	if i.analysisKind == "replay-export" {
@@ -509,16 +752,20 @@ func (i *interaction) loadReplay(ctx context.Context) {
 }
 
 func (i *interaction) renderReplay(notice string) error {
-	text := "🧪 <b>策略回测</b>\n\n⏳ <i>" + esc(notice) + "</i>"
+	text := "🧪 <b>" + i.ui("策略回测") + "</b>\n\n⏳ <i>" + esc(i.ui(notice)) + "</i>"
 	if notice == "" {
-		text = "🧪 <b>策略回测</b> · " + i.analysisText
+		text = "🧪 <b>" + i.ui("策略回测") + "</b> · " + i.analysisText
 	}
 	rows := [][]choice{{button("⚙️ 调整回测设置", "replay-options"), button("✖ 取消", "replay-cancel")}}
 	if notice == "" {
 		rows = append(rows, []choice{button("⚖️ 比较参数", "replay-run replay-compare"), button("🖼 图表", "replay-run replay-chart"), button("📥 信号 CSV", "replay-run replay-export")})
-		if i.session.ReplayRevision > 0 {
+		if i.session.ReplayRevision > 0 && i.session.Replay.WatchMode() == i.session.Item.WatchMode() && i.session.Item.ComparableTo(i.session.Replay) {
 			for n, r := range i.session.ReplayChoices {
-				rows = append(rows, []choice{button(fmt.Sprintf("✅ 应用方案 %d · %s", n+1, replayParams(r)), "replay-apply "+strconv.Itoa(n))})
+				applyLabel := fmt.Sprintf("✅ 应用方案 %d · %s", n+1, i.replayParamsText(r))
+				if i.english {
+					applyLabel = fmt.Sprintf("✅ Apply #%d · %s", n+1, i.replayParamsText(r))
+				}
+				rows = append(rows, []choice{button(applyLabel, "replay-apply "+strconv.Itoa(n))})
 			}
 		}
 	}

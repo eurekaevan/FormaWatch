@@ -48,11 +48,11 @@ func displayName(item market.CatalogItem, locale string) string {
 
 func (i *interaction) item(ctx context.Context, slug string) (market.CatalogItem, error) {
 	if !slugPattern.MatchString(slug) {
-		return market.CatalogItem{}, fmt.Errorf("请输入有效的商品 slug，或使用 /search。")
+		return market.CatalogItem{}, fmt.Errorf("%s", i.tr("请输入有效的商品 slug，或使用 /search。", "Enter a valid item slug, or use /search."))
 	}
 	item, err := i.bot.Store.CatalogItem(ctx, slug)
 	if err != nil {
-		return item, fmt.Errorf("本地商品目录读取失败。")
+		return item, fmt.Errorf("%s", i.tr("本地商品目录读取失败。", "Failed to read local item catalog."))
 	}
 	if item.ID != "" {
 		return item, nil
@@ -62,10 +62,10 @@ func (i *interaction) item(ctx context.Context, slug string) (market.CatalogItem
 	item, err = i.bot.Market.CatalogItem(lookup, i.bot.query(slug, nil, "all"))
 	if err != nil {
 		i.bot.marketError(ctx, err)
-		return item, fmt.Errorf("商品不存在或市场暂时不可用。可使用 /search 查询本地目录。")
+		return item, fmt.Errorf("%s", i.tr("商品不存在或市场暂时不可用。可使用 /search 查询本地目录。", "Item not found or market unavailable. Use /search to browse the local catalog."))
 	}
 	if err = i.bot.Store.RememberCatalogItem(ctx, item); err != nil {
-		return item, fmt.Errorf("本地商品目录写入失败。")
+		return item, fmt.Errorf("%s", i.tr("本地商品目录写入失败。", "Failed to save item to local catalog."))
 	}
 	return item, nil
 }
@@ -178,7 +178,10 @@ func (i *interaction) search(ctx context.Context, query string, page int) error 
 		return err
 	}
 	if len(items) == 0 {
-		return i.view("📦 <b>本地商品目录尚未同步</b>\n<i>已知 slug 可直接使用</i> <code>/price slug</code> <i>查询。</i>", "search-input",
+		return i.view(i.tr(
+			"📦 <b>本地商品目录尚未同步</b>\n<i>已知 slug 可直接使用</i> <code>/price slug</code> <i>查询。</i>",
+			"📦 <b>Local item catalog not synced yet</b>\n<i>If you know the slug, run</i> <code>/price slug</code>.",
+		), "search-input",
 			[]choice{button("🔄 刷新目录", "refresh"), button("🏠 主菜单", "cmd start")})
 	}
 	found := matchItems(items, query)
@@ -269,7 +272,7 @@ func (i *interaction) rankView(ctx context.Context) error {
 		}
 	}
 	rows = append(rows, backCancel(i.searchBack()))
-	return i.view(fmt.Sprintf("⭐ <b>%s</b>\n<i>请选择 Rank <code>0–%d</code>，也可直接输入数字。</i>", esc(displayName(item, i.locale(ctx))), *item.MaxRank), "rank", rows...)
+	return i.view(fmt.Sprintf(i.tr("⭐ <b>%s</b>\n<i>请选择 Rank <code>0–%d</code>，也可直接输入数字。</i>", "⭐ <b>%s</b>\n<i>Choose Rank <code>0–%d</code> or send a number.</i>"), esc(displayName(item, i.locale(ctx))), *item.MaxRank), "rank", rows...)
 }
 func (i *interaction) selectRank(ctx context.Context, input string) error {
 	r := i.session.Draft
@@ -279,10 +282,10 @@ func (i *interaction) selectRank(ctx context.Context, input string) error {
 	}
 	n, ok := parseInt(input)
 	if item.MaxRank == nil {
-		return i.say("该商品没有 Rank，请省略 Rank 参数。")
+		return i.say(i.tr("该商品没有 Rank，请省略 Rank 参数。", "This item has no Rank; omit the rank parameter."))
 	}
 	if !ok || n < 0 || n > *item.MaxRank {
-		return i.say(fmt.Sprintf("请输入 0–%d 的 Rank。", *item.MaxRank))
+		return i.say(fmt.Sprintf(i.tr("请输入 0–%d 的 Rank。", "Enter a Rank from 0 to %d."), *item.MaxRank))
 	}
 	i.session.Draft.Rank = &n
 	return i.nextVariant(ctx, item)
@@ -299,70 +302,118 @@ func variants(item market.CatalogItem, r domain.Rule) []variantField {
 		{"amber_stars", item.MaxAmberStars, r.AmberStars}, {"cyan_stars", item.MaxCyanStars, r.CyanStars}}
 }
 func validateItem(item market.CatalogItem, r domain.Rule) error {
+	return validateItemLocalized(item, r, false)
+}
+func validateItemLocalized(item market.CatalogItem, r domain.Rule, english bool) error {
 	if r.PerTrade > 1 && (item.BulkTradable == nil || !*item.BulkTradable) {
+		if english {
+			return fmt.Errorf("this item does not support per_trade greater than 1")
+		}
 		return fmt.Errorf("此商品不支持 per_trade 大于 1。")
 	}
 	for _, field := range variants(item, r) {
 		switch {
 		case field.max == nil && field.value != nil:
+			if english {
+				return fmt.Errorf("item does not support %s", field.key)
+			}
 			return fmt.Errorf("商品不支持 %s。", field.key)
 		case field.max != nil && (field.value == nil || *field.value < 0 || *field.value > *field.max):
+			if english {
+				return fmt.Errorf("specify %s (0–%d)", field.key, *field.max)
+			}
 			return fmt.Errorf("请指定 %s（0–%d）。", field.key, *field.max)
 		}
 	}
 	if (len(item.Subtypes) > 0 && !slices.Contains(item.Subtypes, r.Subtype)) || (len(item.Subtypes) == 0 && r.Subtype != "") {
+		if english {
+			return fmt.Errorf("choose a supported subtype for this item")
+		}
 		return fmt.Errorf("请选择商品支持的 subtype。")
 	}
 	if r.Source == "top" && r.HasExtraVariant() {
+		if english {
+			return fmt.Errorf("this variant combination requires source=all")
+		}
 		return fmt.Errorf("该属性组合需使用 source=all。")
 	}
 	return nil
 }
+func (i *interaction) validateItem(item market.CatalogItem, r domain.Rule) error {
+	return validateItemLocalized(item, r, i.english)
+}
 func (i *interaction) nextVariant(ctx context.Context, item market.CatalogItem) error {
 	r := &i.session.Draft
 	var instructions []string
+	var rows [][]choice
 	for _, v := range variants(item, *r) {
 		if v.key != "rank" && v.max != nil && v.value == nil {
-			instructions = append(instructions, fmt.Sprintf("%s=0（范围 0–%d）", v.key, *v.max))
+			instructions = append(instructions, fmt.Sprintf(i.tr("%s=0（范围 0–%d）", "%s=0 (range 0–%d)"), v.key, *v.max))
+			label := i.ui(attributeLabel(v.key))
+			row := []choice{button(label+" 0", "variant "+v.key+"=0")}
+			if *v.max > 0 {
+				row = append(row, button(fmt.Sprintf("%s %d", label, *v.max), fmt.Sprintf("variant %s=%d", v.key, *v.max)))
+			}
+			rows = append(rows, row)
 		}
 	}
 	if len(item.Subtypes) > 0 && r.Subtype == "" {
 		instructions = append(instructions, "subtype="+strings.Join(item.Subtypes, " / "))
+		for _, sub := range item.Subtypes {
+			rows = append(rows, []choice{button(sub, "variant subtype="+sub)})
+		}
 	}
 	if len(instructions) > 0 {
 		back := "rank-view"
 		if item.MaxRank == nil {
 			back = i.searchBack()
 		}
-		return i.view("⚙️ <b>输入商品属性</b>\n<i>请发送以空格分隔的 字段=值：</i>\n<blockquote>"+esc(strings.Join(instructions, "\n"))+"</blockquote>", "variant", backCancel(back))
+		rows = append(rows, backCancel(back))
+		return i.view(i.tr(
+			"⚙️ <b>选择或输入商品属性</b>\n<i>可点击下方快捷选项，或发送以空格分隔的 字段=值：</i>\n<blockquote>",
+			"⚙️ <b>Choose or enter item attributes</b>\n<i>Tap a quick option below or send space-separated key=value pairs:</i>\n<blockquote>",
+		)+esc(strings.Join(instructions, "\n"))+"</blockquote>", "variant", rows...)
 	}
 	if r.HasExtraVariant() {
 		r.Source = "all"
 		i.session.ThresholdSource = "all"
 	}
-	if err := validateItem(item, *r); err != nil {
+	if err := i.validateItem(item, *r); err != nil {
 		return i.say(err.Error())
 	}
 	return i.watchMode()
 }
 func (i *interaction) variant(ctx context.Context, input string) error {
 	r := i.session.Draft
-	for _, field := range strings.Fields(input) {
-		key, _, _ := strings.Cut(field, "=")
-		if !slices.Contains([]string{"charges", "subtype", "amber_stars", "cyan_stars"}, key) {
-			return i.say("请输入所列的交易属性。")
-		}
-	}
-	if err := applyFields(&r, strings.Fields(input)); err != nil {
-		return i.say(err.Error())
-	}
 	item, err := i.item(ctx, r.Slug)
 	if err != nil {
 		return i.say(err.Error())
 	}
+	if sub, ok := strings.CutPrefix(strings.TrimSpace(input), "subtype="); ok && !strings.Contains(sub, "=") {
+		r.Subtype = sub
+	} else {
+		fields := strings.Fields(input)
+		for _, field := range fields {
+			key, _, _ := strings.Cut(field, "=")
+			if !slices.Contains([]string{"charges", "subtype", "amber_stars", "cyan_stars"}, key) {
+				return i.say(i.tr("请输入所列的交易属性。", "Enter one of the listed variant attributes."))
+			}
+		}
+		if err := applyFields(&r, fields); err != nil {
+			return i.say(i.formatRuleError(err))
+		}
+	}
 	r.Source = "all"
-	if err := validateItem(item, r); err != nil {
-		return i.say(err.Error())
+	if len(item.Subtypes) > 0 && r.Subtype != "" && !slices.Contains(item.Subtypes, r.Subtype) {
+		return i.say(i.tr("请选择商品支持的 subtype。", "Choose a supported subtype for this item."))
+	}
+	for _, field := range variants(item, r) {
+		if field.max == nil && field.value != nil {
+			return i.say(fmt.Sprintf(i.tr("商品不支持 %s。", "Item does not support %s."), field.key))
+		}
+		if field.max != nil && field.value != nil && (*field.value < 0 || *field.value > *field.max) {
+			return i.say(fmt.Sprintf(i.tr("请指定 %s（0–%d）。", "Specify %s (0–%d)."), field.key, *field.max))
+		}
 	}
 	i.session.Draft = r
 	return i.nextVariant(ctx, item)

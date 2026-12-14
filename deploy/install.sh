@@ -831,9 +831,9 @@ check_absolute_db_path() {
             line = $0
             sub(/[[:space:]]*#.*/, "", line)
         }
-        line ~ /^[[:space:]]*\[[[:space:]]*database[[:space:]]*\][[:space:]]*$/ { in_db = 1; next }
+        line ~ /^[[:space:]]*\[[[:space:]]*("database"|'\''database'\''|database)[[:space:]]*\][[:space:]]*$/ { in_db = 1; next }
         line ~ /^[[:space:]]*\[/ { in_db = 0; next }
-        line ~ /^[[:space:]]*database[[:space:]]*\.[[:space:]]*("path"|'\''path'\''|path)[[:space:]]*=/ {
+        line ~ /^[[:space:]]*("database"|'\''database'\''|database)[[:space:]]*\.[[:space:]]*("path"|'\''path'\''|path)[[:space:]]*=/ {
             found = 1
             if (line ~ /=[[:space:]]*("""|'\'''\'''\''|"|'\'')\//) abs = 1
             next
@@ -911,8 +911,22 @@ ensure_credential() (
     tmp=$(mktemp -- "$credentials/.credential.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
     local raw_value
-    raw_value=$(env -u CREDENTIALS_DIRECTORY systemd-ask-password "$2" | tr -d '\r\n')
-    [[ -n $raw_value ]] || fail "Empty value for $1."
+    while true; do
+        raw_value=$(env -u CREDENTIALS_DIRECTORY systemd-ask-password "$2" | tr -d '\r\n')
+        if [[ -z $raw_value ]]; then
+            printf '输入不能为空，请重试。\n' >&2
+            continue
+        fi
+        if [[ $1 == telegram_token ]] && [[ $raw_value != *:* || $raw_value =~ [[:space:]] ]]; then
+            printf 'Bot Token 格式无效（应包含冒号且无空白），请重试。\n' >&2
+            continue
+        fi
+        if [[ $1 == telegram_chat_id ]] && [[ ! $raw_value =~ ^-?[1-9][0-9]{0,18}$ ]]; then
+            printf 'Chat ID 须为非零数字，请重试。\n' >&2
+            continue
+        fi
+        break
+    done
     printf '%s\n' "$raw_value" > "$tmp"
     ln -T -- "$tmp" "$path"
 )
@@ -954,9 +968,13 @@ ask() {
     done
 }
 
+valid_private_id() {
+    [[ $1 =~ ^[1-9][0-9]{0,15}$ ]] && (( 10#$1 < 4503599627370496 ))
+}
+
 wizard() {
     local candidate="$deploy_dir/../formawatch" platform cross source status interval cooldown days zone
-    local sample realtime execution admin interactive=true recipient token version boot
+    local sample sample_default realtime execution admin interactive=true recipient token version boot
     [[ -t 0 ]] || fail '请在交互终端中运行安装向导。'
     ! exists "$bin" && ! exists "$conf" && ! exists "$credentials" && ! exists "$state_dir" ||
         fail '检测到已有安装或数据。请检查现有配置，升级请用 upgrade。'
@@ -978,12 +996,15 @@ wizard() {
         printf '%s\n' "$recipient" > "$wizard_dir/telegram_chat_id"
         admin=
         if $interactive; then
-            if [[ $recipient =~ ^[1-9][0-9]{0,15}$ ]] && [[ $(ask '确认通知目标是你本人的私聊，授权此 ID 管理？(y/n)' n 'y|n') == y ]]; then
+            if valid_private_id "$recipient" && [[ $(ask '确认通知目标是你本人的私聊，授权此 ID 管理？(y/n)' n 'y|n') == y ]]; then
                 admin=$recipient
             else
-                read -r -s -p '管理员私聊用户 ID（正整数，隐藏） ' admin || fail '输入中断。'
-                printf '\n'
-                if [[ ! $admin =~ ^[1-9][0-9]{0,15}$ ]]; then printf '无效的管理员 ID。\n'; continue; fi
+                while true; do
+                    read -r -s -p '管理员私聊用户 ID（正整数，隐藏） ' admin || fail '输入中断。'
+                    printf '\n'
+                    if valid_private_id "$admin"; then break; fi
+                    printf '无效的管理员 ID（须为小于 2^52 的正整数），请重试。\n'
+                done
             fi
         fi
         cat > "$wizard_dir/config" <<TOML
@@ -997,33 +1018,58 @@ TOML
         [[ $(ask '请检查凭据、网络和 webhook。重新输入？(y/n)' y 'y|n') == y ]] || fail '已取消安装。'
     done
     cp "$wizard_dir/config" "$wizard_dir/base"
+    platform=pc cross=true source=all status=online interval=60s cooldown=1h days=90 zone=UTC realtime=false execution=polling
     while true; do
         cp "$wizard_dir/base" "$wizard_dir/config"
-        platform=pc cross=true source=all status=online interval=60s cooldown=1h days=90 zone=UTC realtime=false execution=polling
-        printf '默认 PC 跨平台 · 全部订单 · 网站或游戏内在线 · 每 60 秒采样 · 冷却 1 小时 · 保留 90 天 · UTC · 周期监控。\n'
+        printf '当前设置：%s · 跨平台 %s · %s · %s · 间隔 %s · 冷却 %s · 保留 %s 天 · %s · %s。\n' \
+            "$platform" "$cross" "$source" "$status" "$interval" "$cooldown" "$days" "$zone" "$execution"
         if [[ $(ask '自定义以上参数？(y/n)' n 'y|n') == y ]]; then
-            platform=$(ask '平台 pc/ps4/xbox/switch/mobile' pc 'pc|ps4|xbox|switch|mobile')
+            platform=$(ask '平台 pc/ps4/xbox/switch/mobile' "$platform" 'pc|ps4|xbox|switch|mobile')
             if [[ $platform == switch ]]; then cross=false
-            elif [[ $(ask '跨平台交易？(y/n)' y 'y|n') == n ]]; then cross=false; fi
-            source=$(ask '订单 all 全部 / top 有限样本' all 'all|top')
-            if [[ $source == all ]]; then
-                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限 / offline 离线' online 'online|ingame|any|offline')
             else
-                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限' online 'online|ingame|any')
+                local cross_default=y
+                [[ $cross == true ]] || cross_default=n
+                if [[ $(ask '跨平台交易？(y/n)' "$cross_default" 'y|n') == y ]]; then cross=true; else cross=false; fi
             fi
-            interval=$(ask '采样间隔（10s 至 168h）' 60s '[0-9]+[smh]')
-            cooldown=$(ask '告警冷却（0s 至 8760h）' 1h '[0-9]+[smh]')
-            days=$(ask '数据保留天数（1 至 3650）' 90 '[1-9][0-9]{0,3}')
-            zone=$(ask 'Telegram 显示时区，例如 Asia/Taipei' UTC '[A-Za-z0-9_+/-]+')
-            if [[ $(ask '启用 WebSocket 并为支持的规则默认使用混合监控？(y/n)' n 'y|n') == y ]]; then
+            source=$(ask '订单 all 全部 / top 有限样本' "$source" 'all|top')
+            if [[ $source == all ]]; then
+                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限 / offline 离线' "$status" 'online|ingame|any|offline')
+            else
+                local status_default=$status
+                [[ $status_default != offline ]] || status_default=online
+                status=$(ask '监控 online 网站或游戏内 / ingame 游戏内 / any 不限' "$status_default" 'online|ingame|any')
+            fi
+            interval=$(ask '采样间隔（10s 至 168h，如 60s、1m30s）' "$interval" '([0-9]+[smh])+')
+            cooldown=$(ask '告警冷却（0s 至 8760h，如 0s、5m、1h）' "$cooldown" '0|([0-9]+[smh])+')
+            while true; do
+                days=$(ask '数据保留天数（1 至 3650）' "$days" '[1-9][0-9]{0,3}')
+                if (( 10#$days >= 1 && 10#$days <= 3650 )); then break; fi
+                printf '保留天数须在 1 至 3650 之间。\n' >&2
+            done
+            while true; do
+                zone=$(ask 'Telegram 显示时区，例如 Asia/Taipei' "$zone" '[A-Za-z0-9_+/-]+')
+                if [[ $zone != Local ]]; then break; fi
+                printf '请使用明确的 IANA 时区名（不能为 Local）。\n' >&2
+            done
+            local rt_default=n
+            [[ $realtime == false ]] || rt_default=y
+            if [[ $(ask '启用 WebSocket 并为支持的规则默认使用混合监控？(y/n)' "$rt_default" 'y|n') == y ]]; then
                 realtime=true
                 execution=hybrid
+            else
+                realtime=false
+                execution=polling
             fi
         fi
-        sample=$(ask '导入示例监控？翻滚防护 0 级卖价 ≤ 15p (y/n)' n 'y|n')
+        sample_default=n
+        if ! $interactive; then sample_default=y; fi
+        sample=$(ask '导入示例监控？翻滚防护 0 级卖价 ≤ 15p (y/n)' "$sample_default" 'y|n')
         if ! $interactive && [[ $sample == n ]]; then
-            printf '纯通知模式需要示例监控，也可退出后使用自定义配置。\n'
-            continue
+            if [[ $(ask '纯通知模式需要示例监控。改用示例监控？(y 导入 / n 取消安装)' y 'y|n') == y ]]; then
+                sample=y
+            else
+                fail '已取消安装。'
+            fi
         fi
         boot=$(ask '开机启动？(y/n)' y 'y|n')
         cat >> "$wizard_dir/config" <<TOML
@@ -1059,7 +1105,7 @@ target_platinum = 15
 TOML
         fi
         if "$candidate" validate --config "$wizard_dir/config"; then break; fi
-        printf '参数无效，请重新填写监控设置。\n'
+        printf '参数无效，已保留当前输入，请修正后再试。\n'
     done
     printf '%s\n' "平台 $platform · 跨平台 $cross · $source · $status · $execution" \
         "间隔 $interval · 冷却 $cooldown · 保留 $days 天 · 时区 $zone" \
@@ -1119,6 +1165,9 @@ manage() {
             chmod 0750 "$stage"
             chmod 0640 "$candidate"
             diagnose_preflight "$bin" "$candidate" || fail '预检未通过，原配置保持不变。'
+            if exists "$db" && grep -Eq '^[[:space:]]*\[\[watch\]\]' "$candidate"; then
+                printf '提示：数据库已初始化，TOML 中的 [[watch]] 仅在首次安装时导入，运行中规则请在 Telegram 中管理。\n'
+            fi
             [[ $(ask '保存设置并重启正在运行的服务？(y/n)' n 'y|n') == y ]] || fail '已取消。'
             previous=$(mktemp "$backups/config-$(date -u +%Y%m%d%H%M%S)-XXXXXXXX")
             cp -p -- "$conf" "$previous"

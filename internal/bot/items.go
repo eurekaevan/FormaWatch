@@ -44,15 +44,15 @@ func filterDescription(r domain.Rule) string {
 		strings.ToUpper(r.Platform), crossplay, filterStatus(r.Status), r.MinQuantity, sourceLabel(r.Query().Source))
 }
 
-func attributes(r domain.Rule) string {
+func (i *interaction) attributes(r domain.Rule) string {
 	var text []string
 	for _, a := range variants(market.CatalogItem{}, r) {
 		if a.value != nil {
-			text = append(text, fmt.Sprintf("%s %d", attributeLabel(a.key), *a.value))
+			text = append(text, fmt.Sprintf("%s %d", i.ui(attributeLabel(a.key)), *a.value))
 		}
 	}
 	if r.Subtype != "" {
-		text = append(text, "变体 "+trim(r.Subtype, 40))
+		text = append(text, i.tr("变体 ", "Variant ")+trim(r.Subtype, 40))
 	}
 	return strings.Join(text, " · ")
 }
@@ -114,11 +114,47 @@ func (i *interaction) nextAttribute(ctx context.Context, item market.CatalogItem
 	return i.quoteItem(ctx, false)
 }
 
+func itemAttributeOrder(item market.CatalogItem) []string {
+	var fields []string
+	if item.MaxRank != nil {
+		fields = append(fields, "rank")
+	}
+	if item.MaxCharges != nil {
+		fields = append(fields, "charges")
+	}
+	if item.MaxAmberStars != nil {
+		fields = append(fields, "amber_stars")
+	}
+	if item.MaxCyanStars != nil {
+		fields = append(fields, "cyan_stars")
+	}
+	if len(item.Subtypes) > 0 {
+		fields = append(fields, "subtype")
+	}
+	return fields
+}
+
+func clearRuleAttribute(r *domain.Rule, field string) {
+	switch field {
+	case "rank":
+		r.Rank = nil
+	case "charges":
+		r.Charges = nil
+	case "amber_stars":
+		r.AmberStars = nil
+	case "cyan_stars":
+		r.CyanStars = nil
+	case "subtype":
+		r.Subtype = ""
+	}
+}
+
 func (i *interaction) attributePage(ctx context.Context, item market.CatalogItem, field string) error {
 	title := "⚙️ <b>" + esc(displayName(item, i.locale(ctx))) + "</b>\n选择" + esc(attributeLabel(field))
 	if i.english {
 		title = "⚙️ <b>" + esc(displayName(item, "en")) + "</b>\nSelect " + i.ui(attributeLabel(field))
 	}
+	i.session.FilterDraft = field
 	var rows [][]choice
 	if field == "subtype" {
 		for _, v := range item.Subtypes {
@@ -133,16 +169,12 @@ func (i *interaction) attributePage(ctx context.Context, item market.CatalogItem
 			if *a.max > 0 {
 				first = append(first, button(fmt.Sprint(*a.max), "item-attr-value "+field+" "+strconv.Itoa(*a.max)))
 			}
-			if *a.max > 1 {
-				first = append(first, button("✏️ 其他等级", "item-attr-input "+field))
-			}
 			rows = append(rows, first)
 			if i.english {
-				title += fmt.Sprintf(" <i>(0–%d, or enter a number)</i>", *a.max)
+				title += fmt.Sprintf(" <i>(0–%d, or send a number directly)</i>", *a.max)
 			} else {
-				title += fmt.Sprintf("<i>（0–%d，可直接输入数字）</i>", *a.max)
+				title += fmt.Sprintf("<i>（0–%d，可直接发送数字）</i>", *a.max)
 			}
-			i.session.FilterDraft = field
 		}
 	}
 	rows = append(rows, []choice{button("⬅ 返回", "item-back"), button("🏠 主菜单", "cmd start")})
@@ -161,7 +193,7 @@ func (i *interaction) setAttribute(ctx context.Context, field, value string) err
 	}
 	if field == "subtype" {
 		if !slices.Contains(item.Subtypes, value) {
-			return i.say("请选择商品支持的变体。")
+			return i.say(i.tr("请选择商品支持的变体。", "Choose a supported variant for this item."))
 		}
 		r.Subtype = value
 	} else {
@@ -173,13 +205,13 @@ func (i *interaction) setAttribute(ctx context.Context, field, value string) err
 			}
 		}
 		if !valid {
-			return i.say("请输入页面范围内的整数。")
+			return i.say(i.tr("请输入页面范围内的整数。", "Enter an integer within the allowed range."))
 		}
 		if err := applyFields(&r, []string{field + "=" + value}); err != nil {
-			return i.say(err.Error())
+			return i.say(i.formatRuleError(err))
 		}
 	}
-	i.session.Item, i.session.Quote = r, nil
+	i.session.Item, i.session.Quote, i.session.RuleReturn = r, nil, ""
 	return i.nextAttribute(ctx, item)
 }
 
@@ -316,7 +348,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 	if err != nil {
 		return i.say(err.Error())
 	}
-	attributesReady := validateItem(item, r) == nil
+	attributesReady := i.validateItem(item, r) == nil
 	if !attributesReady && i.session.RuleReturn == "" {
 		return i.nextAttribute(ctx, item)
 	}
@@ -335,7 +367,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 	}
 	locale := i.locale(ctx)
 	text := "💎 <b>" + esc(displayName(item, locale)) + "</b>"
-	if attr := attributes(r); attr != "" {
+	if attr := i.attributes(r); attr != "" {
 		text += " · <code>" + esc(attr) + "</code>"
 	}
 	var contact []choice
@@ -450,7 +482,7 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 		count++
 		if w.EquivalentTo(candidate) && low.action == "quick-low" {
 			low = ruleChoice(w, "📋 查看监控", "detail")
-			statusNotes = append(statusNotes, "📉 新低价监控 · "+esc(lifecycleLabel(w)))
+			statusNotes = append(statusNotes, i.tr("📉 新低价监控 · ", "📉 New low watch · ")+esc(i.ui(lifecycleLabel(w))))
 		}
 	}
 	favorite := "⭐ 收藏商品"
@@ -458,10 +490,18 @@ func (i *interaction) itemPage(ctx context.Context, notice string) error {
 		favorite = "★ 取消收藏"
 	}
 	if count > 0 {
-		statusNotes = append(statusNotes, fmt.Sprintf("📌 此交易变体有 %d 条监控。", count))
+		if i.english {
+			unit := "watches"
+			if count == 1 {
+				unit = "watch"
+			}
+			statusNotes = append(statusNotes, fmt.Sprintf("📌 %d %s on this variant.", count, unit))
+		} else {
+			statusNotes = append(statusNotes, fmt.Sprintf("📌 此交易变体有 %d 条监控。", count))
+		}
 	}
 	if !attributesReady {
-		statusNotes = append(statusNotes, "<i>沿用原监控的属性范围。选择具体交易属性后可新建监控或收藏。</i>")
+		statusNotes = append(statusNotes, i.tr("<i>沿用原监控的属性范围。选择具体交易属性后可新建监控或收藏。</i>", "<i>Using the original watch's variant scope. Choose specific attributes to create a watch or favorite.</i>"))
 	}
 	if len(statusNotes) > 0 {
 		text += "\n\n" + strings.Join(statusNotes, "\n")
@@ -540,27 +580,27 @@ func (i *interaction) quickWatch(ctx context.Context, side string, target int) e
 		err = i.bot.Config.ValidateRule(r)
 	}
 	if err == nil {
-		err = validateItem(item, r)
+		err = i.validateItem(item, r)
 	}
 	if err != nil {
-		return i.say("未创建监控。" + err.Error())
+		return i.say(i.ui("未创建监控。") + i.formatRuleError(err))
 	}
 	r = i.withDefaultExecution(ctx, r)
 	i.change = &storage.RuleChange{Rule: r, Unique: true, Limit: i.bot.Config.Telegram.MaxRules}
 	i.session.Draft = domain.Rule{}
 	fresh := r
 	fresh.Revision = 1
-	label := modeLabel(r)
-	text := fmt.Sprintf("✅ <b>%s</b> · <code>%s</code>\n<blockquote>%s · 周期 <code>%s</code>", esc(displayName(item, i.locale(ctx))), esc(label), esc(i.filterLabel(r)), esc(r.Interval.String()))
+	label := i.ui(modeLabel(r))
+	text := fmt.Sprintf(i.tr("✅ <b>%s</b> · <code>%s</code>\n<blockquote>%s · 周期 <code>%s</code>", "✅ <b>%s</b> · <code>%s</code>\n<blockquote>%s · Interval <code>%s</code>"), esc(displayName(item, i.locale(ctx))), esc(label), esc(i.filterLabel(r)), esc(r.Interval.String()))
 	if target == 0 {
-		text += "\n监控已创建，等待首次有效价格采样。</blockquote>"
+		text += i.tr("\n监控已创建，等待首次有效价格采样。</blockquote>", "\nWatch created. Waiting for the first valid price sample.</blockquote>")
 	} else {
-		text += fmt.Sprintf("\n监控已创建 · <b>目标 %d p</b></blockquote>", target)
+		text += fmt.Sprintf(i.tr("\n监控已创建 · <b>目标 %d p</b></blockquote>", "\nWatch created · <b>Target %d p</b></blockquote>"), target)
 	}
 	locale := i.locale(ctx)
 	i.resolveRule = func(existing domain.Rule) {
 		// This renderer only uses the transaction's rule snapshot.
-		_ = i.ruleConfirmation(existing, "📌 <b>"+esc(displayName(item, locale))+"</b>\n<blockquote>已有等价监控 · "+esc(lifecycleLabel(existing))+"</blockquote>", false)
+		_ = i.ruleConfirmation(existing, fmt.Sprintf(i.tr("📌 <b>%s</b>\n<blockquote>已有等价监控 · %s</blockquote>", "📌 <b>%s</b>\n<blockquote>Matching watch already exists · %s</blockquote>"), esc(displayName(item, locale)), esc(i.ui(lifecycleLabel(existing)))), false)
 	}
 	return i.ruleConfirmation(fresh, text, true)
 }
@@ -612,7 +652,7 @@ func (i *interaction) ordersPage(ctx context.Context, source string, page int) e
 	i.orderSource, i.orderPage = source, page
 	if i.bot.quotes != nil {
 		i.orderRequested = true
-		return i.view("⏳ <b>正在获取订单…</b>", "orders-loading", []choice{button("⬅ 返回商品", "item"), button("🏠 主菜单", "cmd start")})
+		return i.view(i.tr("⏳ <b>正在获取订单…</b>", "⏳ <b>Fetching orders…</b>"), "orders-loading", []choice{button("⬅ 返回商品", "item"), button("🏠 主菜单", "cmd start")})
 	}
 	i.loadOrders(ctx)
 	return i.renderOrders(ctx, "")
@@ -626,7 +666,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 	}
 	if i.orderFailed || notice != "" {
 		if notice == "" {
-			notice = "暂时无法获取订单。"
+			notice = i.tr("暂时无法获取订单。", "Unable to fetch orders right now.")
 		}
 		return i.view("⚠️ <b>"+esc(notice)+"</b>", "item-orders", []choice{button("🔄 重试", command+" "+source+" "+strconv.Itoa(page)), button("⬅ 返回商品", "item")})
 	}
@@ -644,10 +684,10 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		return i.say(err.Error())
 	}
 	locale := i.locale(ctx)
-	text := fmt.Sprintf("📋 <b>%s</b> · <code>%d</code> 条 · %d/%d 页\n<i>%s · 采集 %s",
-		esc(displayName(item, locale)), len(orders), page+1, last+1, esc(sourceLabel(r.Query().Source)), esc(i.time(ctx, sample.At)))
+	text := fmt.Sprintf(i.tr("📋 <b>%s</b> · <code>%d</code> 条 · %d/%d 页\n<i>%s · 采集 %s", "📋 <b>%s</b> · <code>%d</code> orders · Page %d/%d\n<i>%s · Collected %s"),
+		esc(displayName(item, locale)), len(orders), page+1, last+1, esc(i.ui(sourceLabel(r.Query().Source))), esc(i.time(ctx, sample.At)))
 	if sample.Cached {
-		text += " · 缓存"
+		text += i.tr(" · 缓存", " · Cached")
 	}
 	text += "</i>"
 	var rows [][]choice
@@ -658,10 +698,10 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		if o.Side == "buy" {
 			badge = "🟢"
 		}
-		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%s</b> · %s · %s · 库存 <code>%d</code>",
+		lines = append(lines, fmt.Sprintf("%d. %s %s <b>%s</b> · %s · %s · "+i.ui("库存")+" <code>%d</code>",
 			start+n+1, badge, i.ui(sideLabel(o.Side)), listingPrice(&o.Platinum, o.PerTrade, locale), esc(trim(o.User.Name, 64)), esc(i.ui(statusLabel(o.User.Status))), o.Quantity))
 		trade := domain.TradeCommand(item.Name("en"), o)
-		if btn, ok := copyContact(fmt.Sprintf("复制 #%d · %s %d p", start+n+1, sideLabel(o.Side), o.Platinum), trade); ok {
+		if btn, ok := copyContact(fmt.Sprintf(i.tr("复制 #%d · %s %d p", "Copy #%d · %s %d p"), start+n+1, i.ui(sideLabel(o.Side)), o.Platinum), trade); ok {
 			copies = append(copies, btn)
 			if len(copies) == 2 {
 				rows = append(rows, copies)
@@ -673,7 +713,7 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 		rows = append(rows, copies)
 	}
 	if len(orders) == 0 {
-		text += "\n\n<i>没有符合筛选条件的订单。</i>"
+		text += i.tr("\n\n<i>没有符合筛选条件的订单。</i>", "\n\n<i>No orders match the current filter.</i>")
 	} else {
 		text += "\n\n<blockquote>" + strings.Join(lines, "\n") + "</blockquote>"
 	}
@@ -691,33 +731,32 @@ func (i *interaction) renderOrders(ctx context.Context, notice string) error {
 
 func (i *interaction) applyQuoteFilter(ctx context.Context, fields []string) error {
 	r := i.session.Item
-	if !r.WatchMode().Intelligent() {
-		r.ID, r.Mode, r.Side, r.Target = "quote", domain.Threshold, "sell", 1
-		r.PerTrade, r.Signal = 0, domain.SignalPolicy{}
-	}
-	r.Execution, r.Priority = "", 0
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
 		if !slices.Contains([]string{"platform", "crossplay", "status", "min_quantity", "source"}, key) {
-			return i.say("请选择报价过滤条件。")
+			return i.say(i.tr("请选择报价过滤条件。", "Choose a quote filter option."))
 		}
 	}
 	err := applyFields(&r, fields)
 	if err == nil {
-		err = i.bot.Config.ValidateRule(r)
+		check := r
+		check.ID, check.Mode, check.Side, check.Target = "quote", domain.Threshold, "sell", 1
+		check.PerTrade, check.Signal, check.Execution, check.Priority = 0, domain.SignalPolicy{}, "", 0
+		err = i.bot.Config.ValidateRule(check)
 	}
 	item, itemErr := i.item(ctx, r.Slug)
 	if itemErr != nil {
 		return i.say(itemErr.Error())
 	}
 	if err == nil && i.session.RuleReturn == "" {
-		err = validateItem(item, r)
+		err = i.validateItem(item, r)
 	} else if err == nil && r.Source == "top" && r.HasExtraVariant() {
-		err = fmt.Errorf("该属性组合需使用 source=all。")
+		err = fmt.Errorf("%s", i.tr("该属性组合需使用 source=all。", "this variant combination requires source=all"))
 	}
 	if err != nil {
-		return i.say(err.Error())
+		return i.say(i.formatRuleError(err))
 	}
+	r.Execution, r.Priority = "", 0
 	for _, field := range fields {
 		key, _, _ := strings.Cut(field, "=")
 		i.session.ItemFilters = slices.DeleteFunc(i.session.ItemFilters, func(v string) bool { return strings.HasPrefix(v, key+"=") })
@@ -736,10 +775,25 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 	case "item-refresh":
 		return i.quoteItem(ctx, true)
 	case "item-back":
+		if i.session.Step == "item-attrs" {
+			return i.itemPage(ctx, "")
+		}
 		if i.session.Step == "item-attr-input" || i.session.Step == "item-attr" {
 			item, err := i.item(ctx, r.Slug)
-			if err == nil && validateItem(item, r) == nil {
-				return i.itemPage(ctx, "")
+			if err == nil {
+				order := itemAttributeOrder(item)
+				if validateItem(item, r) == nil {
+					if len(order) >= 2 {
+						return i.itemAction(ctx, "item-attrs", "")
+					}
+					return i.itemPage(ctx, "")
+				}
+				if idx := slices.Index(order, i.session.FilterDraft); idx > 0 {
+					prev := order[idx-1]
+					clearRuleAttribute(&i.session.Item, prev)
+					i.session.Quote = nil
+					return i.attributePage(ctx, item, prev)
+				}
 			}
 		}
 		if i.session.ItemReturn == "" {
@@ -769,38 +823,48 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 		if len(item.Subtypes) > 0 {
 			rows = append(rows, []choice{button("变体", "item-attr subtype")})
 		}
-		return i.view("⚙️ <b>选择要调整的交易属性</b>", "item-attrs", append(rows, []choice{button("⬅ 返回商品", "item")})...)
+		return i.view(i.tr("⚙️ <b>选择要调整的交易属性</b>", "⚙️ <b>Choose an attribute to change</b>"), "item-attrs", append(rows, []choice{button("⬅ 返回商品", "item")})...)
 	case "item-attr-value":
 		key, value, _ := strings.Cut(arg, " ")
 		return i.setAttribute(ctx, key, value)
 	case "item-attr-input":
 		i.session.FilterDraft = arg
-		return i.view("✏️ <b>输入属性数值</b>\n<i>请输入所选属性的数值。</i>", "item-attr-input", []choice{button("⬅ 返回", "item-attr "+arg)})
+		label := i.ui(attributeLabel(arg))
+		if label == "" {
+			label = i.tr("属性", "attribute")
+		}
+		return i.view(fmt.Sprintf(i.tr("✏️ <b>输入%s数值</b>\n<i>请输入所选属性的数值。</i>", "✏️ <b>Enter %s value</b>\n<i>Send a numeric value for the selected attribute.</i>"), esc(label)), "item-attr-input", []choice{button("⬅ 返回", "item-attr "+arg)})
 	case "item-orders":
 		source, num, _ := strings.Cut(arg, " ")
 		page, _ := parseInt(num)
 		return i.ordersPage(ctx, source, page)
 	case "item-filters":
-		return i.view("🎛 <b>报价过滤</b>\n<blockquote>"+esc(i.filterLabel(r))+"</blockquote>",
+		sourceRow := []choice{button(markSelected(r.Source == "all", "完整可见订单"), "item-filter source=all")}
+		if !r.HasExtraVariant() && r.Status != "offline" {
+			sourceRow = append(sourceRow, button(markSelected(r.Source == "top", "有限样本"), "item-filter source=top"))
+		}
+		sourceRow = append(sourceRow, button("⬅ 返回商品", "item"))
+		var crossRow []choice
+		if r.Platform != "switch" {
+			crossRow = append(crossRow, button(markSelected(r.Crossplay, "开启跨平台"), "item-filter crossplay=true"))
+		}
+		crossRow = append(crossRow, button(markSelected(!r.Crossplay, "关闭跨平台"), "item-filter crossplay=false"), button("📦 最低库存", "item-filter-input"))
+		return i.view("🎛 <b>"+i.ui("报价过滤")+"</b>\n<blockquote>"+esc(i.filterLabel(r))+"</blockquote>",
 			"item-filters",
 			[]choice{button(markSelected(r.Platform == "pc", "PC"), "item-filter platform=pc"),
 				button(markSelected(r.Platform == "ps4", "PlayStation"), "item-filter platform=ps4"),
 				button(markSelected(r.Platform == "xbox", "Xbox"), "item-filter platform=xbox"),
 				button(markSelected(r.Platform == "switch", "Switch"), "item-filter platform=switch crossplay=false"),
 				button(markSelected(r.Platform == "mobile", "移动端"), "item-filter platform=mobile")},
-			[]choice{button(markSelected(r.Crossplay, "开启跨平台"), "item-filter crossplay=true"),
-				button(markSelected(!r.Crossplay, "关闭跨平台"), "item-filter crossplay=false"),
-				button("📦 最低库存", "item-filter-input")},
+			crossRow,
 			[]choice{button(markSelected(r.Status == "ingame", "游戏内"), "item-filter status=ingame"),
 				button(markSelected(r.Status == "online", "在线"), "item-filter status=online"),
 				button(markSelected(r.Status == "any", "不限"), "item-filter status=any"),
 				button(markSelected(r.Status == "offline", "离线"), "item-filter status=offline source=all")},
-			[]choice{button(markSelected(r.Source == "all", "完整可见订单"), "item-filter source=all"),
-				button(markSelected(r.Source == "top", "有限样本"), "item-filter source=top"),
-				button("⬅ 返回商品", "item")})
+			sourceRow)
 	case "item-filter-input":
 		i.session.FilterDraft = "min_quantity"
-		return i.view("📦 <b>最低库存件数</b>\n<i>请输入最低库存件数（1–9999）。</i>", "item-filter-input", backCancel("item-filters"))
+		return i.view(i.tr("📦 <b>最低库存件数</b>\n<i>请输入最低库存件数（1–9999）。</i>", "📦 <b>Minimum stock</b>\n<i>Send a minimum stock quantity (1–9999).</i>"), "item-filter-input", backCancel("item-filters"))
 	case "item-filter":
 		return i.applyQuoteFilter(ctx, strings.Fields(arg))
 	case "quick-low":
@@ -814,12 +878,20 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 		i.session.Mode, i.session.Draft, i.session.ThresholdSource = "watch", draft, draft.Source
 		return i.watchMode()
 	case "quick-target":
-		return i.view("🎯 <b>设置目标价</b>\n<i>请选择你的交易方向：</i>", "quick-target",
+		return i.view(i.tr("🎯 <b>设置目标价</b>\n<i>请选择你的交易方向：</i>", "🎯 <b>Set target price</b>\n<i>Choose your side:</i>"), "quick-target",
 			[]choice{button("🟢 我要买入 · 卖价 ≤ 目标价", "quick-side sell"), button("🔵 我要卖出 · 买价 ≥ 目标价", "quick-side buy")},
 			[]choice{button("⚙️ 高级创建", "advanced-watch"), button("⬅ 返回商品", "item")})
 	case "quick-side":
 		i.session.Draft = domain.Rule{Side: arg}
-		return i.view("🎯 <b>输入目标价格</b>\n<i>请输入目标白金价格（1–900000 p）。</i>", "quick-price", backCancel("quick-target"))
+		hint := i.tr("请输入目标白金价格（1–900000 p）。", "Send a target price in platinum (1–900000 p).")
+		if q := i.session.Quote; q != nil {
+			if arg == "sell" && q.Prices.Sell.Count > 0 && q.Prices.Sell.Min != nil {
+				hint = fmt.Sprintf(i.tr("当前最低卖价 <code>%d p</code>，请输入目标白金价格（1–900000 p）。", "Current lowest ask is <code>%d p</code>. Send your target price (1–900000 p)."), *q.Prices.Sell.Min)
+			} else if arg == "buy" && q.Prices.Buy.Count > 0 && q.Prices.Buy.Max != nil {
+				hint = fmt.Sprintf(i.tr("当前最高买价 <code>%d p</code>，请输入目标白金价格（1–900000 p）。", "Current highest bid is <code>%d p</code>. Send your target price (1–900000 p)."), *q.Prices.Buy.Max)
+			}
+		}
+		return i.view(i.tr("🎯 <b>输入目标价格</b>\n<i>", "🎯 <b>Enter target price</b>\n<i>")+hint+"</i>", "quick-price", backCancel("quick-target"))
 	case "quick-undo":
 		id, rev, _ := ruleButton(arg)
 		r, err := i.rule(ctx, id)
@@ -827,10 +899,10 @@ func (i *interaction) itemAction(ctx context.Context, kind, arg string) error {
 			return err
 		}
 		if r.ID == "" || r.Revision != rev {
-			return i.say("创建后规则已变更，无法撤销。")
+			return i.say(i.tr("创建后规则已变更，无法撤销。", "Watch changed after creation and cannot be undone."))
 		}
 		i.change = &storage.RuleChange{Rule: r, Delete: true}
-		return i.view("↩ <b>已撤销本次创建。</b>", "quick-done", []choice{button("⬅ 返回商品", "item"), button("🏠 主菜单", "cmd start")})
+		return i.view(i.tr("↩ <b>已撤销本次创建。</b>", "↩ <b>Creation undone.</b>"), "quick-done", []choice{button("⬅ 返回商品", "item"), button("🏠 主菜单", "cmd start")})
 	case "item-watches":
 		return i.rules(ctx, 0, "item-watches")
 	default:

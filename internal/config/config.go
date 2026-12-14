@@ -288,8 +288,8 @@ func (c Config) rule(w Watch) (domain.Rule, error) {
 			side = "buy"
 		}
 		r.Side, r.Source = inherit(w.Side, side), inherit(w.Source, "all")
-		if r.Side != side || r.Target != 0 {
-			return r, fmt.Errorf("%s requires side=%s and no target_platinum", r.WatchMode(), side)
+		if r.Side != side || r.Source != "all" || r.Target != 0 {
+			return r, fmt.Errorf("%s requires side=%s, order_source=all and no target_platinum", r.WatchMode(), side)
 		}
 	}
 	if err := r.SignalSettings().Validate(r.WatchMode(), c.Database.RetentionDays); err != nil {

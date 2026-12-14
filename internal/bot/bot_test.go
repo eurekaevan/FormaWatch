@@ -184,8 +184,7 @@ func TestWatchWizardAndNotifications(t *testing.T) {
 		t.Fatal(r.Text)
 	}
 	filters := scriptedSend("15")
-	confirm := scriptedClick(d.button(filters, "使用当前条件"))
-	save := d.button(confirm, "保存监控")
+	save := d.button(filters, "保存监控")
 	if r := scriptedClick(save); !strings.Contains(r.Text, "已添加") {
 		t.Fatal(r.Text)
 	}
@@ -410,8 +409,7 @@ func TestNewLowWizardAndResetConfirmation(t *testing.T) {
 	if !strings.Contains(filters.Text, "完整可见卖单") || strings.Contains(filters.Text, "请输入目标价格") {
 		t.Fatal(filters.Text)
 	}
-	confirm := click(filters, "使用当前条件")
-	if r := click(confirm, "保存监控"); !strings.Contains(r.Text, "已添加") {
+	if r := click(filters, "保存监控"); !strings.Contains(r.Text, "已添加") {
 		t.Fatal(r.Text)
 	}
 	rules, err := b.Store.Rules(t.Context())
@@ -437,7 +435,10 @@ func TestNewLowWizardAndResetConfirmation(t *testing.T) {
 	if s, err := b.Store.LowState(t.Context(), r.ID); err != nil || s.Initial != 0 {
 		t.Fatal(s, err)
 	}
-	if response := send("/watch rolling_guard new_low 0"); !strings.Contains(response.Text, "已添加新低价") {
+	if response := send("/watch rolling_guard new_low 0"); !strings.Contains(response.Text, "已有等价监控") {
+		t.Fatal(response.Text)
+	}
+	if response := send("/watch rolling_guard new_low 1"); !strings.Contains(response.Text, "已添加新低价") {
 		t.Fatal(response.Text)
 	}
 	edit := send("/edit " + r.ID + " status=ingame")

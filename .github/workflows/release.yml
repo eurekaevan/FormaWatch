@@ -90,6 +90,8 @@ jobs:
             RELEASE_TITLE='Market Statistics, Telegram UX & Clean Uninstall'
           elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.8.0 ]]; then
             RELEASE_TITLE='Deployment & Management'
+          elif [[ -z $RELEASE_TITLE && $RELEASE_TAG == v0.8.5 ]]; then
+            RELEASE_TITLE='Batch Management, Config UX & Full Bilingual Telegram'
           fi
           gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
             --title "${RELEASE_TITLE:-$RELEASE_TAG}" \

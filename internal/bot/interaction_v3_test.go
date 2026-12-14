@@ -677,7 +677,7 @@ func TestIntelligentModesAndAdvancedSettings(t *testing.T) {
 	}
 	item := d.text("burston_prime_set")
 	menu := d.press(item, "智能监控")
-	newRolling := d.press(menu, "滚动低价 · 7 天")
+	newRolling := d.press(menu, "滚动低价 · 卖单（7 天）")
 	if !strings.Contains(newRolling.Text, "正在积累历史数据，暂未达到滚动监控条件") {
 		t.Fatal(newRolling.Text)
 	}
@@ -1148,11 +1148,11 @@ func TestRealtimePreferenceToggleAndRuleExecution(t *testing.T) {
 	b.Realtime = scheduler.NewRealtime(ws.New("FormaWatch/test", nil, time.Second, 0), b.Store, b.Config.Realtime,
 		b.Config.Market.RequestsPerSecond, b.Market.PauseRemaining, b.Log)
 	settings = d.press(d.text("/settings"), "实时监控")
-	settings = d.press(settings, "关闭实时连接")
+	settings = d.press(d.press(settings, "关闭实时连接"), "确认")
 	if enabled, err := b.Store.RealtimeEnabled(t.Context()); err != nil || enabled {
 		t.Fatal(enabled, err)
 	}
-	d.press(settings, "启用实时连接")
+	d.press(d.press(settings, "启用实时连接"), "确认")
 	if enabled, err := b.Store.RealtimeEnabled(t.Context()); err != nil || !enabled {
 		t.Fatal(enabled, err)
 	}
@@ -2124,7 +2124,7 @@ func TestAuditFixesV080(t *testing.T) {
 		t.Fatalf("per_trade=0 was not rejected: %s", badPerTrade.Text)
 	}
 	ri := interaction{bot: b, key: key, now: now, session: session{Replay: rules[0]}}
-	if err := ri.replaySet(ctx, []string{"cooldown=8761h"}); err != nil || !strings.Contains(ri.result.Text, "无效") {
+	if err := ri.replaySet(ctx, []string{"cooldown=8761h"}); err != nil || !strings.Contains(ri.result.Text, "0s–365d") {
 		t.Fatalf("replay accepted cooldown > 365d: text=%q err=%v", ri.result.Text, err)
 	}
 
@@ -2181,4 +2181,860 @@ func TestAuditFixesV080(t *testing.T) {
 	if !strings.HasPrefix(att.analysisText, "done\n") {
 		t.Fatalf("missing newline separator before attachment notice: %q", att.analysisText)
 	}
+}
+
+func TestBatchFiltersPreviewAndConflict(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	b.Config.Telegram.WatchPageSize = 1
+	base, err := b.Config.Rule(config.Watch{ID: "a", Slug: "rolling_guard", Side: "sell", Target: 17, Status: "ingame", Source: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"a", "b", "c", "d", "e", "f"} {
+		r := base
+		r.ID = id
+		switch id {
+		case "b":
+			r.Enabled = false
+			r.Mode = domain.NewLow
+			r.Target = 0
+		case "c":
+			r.Status = "online"
+		case "d":
+			r.Slug = "burston_prime_set"
+		case "e":
+			r.Side = "buy"
+		}
+		if err := b.Store.ChangeRule(ctx, storage.RuleChange{Rule: r}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(id string) domain.Rule {
+		t.Helper()
+		r, err := b.Store.Rule(ctx, id, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	if err := b.Store.ChangeRule(ctx, storage.RuleChange{Rule: read("f"), Complete: true}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r := d.press(d.text("/list"), "批量管理")
+	r = d.press(r, "卖单")
+	d.press(r, "搜索")
+	r = d.text("翻滚防护")
+	if !strings.Contains(r.Text, "当前筛选 3 条") {
+		t.Fatal(r.Text)
+	}
+	r = d.press(r, "翻滚防护")
+	r = d.press(r, "下一页")
+	r = d.press(r, "翻滚防护")
+	if !strings.Contains(r.Text, "共选 2 条") {
+		t.Fatal(r.Text)
+	}
+	r = d.press(r, "全选筛选结果")
+	r = d.press(r, "批量修改")
+	r = d.press(r, "在线状态")
+	r = d.press(r, "网站或游戏内在线")
+	if !strings.Contains(r.Text, "需要修改 2 条") || !strings.Contains(r.Text, "无需修改 1 条") || !strings.Contains(r.Text, "1 条监控将重建价格基准") || read("b").Status != "ingame" {
+		t.Fatal(r.Text)
+	}
+	a := read("a")
+	a.Target = 22
+	if err := b.Store.ChangeRule(ctx, storage.RuleChange{Rule: a}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	r = d.press(r, "确认修改")
+	if !strings.Contains(r.Text, "成功 1 条") || !strings.Contains(r.Text, "变更 1 条") {
+		t.Fatal(r.Text)
+	}
+	if a, low := read("a"), read("b"); a.Status != "ingame" || a.Target != 22 || low.Enabled || low.Status != "online" || low.Mode != domain.NewLow {
+		t.Fatal(a, low)
+	}
+	for id, revision := range map[string]int64{"c": 1, "d": 1, "e": 1, "f": 2} {
+		if got := read(id); got.Revision != revision {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestBatchSettingsAndIncompatibleRules(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	for n := range 7 {
+		r, err := b.Config.Rule(config.Watch{ID: fmt.Sprintf("rule-%d", n), Slug: "rolling_guard", Side: "sell", Target: 17, Status: "online", Source: "all"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 6 {
+			r.Mode = domain.NewLow
+			r.Target = 0
+		}
+		if err := b.Store.ChangeRule(ctx, storage.RuleChange{Rule: r}, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	edit := func(field string) reply {
+		t.Helper()
+		r := d.press(d.text("/list"), "批量管理")
+		r = d.press(r, "全选筛选结果")
+		return d.press(d.press(r, "批量修改"), field)
+	}
+	r := d.press(edit("订单来源"), "/top")
+	r = d.press(r, "下一页")
+	if !strings.Contains(r.Text, "新低价监控仅支持") || !strings.Contains(r.Text, "不兼容 1 条") {
+		t.Fatal(r.Text)
+	}
+	d.press(r, "确认修改 6 条")
+	for _, setting := range [][2]string{{"监控周期", "90s"}, {"通知冷却", "0s"}, {"最低数量", "3"}} {
+		edit(setting[0])
+		if setting[0] == "监控周期" {
+			bad := d.text("oops")
+			if !strings.Contains(bad.Text, "无效") {
+				t.Fatal(bad.Text)
+			}
+		}
+		d.press(d.text(setting[1]), "确认修改 7 条")
+	}
+	d.press(d.press(edit("执行方式"), "混合加速"), "确认修改 7 条")
+	d.press(d.press(edit("实时优先级"), "2"), "确认修改 7 条")
+	r = d.press(edit("在线状态"), "离线")
+	if !strings.Contains(r.Text, "不兼容 7 条") {
+		t.Fatal(r.Text)
+	}
+	d.press(r, "取消")
+	d.press(edit("暂停"), "确认暂停 7 条")
+	d.press(edit("恢复"), "确认恢复 7 条")
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) != 7 {
+		t.Fatal(rules, err)
+	}
+	for _, r := range rules {
+		if !r.Enabled || r.Status != "online" || r.Interval != 90*time.Second || r.Cooldown != 0 || r.MinQuantity != 3 || r.Execution != "hybrid" || r.Priority != 2 || (r.Source == "all") != (r.Mode == domain.NewLow) {
+			t.Fatal(r)
+		}
+	}
+}
+
+func TestParseDigestTime(t *testing.T) {
+	for _, tc := range []struct {
+		in     string
+		minute int
+		ok     bool
+	}{
+		{"08:15", 8*60 + 15, true},
+		{"9:30", 9*60 + 30, true},
+		{"19：30", 19*60 + 30, true},
+		{"19", 19 * 60, true},
+		{"0", 0, true},
+		{"00:00", 0, true},
+		{"23:59", 23*60 + 59, true},
+		{"24:00", 0, false},
+		{"25:00", 0, false},
+		{"19:60", 0, false},
+		{"9:5", 0, false},
+		{"+9:30", 0, false},
+		{"-1", 0, false},
+		{"09:30:00", 0, false},
+		{"", 0, false},
+	} {
+		got, ok := parseDigestTime(tc.in)
+		if ok != tc.ok || got != tc.minute {
+			t.Fatalf("parseDigestTime(%q) = (%d, %v), want (%d, %v)", tc.in, got, ok, tc.minute, tc.ok)
+		}
+	}
+}
+
+func TestDigestSettingsImmediateSaveAndCommands(t *testing.T) {
+	b, d := interactionFixture(t)
+	b.Config.Telegram.DefaultTimezone = "Asia/Taipei"
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	read := func() storage.DigestPreference {
+		t.Helper()
+		p, err := b.Store.DigestPreference(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	hasNav := func(r reply, data string) bool {
+		for _, row := range r.Keys {
+			for _, btn := range row {
+				if btn.Data == data {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// Empty pools fall back to favorite.
+	r := d.text("/digest")
+	if !strings.Contains(r.Text, "商品池为空") || !strings.Contains(r.Text, "Asia/Taipei") || read().Revision != 0 {
+		t.Fatal(r)
+	}
+	// Adding an active watch makes first-time digest auto-select active instead of empty favorite.
+	if r := d.text("/watch rolling_guard sell 15 0"); !strings.Contains(r.Text, "已添加监控") {
+		t.Fatal(r)
+	}
+	r = d.text("/digest")
+	if !strings.Contains(r.Text, "活跃监控 · 1") || !strings.Contains(r.Text, "推荐设置") || read().Revision != 0 {
+		t.Fatal(r)
+	}
+	// Previewing before saving does not persist, and offers one-tap enable on the preview page.
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, testhttp.Client(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
+	r = d.press(r, "立即预览")
+	if !strings.Contains(r.Text, "活跃监控") || !strings.Contains(r.Text, "Asia/Taipei") || read().Revision != 0 {
+		t.Fatal(r, read())
+	}
+	r = d.press(r, "启用简报")
+	saved := read()
+	if !saved.Enabled || saved.Zone != "Asia/Taipei" || saved.Minute != 19*60 || saved.Pool != "active" || saved.Revision != 1 {
+		t.Fatal(saved)
+	}
+	// Existing schedule keeps its own timezone when default timezone changes, and edits save immediately.
+	b.Config.Telegram.DefaultTimezone = "UTC"
+	r = d.press(d.press(r, "推送频率"), "每周一")
+	if p := read(); p.Cadence != "weekly" || p.Zone != "Asia/Taipei" || p.Revision != saved.Revision+1 {
+		t.Fatal(p)
+	}
+	d.press(r, "推送时间")
+	if bad := d.text("25:00"); !strings.Contains(bad.Text, "HH:MM") || !hasNav(bad, "nav:new:digest") {
+		t.Fatal(bad)
+	}
+	r = d.text("9：30")
+	if p := read(); p.Minute != 9*60+30 || !strings.Contains(r.Text, "09:30") || !strings.Contains(r.Text, "已保存") {
+		t.Fatal(p, r)
+	}
+	d.press(r, "推送时区")
+	if bad := d.text("Local"); !strings.Contains(bad.Text, "IANA") || !hasNav(bad, "nav:new:digest") {
+		t.Fatal(bad)
+	}
+	r = d.text("Europe/London")
+	if p := read(); p.Zone != "Europe/London" || !strings.Contains(r.Text, "Europe/London") {
+		t.Fatal(p, r)
+	}
+	// Enabled digest rejects switching to an empty pool.
+	r = d.press(d.press(r, "商品池"), "收藏商品 · 0")
+	if !strings.Contains(r.Text, "不能切换为空商品池") || read().Pool != "active" || !read().Enabled {
+		t.Fatal(r, read())
+	}
+	// Slash commands: preview, off, 3-arg config (keeps zone), 4-arg bare custom pool name, on.
+	if prev := d.text("/digest preview"); !strings.Contains(prev.Text, "7d") || !strings.Contains(prev.Text, "Europe/London") {
+		t.Fatal(prev)
+	}
+	d.text("/digest off")
+	if read().Enabled {
+		t.Fatal(read())
+	}
+	d.press(d.press(d.text("/start"), "市场机会"), "新建商品池")
+	d.text("常用池")
+	if bad := d.text("/digest bad"); !strings.Contains(bad.Text, "/digest daily|weekly") || !hasNav(bad, "nav:new:digest") {
+		t.Fatal(bad)
+	}
+	d.text("/digest daily 19 常用池")
+	if p := read(); p.Enabled || p.Cadence != "daily" || p.Minute != 19*60 || p.Zone != "Europe/London" || p.Pool != "custom/常用池" {
+		t.Fatal(p)
+	}
+	d.text("/digest daily 8:15 Asia/Tokyo active")
+	if p := read(); p.Enabled || p.Cadence != "daily" || p.Minute != 8*60+15 || p.Zone != "Asia/Tokyo" || p.Pool != "active" {
+		t.Fatal(p)
+	}
+	d.text("/digest on")
+	if !read().Enabled {
+		t.Fatal(read())
+	}
+}
+
+func TestDigestPoolPickerCatchupAndLastDelivery(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	d.press(d.press(d.text("/start"), "市场机会"), "新建商品池")
+	d.text("组合一")
+	// Selecting an empty custom pool while disabled saves immediately.
+	r := d.press(d.press(d.text("/start"), "市场简报"), "商品池")
+	r = d.press(r, "组合一 · 0")
+	if !strings.Contains(r.Text, "商品池为空") || !strings.Contains(r.Text, "已保存") {
+		t.Fatal(r)
+	}
+	p, err := b.Store.DigestPreference(ctx, key)
+	if err != nil || p.Pool != "custom/组合一" || p.Enabled || p.Revision != 1 {
+		t.Fatal(p, err)
+	}
+	r = d.press(d.text("rolling_guard"), "0")
+	d.press(d.press(r, "商品池"), "组合一")
+	r = d.press(d.text("/start"), "市场简报")
+	if !strings.Contains(r.Text, "组合一 · 1") {
+		t.Fatal(r)
+	}
+	r = d.press(d.press(r, "推送频率"), "每周一")
+	r = d.press(d.press(r, "推送时区"), "Asia/Taipei")
+	r = d.press(r, "启用")
+	p, err = b.Store.DigestPreference(ctx, key)
+	if err != nil || p.Pool != "custom/组合一" || p.Cadence != "weekly" || p.Zone != "Asia/Taipei" || !p.Enabled {
+		t.Fatal(p, err)
+	}
+	i := interaction{bot: b, key: key, now: time.Date(2026, 12, 6, 23, 30, 0, 0, time.UTC)}
+	if next, err := i.nextDigest(ctx, p, false); err != nil || next != "2026-12-07 19:00" {
+		t.Fatal(next, err)
+	}
+	i.now = i.now.Add(12 * time.Hour)
+	if next, err := i.nextDigest(ctx, p, false); err != nil || !strings.Contains(next, "补发") {
+		t.Fatal(next, err)
+	}
+	// Saving an enabled schedule inside the 2-hour catch-up window shows the catch-up notice.
+	i.digest = &p
+	if err := i.digestSettings(ctx, p, false, "1", false, false); err != nil || !strings.Contains(i.result.Text, "两小时补发窗口") {
+		t.Fatalf("missing catch-up hint: %q (%v)", i.result.Text, err)
+	}
+	i.digest = nil
+	if err := b.Store.QueueDigest(ctx, key, p, "weekly/2026-12-07", "test", i.now); err != nil {
+		t.Fatal(err)
+	}
+	if next, err := i.nextDigest(ctx, p, true); err != nil || !strings.Contains(next, "补发") {
+		t.Fatal(next, err)
+	}
+	if next, err := i.nextDigest(ctx, p, false); err != nil || !strings.Contains(next, "已排队") {
+		t.Fatal(next, err)
+	}
+	if err := i.digestSettings(ctx, p, false, "1", false, false); err != nil || !strings.Contains(i.result.Text, "最近投递") || !strings.Contains(i.result.Text, "排队中") {
+		t.Fatalf("missing queued delivery line: %q (%v)", i.result.Text, err)
+	}
+	n, err := b.Store.ClaimDigest(ctx, key.Bot, "dest", i.now)
+	if err != nil || n.ID == 0 {
+		t.Fatal(n, err)
+	}
+	if err = b.Store.Complete(ctx, n, "dest", "sent", 42, "", time.Time{}, time.Time{}, i.now); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.digestSettings(ctx, p, false, "1", false, false); err != nil || !strings.Contains(i.result.Text, "已发送") {
+		t.Fatalf("missing sent delivery line: %q (%v)", i.result.Text, err)
+	}
+	p.Minute = 21 * 60
+	if next, err := i.nextDigest(ctx, p, true); err != nil || next != "2026-12-14 21:00" {
+		t.Fatal(next, err)
+	}
+	// Legacy holdings pool: cannot enable, can pause or switch directly to a non-empty pool.
+	legacy := storage.DigestPreference{Cadence: "daily", Zone: "UTC", Minute: 19 * 60, Pool: "holdings", Enabled: true}
+	d.id++
+	if _, err := b.Store.CommitUpdate(ctx, key.Bot, d.id, storage.BotAction{Key: key, Digest: &legacy}, i.now); err != nil {
+		t.Fatal(err)
+	}
+	r = d.text("/digest")
+	if !strings.Contains(r.Text, "原商品池已停用") {
+		t.Fatal(r)
+	}
+	r = d.press(d.press(r, "商品池"), "组合一 · 1")
+	p, err = b.Store.DigestPreference(ctx, key)
+	if err != nil || p.Pool != "custom/组合一" || !p.Enabled || !strings.Contains(r.Text, "已保存") {
+		t.Fatal(p, r, err)
+	}
+}
+
+func TestConfigFlowAuditFixesAllModules(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	hasBtn := func(r reply, substr string) bool {
+		for _, row := range r.Keys {
+			for _, btn := range row {
+				if strings.Contains(btn.Text, substr) || btn.Data == substr {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 1. Preferences: stay in pref-group, hide conflicting buttons, offer presets, and /cancel returns cleanly.
+	pg := d.press(d.text("/settings"), "监控过滤")
+	if len(pg.Keys) == 0 || len(pg.Keys[0]) != 5 {
+		t.Fatalf("redundant platform text input button still present: %+v", pg.Keys)
+	}
+	pg = d.press(pg, "switch")
+	if !strings.Contains(pg.Text, "监控默认过滤") || !strings.Contains(pg.Text, "偏好已保存") || hasBtn(pg, "开启跨平台") {
+		t.Fatalf("switch pref-group UX: %s %+v", pg.Text, pg.Keys)
+	}
+	pg = d.press(pg, "离线")
+	if !strings.Contains(pg.Text, "监控默认过滤") || hasBtn(pg, "有限样本") {
+		t.Fatalf("offline pref-group UX: %s %+v", pg.Text, pg.Keys)
+	}
+	mq := d.press(pg, "最低库存")
+	if !hasBtn(mq, "5") {
+		t.Fatalf("missing min_quantity presets: %+v", mq.Keys)
+	}
+	if back := d.text("/cancel"); !strings.Contains(back.Text, "监控默认过滤") {
+		t.Fatalf("cancel from watch/min_quantity left pref-group: %s", back.Text)
+	}
+	tz := d.press(d.text("/settings"), "时区")
+	if !hasBtn(tz, "Asia/Taipei") {
+		t.Fatalf("missing timezone presets: %+v", tz.Keys)
+	}
+	if badTZ := d.text("Local"); !hasBtn(badTZ, "nav:new:cmd cancel") {
+		t.Fatalf("text error missing return button: %+v", badTZ.Keys)
+	}
+	d.press(d.press(d.text("/settings"), "恢复默认值"), "确认恢复")
+
+	// 2. Detail in-place execution/priority edits, dashboard stay-in-place toggle, completed hides edit, SignalSettings confirmation.
+	d.text("/watch rolling_guard sell 15 0")
+	// Duplicate /watch detected via Unique=true.
+	if dup := d.text("/watch rolling_guard sell 15 0"); !strings.Contains(dup.Text, "已有等价监控") {
+		t.Fatalf("duplicate /watch not detected: %s", dup.Text)
+	}
+	list := d.text("/list")
+	if paused := d.press(list, "⏸ 暂停"); !strings.Contains(paused.Text, "我的监控") || paused.Toast != "已暂停监控" {
+		t.Fatalf("dashboard pause left dashboard: %+v", paused)
+	}
+	list = d.text("/list")
+	detail := d.press(list, "翻滚防护")
+	detail = d.press(detail, "恢复")
+	detail = d.press(detail, "切换至 hybrid")
+	if !strings.Contains(detail.Text, "已切换执行方式") || !hasBtn(detail, "实时优先级 0") {
+		t.Fatalf("execution toggle did not stay on detail: %+v", detail)
+	}
+	detail = d.press(detail, "实时优先级 0")
+	if !strings.Contains(detail.Text, "实时任务优先级") || !hasBtn(detail, "实时优先级 1") {
+		t.Fatalf("priority toggle did not stay on detail: %+v", detail)
+	}
+	done := d.press(detail, "完成监控")
+	if hasBtn(done, "修改目标价") || hasBtn(done, "修改规则") {
+		t.Fatalf("completed rule still offers edit buttons: %+v", done.Keys)
+	}
+
+	// 3. Intelligent watch: SmartLow 1d auto-clamp, SignalSettings edit confirmation, NewHigh help omits statistical fields.
+	item := d.text("burston_prime_set")
+	smartCfg := d.press(d.press(d.press(item, "智能监控"), "高级设置"), "智能低价")
+	d.press(smartCfg, "输入参数")
+	smartCfg = d.text("coverage_hours=36 min_samples=60")
+	smartCfg = d.press(smartCfg, "1 天")
+	if !strings.Contains(smartCfg.Text, "窗口 <code>1 天</code>") {
+		t.Fatalf("SmartLow 1d failed to auto-clamp coverage/samples: %s", smartCfg.Text)
+	}
+	created := d.press(smartCfg, "创建监控")
+	smartDetail := d.press(created, "查看监控")
+	editSmart := d.press(smartDetail, "策略参数")
+	editSmart = d.press(editSmart, "7 天")
+	confirmSmart := d.press(editSmart, "保存策略参数")
+	if !strings.Contains(confirmSmart.Text, "确认应用新策略参数") {
+		t.Fatalf("SignalSettings edit did not ask confirmation: %s", confirmSmart.Text)
+	}
+	appliedSmart := d.press(confirmSmart, "确认")
+	if !strings.Contains(appliedSmart.Text, "已更新监控") || !hasBtn(appliedSmart, "策略参数") {
+		t.Fatalf("confirm-low-edit did not stay on detail: %+v", appliedSmart)
+	}
+	nhCfg := d.press(d.press(d.press(d.text("burston_prime_set"), "智能监控"), "高级设置"), "历史新高")
+	nhHelp := d.press(nhCfg, "输入参数")
+	if strings.Contains(nhHelp.Text, "window_days") {
+		t.Fatalf("NewHigh help leaked statistical fields: %s", nhHelp.Text)
+	}
+	if backNH := d.text("/cancel"); !strings.Contains(backNH.Text, "参数配置") {
+		t.Fatalf("cancel from signal-input failed: %s", backNH.Text)
+	}
+
+	// 4. Multi-attribute item-back + Screener: variantKey dedupe, checkmark & stay on screen-add, screen-create from screen-add, screen-items removal, incremental screenEdit.
+	it := d.text("/search relic")
+	if hasBtn(it, "其他等级") {
+		t.Fatalf("redundant Other rank button still rendered: %+v", it.Keys)
+	}
+	it = d.press(it, "0") // charges=0 -> subtype
+	if !strings.Contains(it.Text, "变体") {
+		t.Fatalf("expected subtype step: %s", it.Text)
+	}
+	it = d.press(it, "返回") // item-back returns to charges instead of exiting item
+	if !strings.Contains(it.Text, "充能次数") {
+		t.Fatalf("multi-attribute item-back did not return to previous attribute: %s", it.Text)
+	}
+	it = d.press(d.text("/search rolling_guard"), "0")
+	addPage := d.press(it, "商品池")
+	d.press(addPage, "新建商品池")
+	createdPool := d.text("自选池")
+	if !hasBtn(createdPool, "加入当前商品") || !hasBtn(createdPool, "返回商品") {
+		t.Fatalf("screen-create from screen-add lost item context: %+v", createdPool.Keys)
+	}
+	added := d.press(createdPool, "加入当前商品")
+	if !strings.Contains(added.Text, "已加入商品池 自选池") || !hasBtn(added, "✓ 🗂 自选池 · 1") {
+		t.Fatalf("screen-add did not stay or mark selected: %s %+v", added.Text, added.Keys)
+	}
+	// Changing quote filter and opening screen-add still sees the same variant as already in pool (no duplicate).
+	it = d.press(added, "返回商品")
+	it = d.press(d.press(it, "报价过滤"), "游戏内")
+	addAgain := d.press(it, "商品池")
+	if !hasBtn(addAgain, "✓ 🗂 自选池 · 1") {
+		t.Fatalf("filter change broke variantKey match in screen-add: %+v", addAgain.Keys)
+	}
+	opts := d.press(d.press(d.text("/start"), "市场机会"), "自选池")
+	d.press(opts, "筛选与排序")
+	opts = d.text("score=70")
+	d.press(opts, "筛选与排序")
+	opts = d.text("parties=2")
+	if !strings.Contains(opts.Text, "评分 ≥70") || !strings.Contains(opts.Text, "交易方 ≥2") {
+		t.Fatalf("incremental screenEdit lost prior filter: %s", opts.Text)
+	}
+	d.press(opts, "筛选与排序")
+	opts = d.text("reset")
+	if !strings.Contains(opts.Text, "无附加条件") {
+		t.Fatalf("screenEdit reset did not clear filters: %s", opts.Text)
+	}
+	itemsPage := d.press(opts, "管理池内商品")
+	itemsPage = d.press(itemsPage, "移出")
+	if !strings.Contains(itemsPage.Text, "暂无商品") {
+		t.Fatalf("screen-item-remove failed: %s", itemsPage.Text)
+	}
+	entries, _, err := b.Store.Collection(ctx, key, "custom/自选池", 0, 10)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("custom pool not empty after removal: %+v %v", entries, err)
+	}
+
+	// 5. Replay: mode-aware edit help (no per_trade), rejects target in non-threshold, side toggle, hides dead apply buttons, respects RetentionDays.
+	b.Config.Database.RetentionDays = 7
+	rMenu := d.press(d.press(d.text("/list"), "伯斯顿"), "策略回测")
+	if hasBtn(rMenu, "30 天") || !hasBtn(rMenu, "7 天") {
+		t.Fatalf("replay periods ignored RetentionDays=7: %+v", rMenu.Keys)
+	}
+	rEdit := d.press(rMenu, "参数设置")
+	if strings.Contains(rEdit.Text, "per_trade") {
+		t.Fatalf("replay-edit help leaked per_trade: %s", rEdit.Text)
+	}
+	if badTarget := d.text("target=50"); !strings.Contains(badTarget.Text, "仅固定阈值模式支持 target") {
+		t.Fatalf("replaySet accepted target on smart_low: %s", badTarget.Text)
+	}
+	rThresh := d.press(d.press(rEdit, "返回回测"), "固定阈值")
+	if !hasBtn(rThresh, "买单") || !hasBtn(rThresh, "卖单") {
+		t.Fatalf("threshold replay missing side toggle: %+v", rThresh.Keys)
+	}
+	rBuy := d.press(rThresh, "买单")
+	rRun := d.press(rBuy, "开始回测")
+	if hasBtn(rRun, "应用方案") {
+		t.Fatalf("dead apply button rendered after mode/side change: %+v", rRun.Keys)
+	}
+
+	// 6. Batch: target shown, clear search keeps filter, /cancel preserves selection, upfront validation.
+	b.Config.Database.RetentionDays = 90
+	d.text("/watch rolling_guard sell 25 0")
+	bm := d.press(d.text("/list"), "批量管理")
+	if !hasBtn(bm, "≤25p") {
+		t.Fatalf("batch selection missing target price: %+v", bm.Keys)
+	}
+	bm = d.press(bm, "全选筛选结果")
+	d.press(bm, "搜索")
+	bm = d.text("rolling")
+	if !hasBtn(bm, "清除搜索") {
+		t.Fatalf("batch search missing clear button: %+v", bm.Keys)
+	}
+	bm = d.press(bm, "清除搜索")
+	ba := d.press(bm, "批量修改")
+	bi := d.press(ba, "监控周期")
+	if !hasBtn(bi, "60s") {
+		t.Fatalf("batch-input missing interval presets: %+v", bi.Keys)
+	}
+	backToActions := d.text("/cancel")
+	if !strings.Contains(backToActions.Text, "批量修改") {
+		t.Fatalf("cancel from batch-input lost batch context: %s", backToActions.Text)
+	}
+	d.press(backToActions, "监控周期")
+	bp := d.text("interval=45s")
+	if !strings.Contains(bp.Text, "45s") {
+		t.Fatalf("batch-input did not strip field= prefix: %s", bp.Text)
+	}
+}
+
+func TestEnglishLocaleCoversAllFlowsWithoutCJKLeaks(t *testing.T) {
+	b, d := interactionFixture(t)
+	ctx := t.Context()
+	key := storage.BotKey{Bot: b.Out.BotID(), User: owner, Chat: owner}
+	now := time.Now().UTC().Truncate(time.Minute)
+
+	// Use English-only catalog items so any CJK rune in rendered UI/body/buttons is a genuine localization leak.
+	var items []market.CatalogItem
+	if err := json.Unmarshal([]byte(`[
+	{"id":"set","slug":"burston_prime_set","bulkTradable":true,"i18n":{"en":{"name":"Burston Prime Set"}}},
+	{"id":"mod","slug":"rolling_guard","maxRank":10,"i18n":{"en":{"name":"Rolling Guard"}}},
+	{"id":"variant","slug":"relic","maxCharges":3,"subtypes":["a","b"],"i18n":{"en":{"name":"Test Relic"}}}]`), &items); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Store.ReplaceCatalog(ctx, items, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Provide mock market responses for quotes, full orders, and statistics.
+	b.Config.Market.RequestsPerSecond = 50
+	b.Market = market.New(testhttp.URL, "test", b.Config.HTTP, b.Config.Market, testhttp.Client(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/statistics") {
+			t1 := now.Add(-24 * time.Hour).Format(time.RFC3339)
+			t2 := now.Add(-1 * time.Hour).Format(time.RFC3339)
+			_, _ = fmt.Fprintf(w, `{"payload":{"statistics_closed":{"48hours":[{"datetime":%q,"volume":5,"min_price":40,"max_price":50,"median":45,"mod_rank":0},{"datetime":%q,"volume":8,"min_price":42,"max_price":52,"median":48,"mod_rank":0}],"90days":[{"datetime":%q,"volume":12,"min_price":40,"max_price":55,"median":46,"mod_rank":0},{"datetime":%q,"volume":15,"min_price":42,"max_price":56,"median":49,"mod_rank":0}]},"statistics_live":{"48hours":[{"datetime":%q,"order_type":"sell","volume":4,"min_price":44,"max_price":52,"median":47,"mod_rank":0},{"datetime":%q,"order_type":"buy","volume":3,"min_price":35,"max_price":40,"median":38,"mod_rank":0}],"90days":[]}}}`, t1, t2, t1, t2, t2, t2)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/top") {
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"test","data":{"buy":[{"id":"b1","type":"buy","platinum":38,"quantity":2,"perTrade":1,"updatedAt":%q,"user":{"ingameName":"BuyerOne","status":"ingame"}}],"sell":[{"id":"s1","type":"sell","platinum":45,"quantity":3,"perTrade":1,"updatedAt":%q,"user":{"ingameName":"SellerOne","status":"ingame"}}]},"error":null}`, now.Format(time.RFC3339), now.Format(time.RFC3339))
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"apiVersion":"test","data":[{"id":"s1","type":"sell","platinum":45,"quantity":3,"perTrade":1,"updatedAt":%q,"user":{"ingameName":"SellerOne","status":"ingame"}},{"id":"s2","type":"sell","platinum":48,"quantity":2,"perTrade":1,"updatedAt":%q,"user":{"ingameName":"SellerTwo","status":"online"}},{"id":"b1","type":"buy","platinum":38,"quantity":2,"perTrade":1,"updatedAt":%q,"user":{"ingameName":"BuyerOne","status":"ingame"}}],"error":null}`, now.Format(time.RFC3339), now.Format(time.RFC3339), now.Format(time.RFC3339))
+	}))
+
+	hasCJK := func(s string) bool {
+		for _, r := range s {
+			if (r >= 0x4E00 && r <= 0x9FFF) || strings.ContainsRune("，。：（）【】、；！？「」『』", r) {
+				return true
+			}
+		}
+		return false
+	}
+	assertEnglishText := func(label, s string) {
+		t.Helper()
+		if hasCJK(s) {
+			t.Fatalf("%s leaked CJK in en mode:\n%s", label, s)
+		}
+	}
+	assertEnglish := func(label string, r reply) reply {
+		t.Helper()
+		assertEnglishText(label+" text", r.Text)
+		assertEnglishText(label+" toast", r.Toast)
+		for ri, row := range r.Keys {
+			for bi, btn := range row {
+				// The language selector button intentionally displays "简体中文".
+				if btn.Text == "简体中文" {
+					continue
+				}
+				assertEnglishText(fmt.Sprintf("%s button[%d][%d]", label, ri, bi), btn.Text)
+			}
+		}
+		return r
+	}
+
+	// Switch to English locale and verify settings, preferences, and realtime sub-pages.
+	assertEnglish("settings-locale-en", d.text("/settings locale en"))
+	st := assertEnglish("settings", d.text("/settings"))
+	assertEnglish("pref-zone", d.press(st, "Time zone"))
+	assertEnglish("pref-zone-err", d.text("Local"))
+	pg := assertEnglish("pref-watch", d.press(d.text("/settings"), "Watch filters"))
+	assertEnglish("pref-watch-minqty", d.press(pg, "Minimum stock"))
+	assertEnglish("pref-watch-cancel", d.text("/cancel"))
+	assertEnglish("pref-quote", d.press(d.text("/settings"), "Quote filters"))
+	assertEnglish("pref-cooldown", d.press(d.text("/settings"), "Cooldown"))
+	assertEnglish("pref-realtime", d.press(d.text("/settings"), "Real-time monitoring"))
+	assertEnglish("pref-restore-confirm", d.press(d.text("/settings"), "Restore defaults"))
+
+	// Main menu, help, diagnostics/status/ops pages.
+	assertEnglish("start", d.text("/start"))
+	assertEnglish("help", d.text("/help"))
+	status := assertEnglish("status", d.text("/status"))
+	assertEnglish("ops-perf", d.press(status, "Performance"))
+	assertEnglish("ops-storage", d.press(d.text("/status"), "Storage"))
+	jobs := assertEnglish("ops-jobs", d.press(d.text("/status"), "Analysis jobs"))
+	assertEnglish("ops-cancel", d.press(jobs, "Cancel current job"))
+	assertEnglish("ops-errors", d.press(d.text("/status"), "Recent errors"))
+
+	// Search, multi-attribute item, item card, orders, filters, favorites, collections.
+	relic := assertEnglish("search-relic", d.text("/search relic"))
+	relic = assertEnglish("relic-charges", d.press(relic, "0"))
+	relic = assertEnglish("relic-subtype", d.press(relic, "a"))
+	assertEnglish("relic-attrs", d.press(relic, "Change variant"))
+
+	item := assertEnglish("item-burston", d.text("burston_prime_set"))
+	assertEnglish("item-orders", d.press(item, "Orders"))
+	item = assertEnglish("item-back-orders", d.text("burston_prime_set"))
+	item = assertEnglish("item-favorite", d.press(item, "Favorites"))
+	fPage := assertEnglish("item-filters", d.press(item, "Quote filters"))
+	assertEnglish("item-filter-minqty", d.press(fPage, "Minimum stock"))
+	assertEnglish("item-filter-err", d.text("not-a-number"))
+	assertEnglish("item-filter-cancel", d.text("/cancel"))
+	assertEnglish("item-quick-target", d.press(d.text("/price burston_prime_set"), "Set target"))
+	qt := d.press(d.text("/price burston_prime_set"), "Set target")
+	assertEnglish("item-quick-side", d.press(qt, "Buy"))
+	assertEnglish("item-quick-err", d.text("0"))
+	assertEnglish("item-quick-created", d.text("40"))
+	assertEnglish("collections-fav", d.press(d.text("/start"), "Favorites"))
+	srch := assertEnglish("collections-search", d.press(d.text("/search"), "Recent searches"))
+	assertEnglish("collections-visit", d.press(srch, "Recently viewed"))
+	assertEnglish("collections-clear-prompt", d.press(srch, "Clear history"))
+
+	// Watch wizard, smart watch, watchlist dashboard, detail, technical, edit, history, alerts, batch.
+	d.text("/watch burston_prime_set new_low")
+	im := assertEnglish("smart-menu", d.press(d.text("burston_prime_set"), "Smart watches"))
+	ic := assertEnglish("smart-settings", d.press(im, "Advanced settings"))
+	ic = assertEnglish("smart-config", d.press(ic, "Smart low"))
+	assertEnglish("smart-input", d.press(ic, "Edit parameters"))
+	assertEnglish("smart-created", d.press(d.text("/cancel"), "Create watch"))
+	assertEnglish("watch-err", d.text("/watch burston_prime_set sell notanumber"))
+
+	// Record price samples for local history, trend, chart, export, opportunity, and replay.
+	rules, err := b.Store.Rules(ctx)
+	if err != nil || len(rules) == 0 {
+		t.Fatalf("rules = %v err=%v", rules, err)
+	}
+	for k := 48; k >= 1; k-- {
+		at := now.Add(-time.Duration(k) * 30 * time.Minute)
+		sample := market.Snapshot{
+			At: at, Source: market.Scheduled,
+			Orders: []domain.Order{
+				{ID: fmt.Sprintf("s-%d", k), Side: "sell", Platinum: 42 + k%6, Quantity: 2, PerTrade: 1, User: domain.User{Name: "SellerOne", Status: "ingame"}},
+				{ID: fmt.Sprintf("b-%d", k), Side: "buy", Platinum: 34 + k%5, Quantity: 2, PerTrade: 1, User: domain.User{Name: "BuyerOne", Status: "ingame"}},
+			},
+		}
+		for _, r := range rules {
+			if err := b.Store.RecordPriceSample(ctx, r, sample); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	dash := assertEnglish("dashboard", d.text("/list"))
+	assertEnglish("dashboard-sort", d.press(dash, "Sort"))
+	dash = d.text("/list")
+	detail := assertEnglish("rule-detail", d.press(dash, "Burston Prime Set"))
+	assertEnglish("rule-technical", d.press(detail, "Technical details"))
+	assertEnglish("rule-edit-prompt", d.press(d.press(d.text("/list"), "Burston Prime Set"), "Edit watch"))
+	assertEnglish("rule-edit-err", d.text("badfield=1"))
+	assertEnglish("rule-history", d.text("/history "+rules[0].ID+" 7d"))
+
+	// Analysis menu: market history, market chart, market export, depth, local history, trend, chart, export, opportunity.
+	am := assertEnglish("analysis-menu", d.press(d.text("burston_prime_set"), "Market analysis"))
+	assertEnglish("analysis-mkt-hist", d.press(am, "Market history"))
+	assertEnglish("analysis-mkt-chart", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Market chart"))
+	assertEnglish("analysis-mkt-export", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Export statistics"))
+	assertEnglish("analysis-depth", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Market depth"))
+	lh := assertEnglish("analysis-local-hist", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Local history"))
+	assertEnglish("analysis-local-trend", d.press(lh, "Local trends"))
+	assertEnglish("analysis-local-chart", d.press(lh, "Local chart"))
+	assertEnglish("analysis-local-export", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Export samples"))
+	assertEnglish("analysis-opp-buy", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Buy opportunities"))
+	assertEnglish("analysis-opp-sell", d.press(d.press(d.text("burston_prime_set"), "Market analysis"), "Sell opportunities"))
+
+	// Replay / backtest.
+	rm := assertEnglish("replay-menu", d.press(d.press(d.text("/price burston_prime_set"), "Market analysis"), "Backtest"))
+	assertEnglish("replay-edit", d.press(rm, "Parameters"))
+	assertEnglish("replay-edit-err", d.text("cooldown=99999h"))
+	assertEnglish("replay-edit-cancel", d.text("/cancel"))
+	rm = d.press(d.press(d.text("/price burston_prime_set"), "Market analysis"), "Backtest")
+	rr := assertEnglish("replay-run", d.press(rm, "Run backtest"))
+	assertEnglish("replay-compare", d.press(rr, "Compare parameters"))
+	assertEnglish("replay-chart", d.press(rr, "Chart"))
+	assertEnglish("replay-csv", d.press(rr, "Signals CSV"))
+
+	// Screener & custom pools.
+	sc := assertEnglish("screener", d.press(d.text("/start"), "Market opportunities"))
+	assertEnglish("screen-create-prompt", d.press(sc, "New item pool"))
+	assertEnglish("screen-create-err", d.text("bad pool name"))
+	cp := assertEnglish("screen-created", d.text("core"))
+	so := assertEnglish("screen-options", d.press(cp, "Open pool"))
+	assertEnglish("screen-edit-prompt", d.press(so, "Filter and sort"))
+	assertEnglish("screen-edit-err", d.text("score=999"))
+	so = assertEnglish("screen-edit-ok", d.text("score=50 sort=score"))
+	assertEnglish("screen-run", d.press(so, "Local results"))
+	assertEnglish("screen-market", d.press(d.press(d.press(d.text("/start"), "Market opportunities"), "Active watches"), "Market movers"))
+	assertEnglish("screen-items", d.press(d.press(d.press(d.text("/start"), "Market opportunities"), "core"), "Manage items"))
+	assertEnglish("screen-delete-prompt", d.press(d.press(d.press(d.text("/start"), "Market opportunities"), "core"), "Delete pool"))
+
+	// Market digest settings, errors, preview, and scheduled prepareDigest.
+	dg := assertEnglish("digest-settings", d.text("/digest"))
+	assertEnglish("digest-cadence", d.press(dg, "Frequency"))
+	dg = assertEnglish("digest-cadence-set", d.press(d.press(d.text("/digest"), "Frequency"), "Every Monday"))
+	assertEnglish("digest-time", d.press(dg, "Time"))
+	assertEnglish("digest-time-err", d.text("25:99"))
+	dg = assertEnglish("digest-time-set", d.text("19:30"))
+	assertEnglish("digest-zone", d.press(dg, "Time zone"))
+	assertEnglish("digest-pool", d.press(d.text("/digest"), "Item pools"))
+	assertEnglish("digest-preview", d.press(d.text("/digest"), "Preview now"))
+	assertEnglish("digest-enable", d.text("/digest on"))
+	pref, err := b.Store.DigestPreference(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Trigger prepareDigest inside a Monday 19:35 UTC slot matching the weekly 19:30 schedule.
+	pref.Zone = "UTC"
+	schedAt := time.Date(2026, 12, 7, 19, 35, 0, 0, time.UTC)
+	if err := b.prepareDigest(ctx, pref, schedAt); err != nil {
+		t.Fatal(err)
+	}
+	claimedDigest, err := b.Store.ClaimDigest(ctx, key.Bot, "dest", schedAt)
+	if err != nil || claimedDigest.ID == 0 {
+		t.Fatalf("ClaimDigest = %+v err=%v", claimedDigest, err)
+	}
+	assertEnglishText("scheduled-digest", claimedDigest.Text)
+	if !strings.Contains(claimedDigest.Text, "Market digest") {
+		t.Fatalf("scheduled digest did not render in English: %s", claimedDigest.Text)
+	}
+
+	// Batch management.
+	bm := assertEnglish("batch-menu", d.press(d.text("/list"), "Batch actions"))
+	bm = assertEnglish("batch-select-all", d.press(bm, "Select all matches"))
+	ba := assertEnglish("batch-actions", d.press(bm, "Edit selected"))
+	bf := assertEnglish("batch-field-source", d.press(ba, "Order source"))
+	assertEnglish("batch-preview", d.press(bf, "Top sample"))
+
+	// Read-only trade archive.
+	price := int64(45)
+	if err := b.Store.SaveTrade(ctx, key, storage.TradeChange{Trade: domain.Trade{
+		ID: "tr-en-1", Item: domain.PositionItem{ItemID: "set", Slug: "burston_prime_set"},
+		Kind: domain.TradeBuy, Quantity: 2, Platinum: &price, At: now.Add(-time.Hour), RecordedAt: now,
+	}}, now); err != nil {
+		t.Fatal(err)
+	}
+	la := assertEnglish("ledger-archive", d.text("/trade"))
+	lj := assertEnglish("ledger-journal", d.press(la, "Trade history"))
+	assertEnglish("ledger-detail", d.press(lj, "Buy"))
+	assertEnglish("ledger-export", d.press(d.text("/trade"), "Trades CSV"))
+
+	// Watch wizard (rank -> watch-mode -> side -> target -> filters -> save).
+	wz := assertEnglish("wizard-rank", d.text("/watch rolling_guard"))
+	wz = assertEnglish("wizard-mode", d.press(wz, "0"))
+	wz = assertEnglish("wizard-side", d.press(wz, "Fixed target"))
+	assertEnglish("wizard-target", d.press(wz, "Ask"))
+	wz = assertEnglish("wizard-filters", d.text("25"))
+	assertEnglish("wizard-saved", d.press(wz, "Save watch"))
+
+	// Alerts page, alert detail, and NotificationText/NotificationKeys localization for all 4 alert types.
+	if err := b.Store.QueueMarketAlert(ctx, "dest", now, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	itemInfo := domain.Item{Slug: "burston_prime_set", Name: "Burston Prime Set", EnglishName: "Burston Prime Set"}
+	order := domain.Order{ID: "ord1", Side: "sell", Platinum: 39, Quantity: 3, PerTrade: 2, User: domain.User{Name: "TennoTrader", Status: "ingame"}}
+	thresholdNotice := domain.Notification(itemInfo, rules[0], order, now)
+	newLowNotice := domain.NewLowNotification(itemInfo, order, 50, 44, now)
+	smartRule := rules[0]
+	smartRule.Mode = domain.SmartLow
+	smartNotice := domain.IntelligenceNotification(itemInfo, smartRule, order, now, 48.5, 20, 24*time.Hour, domain.Distribution{Median: 48.5, P10: 41.0}, 41.0, "entered_discount_zone")
+	n403, _, err := b.Store.Claim(ctx, "dest", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtSnap := market.Snapshot{Source: market.Realtime, Confirmation: market.Confirmation{Source: market.Realtime, OrderIDs: map[string]struct{}{"ord1": {}}}}
+	rtTriggeredSnap := market.Snapshot{Source: market.Realtime, Confirmation: market.Confirmation{Source: market.Realtime}}
+	reconcileSnap := market.Snapshot{Source: market.Reconciliation, Confirmation: market.Confirmation{Source: market.Reconciliation}}
+	for name, raw := range map[string]string{
+		"threshold-alert":   thresholdNotice,
+		"newlow-alert":      newLowNotice,
+		"smart-alert":       smartNotice,
+		"market403-alert":   n403.Text,
+		"rt-direct-alert":   rtSnap.Notice(thresholdNotice, "ord1"),
+		"rt-trigger-alert":  rtTriggeredSnap.Notice(thresholdNotice, "ord1"),
+		"rt-reconcile-alert": reconcileSnap.Notice(thresholdNotice, "ord1"),
+	} {
+		localized := b.NotificationText(ctx, owner, raw)
+		assertEnglishText(name, localized)
+		if strings.Contains(raw, "/w TennoTrader") && !strings.Contains(localized, "/w TennoTrader") {
+			t.Fatalf("%s modified whisper command:\n%s", name, localized)
+		}
+	}
+	nKeys := b.NotificationKeys(ctx, owner, storage.Notification{RuleID: rules[0].ID, Revision: rules[0].Revision, Slug: rules[0].Slug}, thresholdNotice)
+	for ri, row := range nKeys {
+		for bi, btn := range row {
+			assertEnglishText(fmt.Sprintf("notification-key[%d][%d]", ri, bi), btn.Text)
+		}
+	}
+	var threshRule domain.Rule
+	for _, r := range rules {
+		if r.WatchMode() == domain.Threshold && r.Slug == "burston_prime_set" {
+			threshRule = r
+			break
+		}
+	}
+	if _, err := b.Store.Observe(ctx, threshRule, itemInfo, "v1", []domain.Order{order}, now, "dest", false); err != nil {
+		t.Fatal(err)
+	}
+	ap := assertEnglish("alerts-page", d.press(d.text("/start"), "Recent alerts"))
+	assertEnglish("alert-detail", d.press(ap, "Burston Prime Set"))
 }

@@ -33,12 +33,12 @@ var analysisPeriods = map[string]time.Duration{
 func (i *interaction) analysisMenu(ctx context.Context) error {
 	r := i.analysisRule()
 	meta := fmt.Sprintf("%s · 每笔 <code>%d</code> 件", esc(i.filterLabel(r)), r.TradeUnit())
-	if a := attributes(r); a != "" {
+	if a := i.attributes(r); a != "" {
 		meta = "<code>" + esc(a) + "</code>\n" + meta
 	}
 	if i.english {
 		meta = fmt.Sprintf("%s · <code>%d</code> items per trade", esc(i.filterLabel(r)), r.TradeUnit())
-		if a := attributes(r); a != "" {
+		if a := i.attributes(r); a != "" {
 			meta = "<code>" + esc(a) + "</code>\n" + meta
 		}
 	}
@@ -60,7 +60,11 @@ func (i *interaction) analysisMenu(ctx context.Context) error {
 	if item.BulkTradable != nil && *item.BulkTradable {
 		var units []choice
 		for unit := 1; unit <= 6; unit++ {
-			units = append(units, button(markSelected(r.TradeUnit() == unit, fmt.Sprintf("%d 件/笔", unit)), fmt.Sprintf("analysis-unit %d", unit)))
+			unitLabel := fmt.Sprintf("%d 件/笔", unit)
+			if i.english {
+				unitLabel = fmt.Sprintf("%d/trade", unit)
+			}
+			units = append(units, button(markSelected(r.TradeUnit() == unit, unitLabel), fmt.Sprintf("analysis-unit %d", unit)))
 		}
 		rows = append(rows, units)
 	}
@@ -71,19 +75,19 @@ func (i *interaction) analysisPage(ctx context.Context, kind, period, notice str
 	switch kind {
 	case "history", "trend", "chart", "export":
 		if analysisPeriods[period] == 0 {
-			return i.say("请选择 24h、7d、30d 或 90d。")
+			return i.say(i.tr("请选择 24h、7d、30d 或 90d。", "Choose 24h, 7d, 30d, or 90d."))
 		}
 	case "depth":
 	case "market-history", "market-chart", "market-export":
 		if statisticsPeriod(period).count == 0 {
-			return i.say("请选择 24h、48h、7d、30d 或 90d。")
+			return i.say(i.tr("请选择 24h、48h、7d、30d 或 90d。", "Choose 24h, 48h, 7d, 30d, or 90d."))
 		}
 	case "opportunity":
 		if period != "buy" && period != "sell" {
-			return i.say("请选择买入或出售机会。")
+			return i.say(i.tr("请选择买入或出售机会。", "Choose buy or sell opportunity."))
 		}
 	default:
-		return i.say("请选择市场分析项目。")
+		return i.say(i.tr("请选择市场分析项目。", "Choose an analysis option."))
 	}
 	i.analysisKind, i.analysisPeriod = kind, period
 	if i.bot.quotes == nil {
@@ -142,15 +146,22 @@ func (i *interaction) loadAnalysis(ctx context.Context) {
 		sample, err := i.bot.Market.QuoteSnapshot(ctx, r.Query(), false)
 		if err != nil {
 			i.bot.marketError(ctx, err)
-			i.analysisText = "市场暂不可用，未取得订单深度。"
+			i.analysisText = i.tr("市场暂不可用，未取得订单深度。", "Market unavailable; order depth could not be loaded.")
 			return
 		}
 		i.recordPriceSample(ctx, r, sample)
-		i.analysisText = fmt.Sprintf("<i>全量查询的可见订单 · 采集 %s", esc(i.time(ctx, sample.At)))
-		if sample.Cached {
-			i.analysisText += " · 缓存"
+		if i.english {
+			i.analysisText = fmt.Sprintf("<i>All visible orders · Collected %s", esc(i.time(ctx, sample.At)))
+			if sample.Cached {
+				i.analysisText += " · Cached"
+			}
+		} else {
+			i.analysisText = fmt.Sprintf("<i>全量查询的可见订单 · 采集 %s", esc(i.time(ctx, sample.At)))
+			if sample.Cached {
+				i.analysisText += " · 缓存"
+			}
 		}
-		i.analysisText += "</i>\n\n" + depthText(r, sample.Orders)
+		i.analysisText += "</i>\n\n" + depthTextLocalized(r, sample.Orders, i.english)
 		return
 	}
 	span := min(analysisPeriods[i.analysisPeriod], time.Duration(i.bot.Config.Database.RetentionDays)*24*time.Hour)
@@ -164,12 +175,12 @@ func (i *interaction) loadAnalysis(ctx context.Context) {
 		}
 		i.exportFrom = from
 		if !from.Before(to) {
-			i.analysisText = "该导出范围已超过保留期。"
+			i.analysisText = i.tr("该导出范围已超过保留期。", "Export range is outside the retention window.")
 			return
 		}
 		if err := i.prepareSampleExport(ctx, r, from, to); err != nil {
 			i.bot.Log.Warn("market_export_failed", "error", err)
-			i.analysisText = "市场采样导出失败，请缩短时间范围后重试。"
+			i.analysisText = i.tr("市场采样导出失败，请缩短时间范围后重试。", "Failed to export samples. Try a shorter time range.")
 		}
 		return
 	}
@@ -178,19 +189,28 @@ func (i *interaction) loadAnalysis(ctx context.Context) {
 		var sell storage.SeriesHistory
 		sell, err = i.bot.Store.ReadSeries(ctx, r.SeriesKey("sell"), from, to)
 		if err == nil {
-			i.analysisText = fmt.Sprintf("<i>保留期内查询 %s · 每笔 %d 件</i>\n\n", span, r.TradeUnit())
+			if i.english {
+				i.analysisText = fmt.Sprintf("<i>Window %s (within retention) · %d items/trade</i>\n\n", span, r.TradeUnit())
+			} else {
+				i.analysisText = fmt.Sprintf("<i>保留期内查询 %s · 每笔 %d 件</i>\n\n", span, r.TradeUnit())
+			}
 			switch i.analysisKind {
 			case "history":
 				i.analysisText += i.describeSeries(ctx, buy, "买单", span) + "\n\n" + i.describeSeries(ctx, sell, "卖单", span)
-				i.analysisText += "\n\n<i>均值、分位数与波动按 UTC 半小时末次有效挂牌价等权计算。</i>"
+				i.analysisText += "\n\n<i>" + i.tr("均值、分位数与波动按 UTC 半小时末次有效挂牌价等权计算。", "Mean, quantiles, and spread use equal-weighted last valid prices per UTC 30m bucket.") + "</i>"
 			case "trend":
 				split := from.Add(span / 2)
 				i.analysisText += i.describeTrend(ctx, buy, "买单", split) + "\n\n" + i.describeTrend(ctx, sell, "卖单", split)
-				i.analysisText += "\n\n<i>对比窗口前后各一半的代表价中位数。</i>"
+				i.analysisText += "\n\n<i>" + i.tr("对比窗口前后各一半的代表价中位数。", "Compares representative medians between the first and second half of the window.") + "</i>"
 			case "chart":
 				if buy.Samples+sell.Samples > 0 {
-					i.analysisText += fmt.Sprintf("<blockquote>最近有效采样 · 买单 %s · 卖单 %s</blockquote>\n",
-						esc(i.time(ctx, buy.Last)), esc(i.time(ctx, sell.Last)))
+					if i.english {
+						i.analysisText += fmt.Sprintf("<blockquote>Latest valid sample · Bid %s · Ask %s</blockquote>\n",
+							esc(i.time(ctx, buy.Last)), esc(i.time(ctx, sell.Last)))
+					} else {
+						i.analysisText += fmt.Sprintf("<blockquote>最近有效采样 · 买单 %s · 卖单 %s</blockquote>\n",
+							esc(i.time(ctx, buy.Last)), esc(i.time(ctx, sell.Last)))
+					}
 				}
 				err = i.prepareAnalysisMedia(ctx, from, to, buy, sell)
 			}
@@ -198,7 +218,7 @@ func (i *interaction) loadAnalysis(ctx context.Context) {
 	}
 	if err != nil {
 		i.bot.Log.Warn("market_analysis_failed", "kind", i.analysisKind, "error", err)
-		i.analysisText = "市场分析生成失败，请缩短时间范围后重试。"
+		i.analysisText = i.tr("市场分析生成失败，请缩短时间范围后重试。", "Failed to generate analysis. Try a shorter time range.")
 	}
 }
 
@@ -207,6 +227,7 @@ func (i *interaction) describeTrend(ctx context.Context, h storage.SeriesHistory
 	if side == "买单" {
 		icon = "🟢"
 	}
+	sideTitle := i.ui(side)
 	var earlier, later []domain.PricePoint
 	for _, p := range h.Points {
 		if p.At.Before(split) {
@@ -216,16 +237,28 @@ func (i *interaction) describeTrend(ctx context.Context, h storage.SeriesHistory
 		}
 	}
 	if len(earlier) < 2 || len(later) < 2 {
+		if i.english {
+			return fmt.Sprintf("%s <b>%s</b>\n<blockquote>Earlier <code>%d</code> buckets · Later <code>%d</code> buckets · Insufficient data\nLatest sample %s</blockquote>",
+				icon, sideTitle, len(earlier), len(later), esc(i.time(ctx, h.Last)))
+		}
 		return fmt.Sprintf("%s <b>%s</b>\n<blockquote>前段 <code>%d</code> 桶 · 后段 <code>%d</code> 桶 · 数据不足\n最近有效采样 %s</blockquote>",
-			icon, side, len(earlier), len(later), esc(i.time(ctx, h.Last)))
+			icon, sideTitle, len(earlier), len(later), esc(i.time(ctx, h.Last)))
 	}
 	first, last := domain.SummarizePrices(earlier), domain.SummarizePrices(later)
 	pct := ""
 	if first.Median > 0 {
-		pct = fmt.Sprintf("（<b>%+.1f%%</b>）", 100*(last.Median-first.Median)/first.Median)
+		if i.english {
+			pct = fmt.Sprintf(" (<b>%+.1f%%</b>)", 100*(last.Median-first.Median)/first.Median)
+		} else {
+			pct = fmt.Sprintf("（<b>%+.1f%%</b>）", 100*(last.Median-first.Median)/first.Median)
+		}
+	}
+	if i.english {
+		return fmt.Sprintf("%s <b>%s</b>\n<blockquote>Median <code>%.2f → %.2f p</code>%s\nEarlier <code>%d</code> · Later <code>%d</code> buckets · Latest <b>%d p</b>\nSampled %s</blockquote>",
+			icon, sideTitle, first.Median, last.Median, pct, first.Count, last.Count, last.Last.Price, esc(i.time(ctx, last.Last.At)))
 	}
 	return fmt.Sprintf("%s <b>%s</b>\n<blockquote>中位数 <code>%.2f → %.2f p</code>%s\n前段 <code>%d</code> 桶 · 后段 <code>%d</code> 桶 · 最近 <b>%d p</b>\n采样 %s</blockquote>",
-		icon, side, first.Median, last.Median, pct, first.Count, last.Count, last.Last.Price, esc(i.time(ctx, last.Last.At)))
+		icon, sideTitle, first.Median, last.Median, pct, first.Count, last.Count, last.Last.Price, esc(i.time(ctx, last.Last.At)))
 }
 
 func (i *interaction) describeSeries(ctx context.Context, h storage.SeriesHistory, side string, span time.Duration) string {
@@ -233,45 +266,68 @@ func (i *interaction) describeSeries(ctx context.Context, h storage.SeriesHistor
 	if side == "买单" {
 		icon = "🟢"
 	}
+	sideTitle := i.ui(side)
 	if h.Observations == 0 {
-		return icon + " <b>" + side + "</b>\n<blockquote><i>尚未采样</i></blockquote>"
+		return icon + " <b>" + sideTitle + "</b>\n<blockquote><i>" + i.tr("尚未采样", "No samples yet") + "</i></blockquote>"
 	}
 	if h.Samples == 0 {
-		return fmt.Sprintf("%s <b>%s</b>\n<blockquote>%d 次成功采集，均无合格订单</blockquote>", icon, side, h.Observations)
+		if i.english {
+			return fmt.Sprintf("%s <b>%s</b>\n<blockquote>%d successful polls, no eligible listings</blockquote>", icon, sideTitle, h.Observations)
+		}
+		return fmt.Sprintf("%s <b>%s</b>\n<blockquote>%d 次成功采集，均无合格订单</blockquote>", icon, sideTitle, h.Observations)
 	}
 	d := domain.SummarizePrices(h.Points)
 	coverage := 0.0
 	if span > 0 {
 		coverage = 100 * float64(h.Last.Sub(h.First)) / float64(span)
 	}
-	body := fmt.Sprintf("有效 <code>%d/%d</code> 次 · <code>%d</code> 个时间桶\n<b>实测最低 %d p</b> · <b>最高 %d p</b> · 最近 <code>%d p</code>\n覆盖 %s 至 %s（<code>%.1f%%</code> 时间跨度）",
-		h.Samples, h.Observations, d.Count, h.Min, h.Max, d.Last.Price, esc(i.time(ctx, h.First)), esc(i.time(ctx, h.Last)), coverage)
+	var body string
+	if i.english {
+		body = fmt.Sprintf("Valid <code>%d/%d</code> · <code>%d</code> buckets\n<b>Min %d p</b> · <b>Max %d p</b> · Latest <code>%d p</code>\nSpan %s to %s (<code>%.1f%%</code>)",
+			h.Samples, h.Observations, d.Count, h.Min, h.Max, d.Last.Price, esc(i.time(ctx, h.First)), esc(i.time(ctx, h.Last)), coverage)
+	} else {
+		body = fmt.Sprintf("有效 <code>%d/%d</code> 次 · <code>%d</code> 个时间桶\n<b>实测最低 %d p</b> · <b>最高 %d p</b> · 最近 <code>%d p</code>\n覆盖 %s 至 %s（<code>%.1f%%</code> 时间跨度）",
+			h.Samples, h.Observations, d.Count, h.Min, h.Max, d.Last.Price, esc(i.time(ctx, h.First)), esc(i.time(ctx, h.Last)), coverage)
+	}
 	if h.Samples > 1 {
 		if h.FirstPrice > 0 {
-			body += fmt.Sprintf("\n首末变化 <code>%+d p（%+.1f%%）</code>", d.Last.Price-h.FirstPrice, 100*float64(d.Last.Price-h.FirstPrice)/float64(h.FirstPrice))
+			if i.english {
+				body += fmt.Sprintf("\nFirst-to-last <code>%+d p (%+.1f%%)</code>", d.Last.Price-h.FirstPrice, 100*float64(d.Last.Price-h.FirstPrice)/float64(h.FirstPrice))
+			} else {
+				body += fmt.Sprintf("\n首末变化 <code>%+d p（%+.1f%%）</code>", d.Last.Price-h.FirstPrice, 100*float64(d.Last.Price-h.FirstPrice)/float64(h.FirstPrice))
+			}
 		} else {
-			body += fmt.Sprintf("\n首末变化 <code>%+d p</code>", d.Last.Price-h.FirstPrice)
+			if i.english {
+				body += fmt.Sprintf("\nFirst-to-last <code>%+d p</code>", d.Last.Price-h.FirstPrice)
+			} else {
+				body += fmt.Sprintf("\n首末变化 <code>%+d p</code>", d.Last.Price-h.FirstPrice)
+			}
 		}
 	}
 	if d.Count < 2 {
-		return icon + " <b>" + side + "</b>\n<blockquote>" + body + "\n<i>数据不足，等待更多时段的采样。</i></blockquote>"
+		return icon + " <b>" + sideTitle + "</b>\n<blockquote>" + body + "\n<i>" + i.tr("数据不足，等待更多时段的采样。", "Insufficient data; waiting for more buckets.") + "</i></blockquote>"
 	}
 	vsMedian := "—"
 	if d.Median > 0 {
 		vsMedian = fmt.Sprintf("%+.1f%%", 100*(float64(d.Last.Price)-d.Median)/d.Median)
 	}
-	body += fmt.Sprintf("\n均值 <code>%.2f</code> · 中位数 <code>%.2f</code> · 最新较中位数 <b>%s</b>\nP10 <code>%.2f</code> · P25 <code>%.2f</code> · P75 <code>%.2f</code> · P90 <code>%.2f</code>\nIQR <code>%.2f</code> · MAD <code>%.2f</code> · 标准差 <code>%.2f</code>（p）",
-		d.Mean, d.Median, vsMedian, d.P10, d.P25, d.P75, d.P90, d.IQR, d.MAD, d.StdDev)
-	if d.Count < 30 || coverage < 25 {
-		body += "\n<i>数据覆盖有限，统计只反映已采样时段。</i>"
+	if i.english {
+		body += fmt.Sprintf("\nMean <code>%.2f</code> · Median <code>%.2f</code> · vs median <b>%s</b>\nP10 <code>%.2f</code> · P25 <code>%.2f</code> · P75 <code>%.2f</code> · P90 <code>%.2f</code>\nIQR <code>%.2f</code> · MAD <code>%.2f</code> · StdDev <code>%.2f</code> (p)",
+			d.Mean, d.Median, vsMedian, d.P10, d.P25, d.P75, d.P90, d.IQR, d.MAD, d.StdDev)
+	} else {
+		body += fmt.Sprintf("\n均值 <code>%.2f</code> · 中位数 <code>%.2f</code> · 最新较中位数 <b>%s</b>\nP10 <code>%.2f</code> · P25 <code>%.2f</code> · P75 <code>%.2f</code> · P90 <code>%.2f</code>\nIQR <code>%.2f</code> · MAD <code>%.2f</code> · 标准差 <code>%.2f</code>（p）",
+			d.Mean, d.Median, vsMedian, d.P10, d.P25, d.P75, d.P90, d.IQR, d.MAD, d.StdDev)
 	}
-	return icon + " <b>" + side + "</b>\n<blockquote>" + body + "</blockquote>"
+	if d.Count < 30 || coverage < 25 {
+		body += "\n<i>" + i.tr("数据覆盖有限，统计只反映已采样时段。", "Limited coverage; stats reflect sampled periods only.") + "</i>"
+	}
+	return icon + " <b>" + sideTitle + "</b>\n<blockquote>" + body + "</blockquote>"
 }
 
 func (i *interaction) prepareAnalysisMedia(ctx context.Context, from, to time.Time, buy, sell storage.SeriesHistory) error {
 	defer metrics.Time(ctx, metrics.Chart)()
 	if len(buy.Points)+len(sell.Points) == 0 {
-		i.analysisText += "当前交易属性、来源和筛选条件下暂无有效挂牌采样。"
+		i.analysisText += i.tr("当前交易属性、来源和筛选条件下暂无有效挂牌采样。", "No valid listing samples for this variant, source, and filter.")
 		return nil
 	}
 	r := i.analysisRule()
@@ -307,7 +363,7 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 		return err
 	}
 	if len(page) == 0 {
-		i.analysisText = "当前窗口中暂无更多采样。"
+		i.analysisText = i.tr("当前窗口中暂无更多采样。", "No more samples in this window.")
 		return nil
 	}
 	var buf bytes.Buffer
@@ -330,10 +386,14 @@ func (i *interaction) prepareSampleExport(ctx context.Context, r domain.Rule, fr
 		return err
 	}
 	if buf.Len() > 2<<20 {
-		i.analysisText = "导出文件超过 2 MiB 上限，请缩短时间范围后重试。"
+		i.analysisText = i.tr("导出文件超过 2 MiB 上限，请缩短时间范围后重试。", "Export exceeds the 2 MiB limit. Try a shorter time range.")
 		return nil
 	}
-	i.analysisText = fmt.Sprintf("本页 <code>%d</code> 个原始样本 · 价格空白表示没有合格订单。\n", len(page))
+	if i.english {
+		i.analysisText = fmt.Sprintf("<code>%d</code> raw samples on this page · Blank price means no eligible listings.\n", len(page))
+	} else {
+		i.analysisText = fmt.Sprintf("本页 <code>%d</code> 个原始样本 · 价格空白表示没有合格订单。\n", len(page))
+	}
 	i.analysisMedia = buf.Bytes()
 	i.exportNext = next
 	return nil
@@ -348,22 +408,26 @@ func (i *interaction) sendAnalysisMedia(ctx context.Context) {
 	r := i.analysisRule()
 	caption := fmt.Sprintf("<code>%s</code> · <b>%s</b> · %s · %d 件/笔", esc(r.Slug),
 		esc(i.analysisPeriod), esc(r.Query().Source), r.TradeUnit())
+	if i.english {
+		caption = fmt.Sprintf("<code>%s</code> · <b>%s</b> · %s · %d/trade", esc(r.Slug),
+			esc(i.analysisPeriod), esc(r.Query().Source), r.TradeUnit())
+	}
 	var err error
 	switch i.analysisKind {
 	case "ledger-export":
-		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>FormaWatch 交易导出</b> · <code>"+esc(i.analysisPeriod)+"</code> · UTC", i.analysisMedia)
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>"+i.tr("FormaWatch 交易导出", "FormaWatch trade export")+"</b> · <code>"+esc(i.analysisPeriod)+"</code> · UTC", i.analysisMedia)
 	case "replay-chart":
-		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🧪 <b>挂牌信号回放</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.location(ctx).String()), i.analysisMedia)
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🧪 <b>"+i.tr("挂牌信号回放", "Listing signal replay")+"</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.location(ctx).String()), i.analysisMedia)
 	case "replay-export":
-		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>挂牌信号回放 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>"+i.tr("挂牌信号回放 CSV", "Listing signal replay CSV")+"</b> · <code>"+esc(r.Slug)+"</code> · UTC", i.analysisMedia)
 	case "market-chart":
-		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 <b>市场价格图表</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.analysisPeriod)+" · Warframe Market Statistics", i.analysisMedia)
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 <b>"+i.tr("市场价格图表", "Market price chart")+"</b> · <code>"+esc(r.Slug)+"</code> · "+esc(i.analysisPeriod)+" · Warframe Market Statistics", i.analysisMedia)
 	case "market-export":
-		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>市场汇总 CSV</b> · <code>"+esc(r.Slug)+"</code> · UTC · Warframe Market Statistics", i.analysisMedia)
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 <b>"+i.tr("市场汇总 CSV", "Market summary CSV")+"</b> · <code>"+esc(r.Slug)+"</code> · UTC · Warframe Market Statistics", i.analysisMedia)
 	case "chart":
-		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 "+caption+"\n<i>半小时末次有效挂牌价 · "+esc(i.location(ctx).String())+"</i>", i.analysisMedia)
+		err = i.bot.Out.SendPhoto(ctx, i.key.Chat, "🖼 "+caption+"\n<i>"+i.tr("半小时末次有效挂牌价", "Last valid listing price per 30m bucket")+" · "+esc(i.location(ctx).String())+"</i>", i.analysisMedia)
 	default:
-		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 "+caption+"\n<i>UTC 原始采样</i>", i.analysisMedia)
+		err = i.bot.Out.SendCSV(ctx, i.key.Chat, "📥 "+caption+"\n<i>"+i.tr("UTC 原始采样", "Raw UTC samples")+"</i>", i.analysisMedia)
 	}
 	sep := ""
 	if i.analysisText != "" && !strings.HasSuffix(i.analysisText, "\n") {

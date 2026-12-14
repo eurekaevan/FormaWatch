@@ -89,3 +89,12 @@ func TestPriceStatisticsUseTypeSevenQuantiles(t *testing.T) {
 		t.Fatalf("configured percentile did not trigger: %s", reason)
 	}
 }
+
+func TestIntelligentRuleQueryForcesAllOrders(t *testing.T) {
+	for _, mode := range []WatchMode{NewLow, NewHigh, RollingLow, SmartLow} {
+		q := (Rule{Slug: "rolling_guard", Mode: mode, Source: "top", Platform: "pc", Language: "en"}).Query()
+		if q.Source != "all" {
+			t.Fatalf("mode %s Query().Source = %q, want all", mode, q.Source)
+		}
+	}
+}

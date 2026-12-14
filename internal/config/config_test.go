@@ -252,9 +252,27 @@ seller_status = "unknown"`, `[market]
 order_source = "top"
 [monitoring]
 seller_status = "offline"`, `[telegram]
-default_timezone = "Bad/Timezone"`} {
+default_timezone = "Bad/Timezone"`, `[telegram]
+enabled = true
+interactive = true
+allowed_user_ids = [100]
+allowed_chat_ids = [200]`} {
 		if _, _, err := Load(write(t, raw)); err == nil {
 			t.Errorf("accepted %q", raw)
+		}
+	}
+	cfg, _, err = Load(write(t, minimal))
+	if err != nil || cfg.Telegram.DefaultTimezone != "UTC" {
+		t.Fatalf("default timezone = %q err=%v", cfg.Telegram.DefaultTimezone, err)
+	}
+	for _, mode := range []string{"new_high", "rolling_low", "smart_low"} {
+		side := "sell"
+		if mode == "new_high" {
+			side = "buy"
+		}
+		raw := "[[watch]]\nid=\"i\"\nslug=\"rolling_guard\"\nmode=\"" + mode + "\"\nside=\"" + side + "\"\norder_source=\"top\"\n"
+		if _, _, err := Load(write(t, raw)); err == nil {
+			t.Fatalf("accepted order_source=top on %s", mode)
 		}
 	}
 }

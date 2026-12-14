@@ -15,6 +15,14 @@ type DigestPreference struct {
 	Enabled             bool
 }
 
+type DigestDelivery struct {
+	Period      string
+	State       string
+	Error       string
+	GeneratedAt time.Time
+	UpdatedAt   time.Time
+}
+
 func (s *Store) DigestPreference(ctx context.Context, key BotKey) (DigestPreference, error) {
 	p := DigestPreference{User: key.User, Cadence: "daily", Zone: "UTC", Pool: "favorite", Minute: 19 * 60}
 	err := s.db.QueryRowContext(ctx, `SELECT cadence,zone,pool,minute,enabled,revision FROM digest_preferences WHERE bot=? AND user_id=?`, key.Bot, key.User).Scan(&p.Cadence, &p.Zone, &p.Pool, &p.Minute, &p.Enabled, &p.Revision)
@@ -58,10 +66,40 @@ func saveDigestPreference(ctx context.Context, tx *sql.Tx, key BotKey, p DigestP
 }
 
 func (s *Store) DigestExists(ctx context.Context, key BotKey, period string) (bool, error) {
-	var found bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM digest_deliveries WHERE bot=? AND user_id=? AND period=?
-		AND NOT(state='cancelled' AND message_id IS NULL AND error IN ('schedule changed','rule revision superseded')))`, key.Bot, key.User, period).Scan(&found)
-	return found, err
+	state, err := s.DigestPeriodState(ctx, key, period)
+	return state != "", err
+}
+
+// DigestPeriodState omits cancelled deliveries that QueueDigest may replace.
+func (s *Store) DigestPeriodState(ctx context.Context, key BotKey, period string) (string, error) {
+	var state string
+	err := s.db.QueryRowContext(ctx, `SELECT state FROM digest_deliveries WHERE bot=? AND user_id=? AND period=?
+        AND NOT(state='cancelled' AND message_id IS NULL AND error IN ('schedule changed','rule revision superseded'))`, key.Bot, key.User, period).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return state, err
+}
+
+// LastDigestDelivery returns the latest meaningful delivery for the user,
+// ignoring unattempted cancellations caused by schedule edits.
+func (s *Store) LastDigestDelivery(ctx context.Context, key BotKey, excludeQueued bool) (DigestDelivery, bool, error) {
+	var d DigestDelivery
+	var generatedAt, updatedAt int64
+	err := s.db.QueryRowContext(ctx, `SELECT period,state,error,generated_at,updated_at FROM digest_deliveries
+        WHERE bot=? AND user_id=?
+        AND NOT(state='cancelled' AND message_id IS NULL AND error IN ('schedule changed','rule revision superseded'))
+        AND (?=0 OR state<>'queued')
+        ORDER BY updated_at DESC, id DESC LIMIT 1`, key.Bot, key.User, excludeQueued).Scan(&d.Period, &d.State, &d.Error, &generatedAt, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DigestDelivery{}, false, nil
+	}
+	if err != nil {
+		return DigestDelivery{}, false, err
+	}
+	d.GeneratedAt = time.UnixMilli(generatedAt)
+	d.UpdatedAt = time.UnixMilli(updatedAt)
+	return d, true, nil
 }
 
 func (s *Store) QueueDigest(ctx context.Context, key BotKey, p DigestPreference, period, text string, now time.Time) error {

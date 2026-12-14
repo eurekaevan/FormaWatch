@@ -86,26 +86,58 @@ func (i *interaction) watchMode() error {
 	if i.session.ThresholdSource == "" {
 		i.session.ThresholdSource = i.session.Draft.Source
 	}
-	return i.view("🔔 <b>选择监控模式</b>", "watch-mode",
+	return i.view(i.tr("🔔 <b>选择监控模式</b>", "🔔 <b>Choose watch mode</b>"), "watch-mode",
 		[]choice{button("🎯 固定目标价格", "choose-threshold"), button("📉 新低价监控", "choose-low")}, backCancel("attribute-back"))
 }
 func (i *interaction) side() error {
 	back := "watch-mode"
-	return i.view("↔️ <b>选择挂牌方向</b>", "side", []choice{button("🟢 卖单 ≤ 目标价", "side sell"), button("🔵 买单 ≥ 目标价", "side buy")}, backCancel(back))
+	return i.view(i.tr("↔️ <b>选择挂牌方向</b>", "↔️ <b>Choose listing side</b>"), "side", []choice{button("🟢 卖单 ≤ 目标价", "side sell"), button("🔵 买单 ≥ 目标价", "side buy")}, backCancel(back))
 }
 func (i *interaction) target() error {
-	return i.view("🎯 <b>输入目标价格</b>\n<i>请输入目标白金价格（1–900000）。</i>", "target", backCancel("side-view"))
+	return i.view(i.tr("🎯 <b>输入目标价格</b>\n<i>请输入目标白金价格（1–900000）。</i>", "🎯 <b>Enter target price</b>\n<i>Send a target price in platinum (1–900000).</i>"), "target", backCancel("side-view"))
 }
 func (i *interaction) filters() error {
 	back := "target-view"
 	if i.session.Draft.WatchMode() == domain.NewLow {
 		back = "watch-mode"
 	}
-	return i.view("🎛 <b>过滤与执行条件</b>\n<blockquote>"+ruleSummary(i.session.Draft)+"</blockquote>\n\n<i>可直接点击下方确认，或发送 字段=值 调整。</i>\n"+esc(editHelp),
-		"filters", []choice{button("✅ 使用当前条件", "confirm-create")}, backCancel(back))
+	return i.view(i.tr("🎛 <b>过滤与执行条件</b>\n<blockquote>", "🎛 <b>Filters &amp; execution</b>\n<blockquote>")+i.ruleSummary(i.session.Draft)+i.tr("</blockquote>\n\n<i>可直接点击保存监控，或发送 字段=值 调整。</i>\n", "</blockquote>\n\n<i>Tap Save watch directly, or send key=value pairs to adjust.</i>\n")+esc(modeEditHelpLocalized(i.session.Draft, i.english)),
+		"filters", []choice{button("💾 保存监控", "save")}, backCancel(back))
 }
-func (i *interaction) confirmCreate() error {
-	return i.view("📋 <b>确认创建监控？</b>\n<blockquote>"+ruleSummary(i.session.Draft)+"</blockquote>", "confirm-create", []choice{button("💾 保存监控", "save")}, backCancel("filters-view"))
+
+func (i *interaction) priceDrop(from, to int) string {
+	if !i.english {
+		return domain.PriceDrop(from, to)
+	}
+	if from <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d p (%.1f%%)", from-to, 100*float64(from-to)/float64(from))
+}
+
+func (i *interaction) ruleSummary(r domain.Rule) string {
+	if !i.english {
+		return ruleSummary(r)
+	}
+	active := "Enabled"
+	if !r.Enabled {
+		active = "Paused"
+	}
+	switch r.WatchMode() {
+	case domain.NewLow:
+		return fmt.Sprintf("<b>%s</b> · %s · <code>New low</code>\n%s · All visible asks\n%s · Stock ≥%d · Interval %s",
+			esc(r.Slug), active, esc(profile(r)), esc(i.ui(filterStatus(r.Status))), r.MinQuantity, r.Interval)
+	case domain.NewHigh, domain.RollingLow, domain.SmartLow:
+		return fmt.Sprintf("<b>%s</b> · %s · <code>%s</code> · %s\n%s · %s · %d/trade\n%s · Stock ≥%d · Interval %s · %s",
+			esc(r.Slug), active, esc(i.ui(modeLabel(r))), i.ui(sideLabel(r.Side)), esc(profile(r)), esc(r.Source), r.TradeUnit(), esc(i.ui(filterStatus(r.Status))), r.MinQuantity, r.Interval, esc(replayParamsLocalized(r, true)))
+	default:
+		direction := "≤"
+		if r.Side == "buy" {
+			direction = "≥"
+		}
+		return fmt.Sprintf("<b>%s</b> · %s · <code>Fixed target</code> · <b>%s %s %d p</b>\n%s · %s\n%s · Stock ≥%d · Interval %s · Cooldown %s",
+			esc(r.Slug), active, i.ui(sideLabel(r.Side)), direction, r.Target, esc(profile(r)), esc(r.Source), esc(i.ui(filterStatus(r.Status))), r.MinQuantity, r.Interval, r.Cooldown)
+	}
 }
 
 func ruleSummary(r domain.Rule) string {
@@ -153,9 +185,9 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 		if i.session.Item.Slug != "" {
 			back = button("⬅ 返回商品", "item")
 		}
-		empty := "📋 <b>当前没有符合条件的监控规则。</b>"
+		empty := i.tr("📋 <b>当前没有符合条件的监控规则。</b>", "📋 <b>No matching watches.</b>")
 		if mode == "history" || mode == "slug-history" || mode == "item-history" {
-			empty = "📈 <b>没有可查看的监控历史。</b>"
+			empty = i.tr("📈 <b>没有可查看的监控历史。</b>", "📈 <b>No watch history available.</b>")
 		}
 		return i.view(empty, "menu", []choice{back, button("🏠 主菜单", "cmd start")})
 	}
@@ -164,19 +196,28 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 	rows := make([][]choice, 0, 12)
 	var lines []string
 	for _, r := range rules[start:end] {
-		label := r.Slug + " · " + sideLabel(r.Side)
+		label := r.Slug + " · " + i.ui(sideLabel(r.Side))
 		item, err := i.bot.Store.CatalogItem(ctx, r.Slug)
 		if err != nil {
 			return err
 		}
 		if item.ID != "" {
-			label = displayName(item, i.locale(ctx)) + " · " + modeLabel(r)
+			label = displayName(item, i.locale(ctx)) + " · " + i.ui(modeLabel(r))
 		}
-
+		if attr := i.attributes(r); attr != "" {
+			label += " · " + attr
+		}
+		if r.WatchMode() == domain.Threshold {
+			dir := "≤"
+			if r.Side == "buy" {
+				dir = "≥"
+			}
+			label += fmt.Sprintf(" · %s%dp", dir, r.Target)
+		}
 		if !r.Enabled {
-			label += " · 暂停"
+			label += i.tr(" · 暂停", " · Paused")
 		}
-		lines = append(lines, lifecycleIcon(r)+" <b>"+esc(label)+"</b> · <code>"+esc(lifecycleLabel(r))+"</code>")
+		lines = append(lines, lifecycleIcon(r)+" <b>"+esc(label)+"</b> · <code>"+esc(i.ui(lifecycleLabel(r)))+"</code>")
 		op := mode
 		if mode == "item-watches" {
 			op = "detail"
@@ -194,12 +235,16 @@ func (i *interaction) rules(ctx context.Context, page int, mode string) error {
 		rows = append(rows, []choice{button("⬅ 返回商品", "item")})
 	}
 	rows = append(rows, []choice{button("🏠 主菜单", "cmd start")})
-	return i.view(fmt.Sprintf("📋 <b>监控列表</b> · <code>%d</code> 条 · 第 <code>%d/%d</code> 页\n\n<blockquote>%s</blockquote>", len(rules), page+1, last+1, strings.Join(lines, "\n")), mode, rows...)
+	return i.view(fmt.Sprintf(i.tr("📋 <b>监控列表</b> · <code>%d</code> 条 · 第 <code>%d/%d</code> 页\n\n<blockquote>%s</blockquote>", "📋 <b>Watchlist</b> · <code>%d</code> · Page <code>%d/%d</code>\n\n<blockquote>%s</blockquote>"), len(rules), page+1, last+1, strings.Join(lines, "\n")), mode, rows...)
 }
 func ruleChoice(r domain.Rule, label, op string) choice {
 	return button(label, "pick-rule "+r.ID+" "+strconv.FormatInt(r.Revision, 10)+" "+op)
 }
 func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
+	return i.detailWithNotice(ctx, r, "")
+}
+
+func (i *interaction) detailWithNotice(ctx context.Context, r domain.Rule, notice string) error {
 	outcome, at, err := i.bot.Store.RuleOutcome(ctx, r.ID)
 	if err != nil {
 		return err
@@ -212,8 +257,8 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 	if item.ID != "" {
 		name = displayName(item, i.locale(ctx))
 	}
-	header := fmt.Sprintf("%s <b>%s</b>\n<code>%s</code> · <b>%s</b>", lifecycleIcon(r), esc(name), esc(modeLabel(r)), esc(lifecycleLabel(r)))
-	if attr := attributes(r); attr != "" {
+	header := fmt.Sprintf("%s <b>%s</b>\n<code>%s</code> · <b>%s</b>", lifecycleIcon(r), esc(name), esc(i.ui(modeLabel(r))), esc(i.ui(lifecycleLabel(r))))
+	if attr := i.attributes(r); attr != "" {
 		header += " · <code>" + esc(attr) + "</code>"
 	}
 
@@ -226,13 +271,13 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 			return err
 		}
 		if state.Initial == 0 {
-			priceLines = append(priceLines, "⏳ 等待首次有效价格采样。")
+			priceLines = append(priceLines, i.tr("⏳ 等待首次有效价格采样。", "⏳ Waiting for the first valid price sample."))
 		} else {
 			priceLines = append(priceLines,
-				fmt.Sprintf("📉 <b>历史观测最低 %d p</b> · 累计跌幅 <code>%s</code>", state.Lowest, esc(domain.PriceDrop(state.Initial, state.Lowest))),
-				fmt.Sprintf("初始价格 <code>%d p</code> · 最近有效最低 <code>%d p</code>", state.Initial, state.Current),
-				fmt.Sprintf("当前较初始 %s · 累计突破 <code>%d</code> 次 · 最近突破 %s", esc(domain.PriceDrop(state.Initial, state.Current)), state.Breaks, esc(i.time(ctx, state.Broken))),
-				fmt.Sprintf("首次采样 %s · 最近有效采样 %s", esc(i.time(ctx, state.Initialized)), esc(i.time(ctx, state.Checked))))
+				fmt.Sprintf(i.tr("📉 <b>历史观测最低 %d p</b> · 累计跌幅 <code>%s</code>", "📉 <b>Observed low %d p</b> · Total drop <code>%s</code>"), state.Lowest, esc(i.priceDrop(state.Initial, state.Lowest))),
+				fmt.Sprintf(i.tr("初始价格 <code>%d p</code> · 最近有效最低 <code>%d p</code>", "Initial <code>%d p</code> · Latest valid low <code>%d p</code>"), state.Initial, state.Current),
+				fmt.Sprintf(i.tr("当前较初始 %s · 累计突破 <code>%d</code> 次 · 最近突破 %s", "Vs initial %s · Breaks <code>%d</code> · Last break %s"), esc(i.priceDrop(state.Initial, state.Current)), state.Breaks, esc(i.time(ctx, state.Broken))),
+				fmt.Sprintf(i.tr("首次采样 %s · 最近有效采样 %s", "First sample %s · Latest valid sample %s"), esc(i.time(ctx, state.Initialized)), esc(i.time(ctx, state.Checked))))
 		}
 	} else if r.WatchMode().Intelligent() {
 		state, err := i.bot.Store.StrategyState(ctx, r.ID)
@@ -240,7 +285,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 			return err
 		}
 		priceLines = append(priceLines, esc(i.signalDetails(ctx, r, state)))
-		edit = ruleChoice(r, "⚙️ 高级设置", "edit")
+		edit = ruleChoice(r, "⚙️ 策略参数", "signal-edit")
 		if r.WatchMode() == domain.NewHigh {
 			edit = ruleChoice(r, "🔄 重置最高纪录", "reset-high")
 		}
@@ -249,9 +294,9 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 		if err != nil {
 			return err
 		}
-		targetLine := fmt.Sprintf("🎯 <b>目标 %s %s %d p</b>", sideLabel(r.Side), map[string]string{"sell": "≤", "buy": "≥"}[r.Side], r.Target)
+		targetLine := fmt.Sprintf(i.tr("🎯 <b>目标 %s %s %d p</b>", "🎯 <b>Target %s %s %d p</b>"), i.ui(sideLabel(r.Side)), map[string]string{"sell": "≤", "buy": "≥"}[r.Side], r.Target)
 		if len(summaries) > 0 {
-			targetLine += " · " + esc(snapshotLabel(summaries[0], i.now))
+			targetLine += " · " + esc(snapshotLabelLocalized(summaries[0], i.now, i.english))
 		}
 		priceLines = append(priceLines, targetLine)
 	}
@@ -261,7 +306,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 			return err
 		}
 		if o, ok := i.bot.Realtime.Preview(r); p.RealtimePreview && ok {
-			priceLines = append(priceLines, fmt.Sprintf("⚡ 候选机会 <code>%d p / 笔</code> · 尚未确认", o.Price))
+			priceLines = append(priceLines, fmt.Sprintf(i.tr("⚡ 候选机会 <code>%d p / 笔</code> · 尚未确认", "⚡ Candidate <code>%d p</code> · Unconfirmed"), o.Price))
 		}
 	}
 
@@ -269,36 +314,43 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 	if err != nil {
 		return err
 	}
-	sourceLabel := map[string]string{"scheduled": "周期检查", "realtime": "实时触发 REST", "reconciliation": "连接恢复校准", "manual": "手动检查"}[source]
-	if sourceLabel == "" {
-		sourceLabel = "暂无来源记录"
+	sourceText := map[string]string{"scheduled": "周期检查", "realtime": "实时触发 REST", "reconciliation": "连接恢复校准", "manual": "手动检查"}[source]
+	if i.english {
+		sourceText = map[string]string{"scheduled": "Scheduled check", "realtime": "Real-time REST", "reconciliation": "Reconnect sync", "manual": "Manual check"}[source]
+	}
+	if sourceText == "" {
+		sourceText = i.tr("暂无来源记录", "No source yet")
 	}
 	metaLines := []string{
-		"🎛 " + esc(filterDescription(r)) + " · 周期 <code>" + esc(r.Interval.String()) + "</code>",
-		fmt.Sprintf("⚡ 执行 %s · %s", esc(r.ExecutionMode()), esc(i.bot.Realtime.RuleStatus(r))),
-		fmt.Sprintf("🕒 最近有效周期采样 %s", esc(i.time(ctx, scheduled))),
-		fmt.Sprintf("⚡ 最近提前确认 %s · 最近价格事件 %s", esc(i.time(ctx, event)), esc(sourceLabel)),
+		"🎛 " + esc(i.filterLabel(r)) + i.tr(" · 周期 <code>", " · Interval <code>") + esc(r.Interval.String()) + "</code>",
+		fmt.Sprintf(i.tr("⚡ 执行 %s · %s", "⚡ Execution %s · %s"), esc(r.ExecutionMode()), esc(i.ui(i.bot.Realtime.RuleStatus(r)))),
+		fmt.Sprintf(i.tr("🕒 最近有效周期采样 %s", "🕒 Last valid scheduled sample %s"), esc(i.time(ctx, scheduled))),
+		fmt.Sprintf(i.tr("⚡ 最近提前确认 %s · 最近价格事件 %s", "⚡ Last early confirm %s · Last price event %s"), esc(i.time(ctx, event)), esc(sourceText)),
 	}
 	status := map[string]string{"ok": "成功", "error": "失败", "paused": "等待市场恢复", "running": "采样中", "interrupted": "已中断"}[outcome]
+	if i.english {
+		status = map[string]string{"ok": "OK", "error": "Failed", "paused": "Waiting for market recovery", "running": "Checking", "interrupted": "Interrupted"}[outcome]
+	}
 	if status != "" {
-		metaLines = append(metaLines, "🩺 最近检查 "+esc(status)+" · "+esc(i.time(ctx, at)))
+		metaLines = append(metaLines, i.tr("🩺 最近检查 ", "🩺 Last check ")+esc(status)+" · "+esc(i.time(ctx, at)))
 	}
 	if !r.CompletedAt.IsZero() {
-		doneLine := "✅ 完成时间 " + esc(i.time(ctx, r.CompletedAt))
+		doneLine := i.tr("✅ 完成时间 ", "✅ Completed ") + esc(i.time(ctx, r.CompletedAt))
 		if r.TradePrice != nil {
-			doneLine += " · 旧版成交价记录 " + esc(priceValue(r.TradePrice))
+			doneLine += i.tr(" · 旧版成交价记录 ", " · Legacy trade price ") + esc(priceValue(r.TradePrice))
 		}
 		metaLines = append(metaLines, doneLine)
 	}
 
 	text := header + "\n\n" + telegram.Quote(strings.Join(priceLines, "\n")) +
-		"\n\n" + telegram.ExpandableQuote("<b>筛选条件与执行详情</b>\n"+strings.Join(metaLines, "\n"))
+		"\n\n" + telegram.ExpandableQuote(i.tr("<b>筛选条件与执行详情</b>\n", "<b>Filters &amp; execution</b>\n")+strings.Join(metaLines, "\n"))
+	if notice != "" {
+		text = notice + "\n\n" + text
+	}
 	rows := [][]choice{
 		{ruleChoice(r, "💰 当前价格", "price"), ruleChoice(r, "📈 历史行情", "history"), ruleChoice(r, "🧪 策略回测", "backtest")},
 	}
-	if r.WatchMode() == domain.RollingLow || r.WatchMode() == domain.SmartLow {
-		rows = append(rows, []choice{edit})
-	} else {
+	if r.Lifecycle() != "completed" {
 		rows = append(rows, []choice{edit, ruleChoice(r, "✏️ 修改规则", "edit")})
 	}
 	if r.Lifecycle() == "completed" {
@@ -316,7 +368,7 @@ func (i *interaction) detail(ctx context.Context, r domain.Rule) error {
 			next = "polling"
 		}
 		rows = append(rows, []choice{ruleChoice(r, "⚡ 切换至 "+next, "execution-"+next),
-			ruleChoice(r, fmt.Sprintf("🎚 实时优先级 %d", r.Priority), "priority")})
+			ruleChoice(r, fmt.Sprintf(i.tr("🎚 实时优先级 %d", "🎚 Real-time priority %d"), r.Priority), "priority")})
 	}
 	back := i.session.DetailReturn
 	if back == "" {
@@ -330,31 +382,33 @@ func (i *interaction) history(ctx context.Context, r domain.Rule, period string)
 	durations := map[string]time.Duration{"24h": 24 * time.Hour, "7d": 7 * 24 * time.Hour, "30d": 30 * 24 * time.Hour, "90d": 90 * 24 * time.Hour}
 	span := durations[period]
 	if span == 0 {
-		return i.say("请选择 24h、7d、30d 或 90d。")
+		return i.say(i.tr("请选择 24h、7d、30d 或 90d。", "Choose 24h, 7d, 30d, or 90d."))
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	h, err := i.bot.Store.History(queryCtx, r, i.now.Add(-span))
 	if errors.Is(queryCtx.Err(), context.DeadlineExceeded) {
-		return i.say("查询超时。请缩短历史范围后再试。")
+		return i.say(i.tr("查询超时。请缩短历史范围后再试。", "Query timed out. Try a shorter range."))
 	}
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("📈 <b>挂牌价格快照</b> · <code>%s</code>\n<i>%s · %s · %s · %s</i>",
-		esc(r.Slug), sideLabel(r.Side), esc(sourceLabel(r.Source)), esc(profile(r)), esc(period))
+	text := fmt.Sprintf(i.tr("📈 <b>挂牌价格快照</b> · <code>%s</code>\n<i>%s · %s · %s · %s</i>", "📈 <b>Listing price snapshots</b> · <code>%s</code>\n<i>%s · %s · %s · %s</i>"),
+		esc(r.Slug), i.ui(sideLabel(r.Side)), esc(i.ui(sourceLabel(r.Source))), esc(profile(r)), esc(period))
 	switch h.Count {
 	case 0:
-		text += "\n\n<i>当前查询条件下没有有效采样。</i>"
+		text += i.tr("\n\n<i>当前查询条件下没有有效采样。</i>", "\n\n<i>No valid samples for this filter.</i>")
 	default:
-		change := "采样不足"
+		change := i.tr("采样不足", "Not enough samples")
 		if h.Count > 1 && h.First > 0 {
-			change = fmt.Sprintf("%+d p（%+.1f%%）", h.Last-h.First, 100*float64(h.Last-h.First)/float64(h.First))
+			change = fmt.Sprintf(i.tr("%+d p（%+.1f%%）", "%+d p (%+.1f%%)"), h.Last-h.First, 100*float64(h.Last-h.First)/float64(h.First))
 		} else if h.Count > 1 {
 			change = fmt.Sprintf("%+d p", h.Last-h.First)
 		}
-		text += fmt.Sprintf("\n\n<blockquote>💰 <b>最低 %d p</b> · <b>最高 %d p</b>\n📊 每次采样最优价：均值 <code>%.2f p</code> · 中位数 <code>%.2f p</code>\n📈 首末变化 <code>%s</code>\n🗂 有效采样 <code>%d</code> · 覆盖 %s 至 %s</blockquote>",
-			h.Min, h.Max, h.Mean, h.Median, esc(change), h.Count, esc(i.time(ctx, h.From)), esc(i.time(ctx, h.To)))
+		text += fmt.Sprintf(i.tr(
+			"\n\n<blockquote>💰 <b>最低 %d p</b> · <b>最高 %d p</b>\n📊 每次采样最优价：均值 <code>%.2f p</code> · 中位数 <code>%.2f p</code>\n📈 首末变化 <code>%s</code>\n🗂 有效采样 <code>%d</code> · 覆盖 %s 至 %s</blockquote>",
+			"\n\n<blockquote>💰 <b>Low %d p</b> · <b>High %d p</b>\n📊 Best per sample: Mean <code>%.2f p</code> · Median <code>%.2f p</code>\n📈 Period change <code>%s</code>\n🗂 Valid samples <code>%d</code> · %s to %s</blockquote>",
+		), h.Min, h.Max, h.Mean, h.Median, esc(change), h.Count, esc(i.time(ctx, h.From)), esc(i.time(ctx, h.To)))
 	}
 	i.session.Draft, i.session.Revision = r, r.Revision
 	back := ruleChoice(r, "⬅ 返回规则", "detail")
@@ -407,13 +461,23 @@ func (i *interaction) status(ctx context.Context) error {
 		[]choice{button("🔄 刷新", "cmd status"), button("🏠 主菜单", "cmd start")})
 }
 
-func latencyLine(s metrics.LatencySummary) string {
+func latencyLine(s metrics.LatencySummary, english bool) string {
 	if s.Count == 0 {
+		if english {
+			return "No samples"
+		}
 		return "暂无样本"
 	}
 	note := ""
 	if s.Count < 100 {
-		note = " · 样本较少"
+		if english {
+			note = " · Small sample"
+		} else {
+			note = " · 样本较少"
+		}
+	}
+	if english {
+		return fmt.Sprintf("P50 %s / P95 %s / P99 %s / Max %s (%d)%s", s.P50, s.P95, s.P99, s.Max, s.Count, note)
 	}
 	return fmt.Sprintf("P50 %s / P95 %s / P99 %s / Max %s（%d）%s", s.P50, s.P95, s.P99, s.Max, s.Count, note)
 }
@@ -421,32 +485,56 @@ func latencyLine(s metrics.LatencySummary) string {
 func (i *interaction) upgradeBackupTime(ctx context.Context) string {
 	path := i.bot.BackupStatusPath
 	if path == "" {
-		return "未报告"
+		return i.tr("未报告", "Not reported")
 	}
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, os.ErrNotExist) {
-		return "未报告"
+		return i.tr("未报告", "Not reported")
 	}
 	if err != nil {
-		return "不可读取"
+		return i.tr("不可读取", "Unreadable")
 	}
 	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || info.Size() > 64 {
-		return "不可读取"
+		return i.tr("不可读取", "Unreadable")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, 64))
 	if err != nil {
-		return "不可读取"
+		return i.tr("不可读取", "Unreadable")
 	}
 	at, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data)))
 	if err != nil || at.After(i.now) {
-		return "记录无效"
+		return i.tr("记录无效", "Invalid record")
 	}
 	return i.time(ctx, at)
 }
 
-func analysisLabel(kind string) string {
+func analysisLabel(kind string, english bool) string {
+	if english {
+		switch kind {
+		case "replay":
+			return "Backtest"
+		case "replay-compare":
+			return "Param comparison"
+		case "replay-chart", "chart":
+			return "History chart"
+		case "market-history", "market-chart":
+			return "Market history"
+		case "export", "market-export", "replay-export", "ledger-export":
+			return "CSV export"
+		case "screen-run", "screen-refresh", "screen-market":
+			return "Market screener"
+		case "opportunity":
+			return "Opportunity score"
+		case "ledger-view":
+			return "Trade archive"
+		case "digest":
+			return "Market digest"
+		default:
+			return "History analysis"
+		}
+	}
 	switch kind {
 	case "replay":
 		return "策略回测"
@@ -472,6 +560,10 @@ func analysisLabel(kind string) string {
 }
 
 func (b *Bot) analysisWorkLines(now time.Time) []string {
+	return b.analysisWorkLinesLocalized(now, false)
+}
+
+func (b *Bot) analysisWorkLinesLocalized(now time.Time, english bool) []string {
 	b.quoteMu.Lock()
 	defer b.quoteMu.Unlock()
 	var running, queued []string
@@ -480,9 +572,17 @@ func (b *Bot) analysisWorkLines(now time.Time) []string {
 			continue
 		}
 		if job.startedAt.IsZero() {
-			queued = append(queued, fmt.Sprintf("排队 · %s · 已等待 %s", analysisLabel(job.kind), max(now.Sub(job.queuedAt), 0).Truncate(time.Second)))
+			if english {
+				queued = append(queued, fmt.Sprintf("Queued · %s · waited %s", analysisLabel(job.kind, true), max(now.Sub(job.queuedAt), 0).Truncate(time.Second)))
+			} else {
+				queued = append(queued, fmt.Sprintf("排队 · %s · 已等待 %s", analysisLabel(job.kind, false), max(now.Sub(job.queuedAt), 0).Truncate(time.Second)))
+			}
 		} else {
-			running = append(running, fmt.Sprintf("运行 · %s · 已执行 %s", analysisLabel(job.kind), max(now.Sub(job.startedAt), 0).Truncate(time.Second)))
+			if english {
+				running = append(running, fmt.Sprintf("Running · %s · elapsed %s", analysisLabel(job.kind, true), max(now.Sub(job.startedAt), 0).Truncate(time.Second)))
+			} else {
+				running = append(running, fmt.Sprintf("运行 · %s · 已执行 %s", analysisLabel(job.kind, false), max(now.Sub(job.startedAt), 0).Truncate(time.Second)))
+			}
 		}
 	}
 	slices.Sort(queued)
@@ -497,75 +597,85 @@ func (i *interaction) operationalPage(ctx context.Context, page string) error {
 	case "perf":
 		i.preserveJob = true
 		hit, miss := m.Counter["market_cache_hit"], m.Counter["market_cache_miss"]
-		cacheLine := fmt.Sprintf("行情缓存命中 <code>%d</code> / 未命中 <code>%d</code> · 合并 <code>%d</code>", hit, miss, m.Counter["market_coalesced"])
+		cacheLine := fmt.Sprintf(i.tr("行情缓存命中 <code>%d</code> / 未命中 <code>%d</code> · 合并 <code>%d</code>", "Quote cache hits <code>%d</code> / misses <code>%d</code> · coalesced <code>%d</code>"), hit, miss, m.Counter["market_coalesced"])
 		if hit+miss > 0 {
-			cacheLine += fmt.Sprintf(" · 缓存命中率 %.1f%%", 100*float64(hit)/float64(hit+miss))
+			cacheLine += fmt.Sprintf(i.tr(" · 缓存命中率 %.1f%%", " · Hit rate %.1f%%"), 100*float64(hit)/float64(hit+miss))
 		}
-		summary := fmt.Sprintf("REST 平均 <code>%.3f</code> req/s · 全局预算 <code>%.3f</code> req/s\n%s\n启用 <code>%d</code> · 查询组 <code>%d</code> · 已到期规则 %d · 正在检查 <code>%d</code>\n基础轮询估计 <code>%.3f–%.3f</code> req/s（充分共享到独立执行）",
-			m.MarketMeanRPS, m.BudgetRPS, cacheLine, m.ActiveRules, m.QueryGroups, m.PendingRules, m.RunningChecks, m.PollingRPS, m.UnsharedRPS)
+		summary := fmt.Sprintf(i.tr(
+			"REST 平均 <code>%.3f</code> req/s · 全局预算 <code>%.3f</code> req/s\n%s\n启用 <code>%d</code> · 查询组 <code>%d</code> · 已到期规则 %d · 正在检查 <code>%d</code>\n基础轮询估计 <code>%.3f–%.3f</code> req/s（充分共享到独立执行）",
+			"REST mean <code>%.3f</code> req/s · Budget <code>%.3f</code> req/s\n%s\nActive <code>%d</code> · Query groups <code>%d</code> · Due rules %d · Checking <code>%d</code>\nEstimated polling <code>%.3f–%.3f</code> req/s (shared to unshared)",
+		), m.MarketMeanRPS, m.BudgetRPS, cacheLine, m.ActiveRules, m.QueryGroups, m.PendingRules, m.RunningChecks, m.PollingRPS, m.UnsharedRPS)
 		warn := ""
 		if m.PollingRPS > m.BudgetRPS {
-			warn = "\n\n⚠️ <i>基础需求已超过预算，可延长轮询间隔、合并查询条件或降低非必要确认负载。</i>"
+			warn = i.tr("\n\n⚠️ <i>基础需求已超过预算，可延长轮询间隔、合并查询条件或降低非必要确认负载。</i>", "\n\n⚠️ <i>Baseline demand exceeds the request budget. Increase polling intervals, align filters, or reduce confirmations.</i>")
 		} else if m.UnsharedRPS > m.BudgetRPS {
-			warn = "\n\n💡 <i>容量取决于实际能合并的请求。重试、目录和确认也会占用预算。</i>"
+			warn = i.tr("\n\n💡 <i>容量取决于实际能合并的请求。重试、目录和确认也会占用预算。</i>", "\n\n💡 <i>Headroom depends on request sharing. Retries, catalog refreshes, and confirmations also use budget.</i>")
 		}
-		latencies := "调度等待：" + esc(latencyLine(m.Latency["schedule_delay"])) +
-			"\n候选进入调度：" + esc(latencyLine(m.Latency["early_schedule"])) +
-			"\n实时确认：" + esc(latencyLine(m.Latency["early_confirm"])) +
-			"\n通知排队至发送：" + esc(latencyLine(m.Latency["notification_queue"]))
-		text = "⚡ <b>性能诊断</b> · <i>本次进程</i>\n\n<blockquote>" + summary + "</blockquote>" + warn + "\n\n<b>⏱ 延迟分布</b>\n<blockquote>" + latencies + "</blockquote>"
+		latencies := i.tr("调度等待：", "Schedule delay: ") + esc(latencyLine(m.Latency["schedule_delay"], i.english)) +
+			i.tr("\n候选进入调度：", "\nEarly schedule: ") + esc(latencyLine(m.Latency["early_schedule"], i.english)) +
+			i.tr("\n实时确认：", "\nEarly confirm: ") + esc(latencyLine(m.Latency["early_confirm"], i.english)) +
+			i.tr("\n通知排队至发送：", "\nAlert queue to send: ") + esc(latencyLine(m.Latency["notification_queue"], i.english))
+		text = i.tr("⚡ <b>性能诊断</b> · <i>本次进程</i>\n\n<blockquote>", "⚡ <b>Performance</b> · <i>Current process</i>\n\n<blockquote>") + summary + "</blockquote>" + warn + i.tr("\n\n<b>⏱ 延迟分布</b>\n<blockquote>", "\n\n<b>⏱ Latency</b>\n<blockquote>") + latencies + "</blockquote>"
 	case "storage":
 		i.preserveJob = true
 		db, err := i.bot.Store.Diagnostics(ctx)
 		if err != nil {
-			text = "🗄 <b>存储诊断</b>\n<i>存储诊断暂不可用。</i>"
+			text = i.tr("🗄 <b>存储诊断</b>\n<i>存储诊断暂不可用。</i>", "🗄 <b>Storage</b>\n<i>Storage diagnostics unavailable.</i>")
 			break
 		}
-		summary := fmt.Sprintf("SQLite <code>%d B</code> · WAL <code>%d B</code> · <code>%d</code> 页（空闲 <code>%d</code>）\n写连接累计等待 <code>%s</code> · 读连接累计等待 <code>%s</code>\n最近清理 %s\n最近 PASSIVE %s · WAL 页 <code>%d</code> / 已 checkpoint <code>%d</code> / Busy <code>%d</code>",
-			db.DatabaseBytes, db.WALBytes, db.Pages, db.FreePages, esc(db.Writer.WaitDuration.String()), esc(db.Reader.WaitDuration.String()),
+		summary := fmt.Sprintf(i.tr(
+			"SQLite <code>%d B</code> · WAL <code>%d B</code> · <code>%d</code> 页（空闲 <code>%d</code>）\n写连接累计等待 <code>%s</code> · 读连接累计等待 <code>%s</code>\n最近清理 %s\n最近 PASSIVE %s · WAL 页 <code>%d</code> / 已 checkpoint <code>%d</code> / Busy <code>%d</code>",
+			"SQLite <code>%d B</code> · WAL <code>%d B</code> · <code>%d</code> pages (free <code>%d</code>)\nWriter wait total <code>%s</code> · Reader wait total <code>%s</code>\nLast retention %s\nLast PASSIVE %s · WAL pages <code>%d</code> / checkpointed <code>%d</code> / busy <code>%d</code>",
+		), db.DatabaseBytes, db.WALBytes, db.Pages, db.FreePages, esc(db.Writer.WaitDuration.String()), esc(db.Reader.WaitDuration.String()),
 			esc(i.time(ctx, db.LastRetention)), esc(i.time(ctx, db.Checkpoint.At)), db.Checkpoint.Log, db.Checkpoint.Checkpointed, db.Checkpoint.Busy)
-		latencies := "分析查询：" + esc(latencyLine(m.Latency["sqlite_analysis_query"])) +
-			"\n事务：" + esc(latencyLine(m.Latency["sqlite_transaction"])) +
-			"\n最近确认的升级备份 " + esc(i.upgradeBackupTime(ctx))
-		text = "🗄 <b>存储诊断</b>\n\n<blockquote>" + summary + "</blockquote>\n\n<blockquote>" + latencies + "</blockquote>"
+		latencies := i.tr("分析查询：", "Analysis query: ") + esc(latencyLine(m.Latency["sqlite_analysis_query"], i.english)) +
+			i.tr("\n事务：", "\nTransaction: ") + esc(latencyLine(m.Latency["sqlite_transaction"], i.english)) +
+			i.tr("\n最近确认的升级备份 ", "\nLast verified upgrade backup ") + esc(i.upgradeBackupTime(ctx))
+		text = i.tr("🗄 <b>存储诊断</b>\n\n<blockquote>", "🗄 <b>Storage</b>\n\n<blockquote>") + summary + "</blockquote>\n\n<blockquote>" + latencies + "</blockquote>"
 	case "jobs":
 		i.preserveJob = true
-		summary := fmt.Sprintf("运行 <code>%d</code> · 等候 <code>%d</code> · 已取消 <code>%d</code> · 已超时 <code>%d</code> · 队满拒绝 <code>%d</code>",
-			m.Gauge["analytics_running"], m.Gauge["analytics_queued"], m.Counter["analytics_cancelled"], m.Counter["analytics_timed_out"], m.Counter["analytics_rejected"])
-		for _, work := range i.bot.analysisWorkLines(i.now) {
+		summary := fmt.Sprintf(i.tr(
+			"运行 <code>%d</code> · 等候 <code>%d</code> · 已取消 <code>%d</code> · 已超时 <code>%d</code> · 队满拒绝 <code>%d</code>",
+			"Running <code>%d</code> · Queued <code>%d</code> · Cancelled <code>%d</code> · Timed out <code>%d</code> · Rejected <code>%d</code>",
+		), m.Gauge["analytics_running"], m.Gauge["analytics_queued"], m.Counter["analytics_cancelled"], m.Counter["analytics_timed_out"], m.Counter["analytics_rejected"])
+		for _, work := range i.bot.analysisWorkLinesLocalized(i.now, i.english) {
 			summary += "\n• " + esc(work)
 		}
-		latencies := "分析任务：" + esc(latencyLine(m.Latency["analytics_job"])) +
-			"\n回放：" + esc(latencyLine(m.Latency["replay"])) +
-			"\n筛选：" + esc(latencyLine(m.Latency["screener"])) +
-			"\n图表：" + esc(latencyLine(m.Latency["chart"])) +
-			"\n账本重建：" + esc(latencyLine(m.Latency["ledger_rebuild"]))
-		text = "🧮 <b>分析任务</b>\n\n<blockquote>" + summary + "</blockquote>\n\n<b>⏱ 耗时分布</b>\n<blockquote>" + latencies + "</blockquote>"
+		latencies := i.tr("分析任务：", "Analysis job: ") + esc(latencyLine(m.Latency["analytics_job"], i.english)) +
+			i.tr("\n回放：", "\nReplay: ") + esc(latencyLine(m.Latency["replay"], i.english)) +
+			i.tr("\n筛选：", "\nScreener: ") + esc(latencyLine(m.Latency["screener"], i.english)) +
+			i.tr("\n图表：", "\nChart: ") + esc(latencyLine(m.Latency["chart"], i.english)) +
+			i.tr("\n账本重建：", "\nLedger rebuild: ") + esc(latencyLine(m.Latency["ledger_rebuild"], i.english))
+		text = i.tr("🧮 <b>分析任务</b>\n\n<blockquote>", "🧮 <b>Analysis jobs</b>\n\n<blockquote>") + summary + i.tr("</blockquote>\n\n<b>⏱ 耗时分布</b>\n<blockquote>", "</blockquote>\n\n<b>⏱ Duration</b>\n<blockquote>") + latencies + "</blockquote>"
 		actions = []choice{button("🛑 取消本会话任务", "ops cancel")}
 	case "cancel":
-		text = "🛑 <b>已请求取消本会话的分析任务。</b>"
+		text = i.tr("🛑 <b>已请求取消本会话的分析任务。</b>", "🛑 <b>Requested cancellation of this chat's analysis job.</b>")
 	case "errors":
 		i.preserveJob = true
 		health := i.bot.Market.Health()
 		marketStatus := health.Error
 		if marketStatus == "" {
-			marketStatus = "正常"
+			marketStatus = i.tr("正常", "OK")
 		}
 		rt := i.bot.Realtime
-		summary := fmt.Sprintf("Market %s · 剩余暂停 <code>%s</code>\n403 / 429 / 5xx：%d / %d / %d\nSQLite Busy / Locked：<code>%d / %d</code>\nTelegram 失败尝试 %d · 重试 %d · Callback 错误 %d",
-			esc(marketStatus), esc(i.bot.Market.PauseRemaining().Round(time.Second).String()), m.Counter["market_403"], m.Counter["market_429"],
+		summary := fmt.Sprintf(i.tr(
+			"Market %s · 剩余暂停 <code>%s</code>\n403 / 429 / 5xx：%d / %d / %d\nSQLite Busy / Locked：<code>%d / %d</code>\nTelegram 失败尝试 %d · 重试 %d · Callback 错误 %d",
+			"Market %s · Pause remaining <code>%s</code>\n403 / 429 / 5xx: %d / %d / %d\nSQLite Busy / Locked: <code>%d / %d</code>\nTelegram failed %d · Retries %d · Callback errors %d",
+		), esc(marketStatus), esc(i.bot.Market.PauseRemaining().Round(time.Second).String()), m.Counter["market_403"], m.Counter["market_429"],
 			m.Counter["market_5xx"], m.Counter["sqlite_busy"], m.Counter["sqlite_locked"], m.Counter["notification_failure"],
 			m.Counter["notification_retries"], m.Counter["callback_errors"])
-		text = "⚠️ <b>最近异常</b> · <i>本次进程</i>\n\n<blockquote>" + summary + "</blockquote>"
+		text = i.tr("⚠️ <b>最近异常</b> · <i>本次进程</i>\n\n<blockquote>", "⚠️ <b>Recent errors</b> · <i>Current process</i>\n\n<blockquote>") + summary + "</blockquote>"
 		if rt != nil {
 			wsStatus := rt.Socket.Status()
 			wsErr := wsStatus.Error
 			if wsErr == "" {
-				wsErr = "无"
+				wsErr = i.tr("无", "None")
 			}
 			c := rt.Stats()
-			text += fmt.Sprintf("\n\n<b>⚡ 实时通道</b>\n<blockquote>状态 <code>%s</code> · 重连 <code>%d</code> · 最近异常 %s\n接收 <code>%d</code> · 匹配 <code>%d</code> · 去重 <code>%d</code> · 等候 <code>%d</code> · 过期 <code>%d</code> · 丢弃 <code>%d</code></blockquote>",
-				esc(string(wsStatus.State)), wsStatus.Reconnects, esc(wsErr), wsStatus.Received, c.Matched, c.Duplicate, c.QueueDepth, c.Expired, c.Dropped)
+			text += fmt.Sprintf(i.tr(
+				"\n\n<b>⚡ 实时通道</b>\n<blockquote>状态 <code>%s</code> · 重连 <code>%d</code> · 最近异常 %s\n接收 <code>%d</code> · 匹配 <code>%d</code> · 去重 <code>%d</code> · 等候 <code>%d</code> · 过期 <code>%d</code> · 丢弃 <code>%d</code></blockquote>",
+				"\n\n<b>⚡ Real-time channel</b>\n<blockquote>State <code>%s</code> · Reconnects <code>%d</code> · Last error %s\nReceived <code>%d</code> · Matched <code>%d</code> · Duplicate <code>%d</code> · Queued <code>%d</code> · Expired <code>%d</code> · Dropped <code>%d</code></blockquote>",
+			), esc(string(wsStatus.State)), wsStatus.Reconnects, esc(wsErr), wsStatus.Received, c.Matched, c.Duplicate, c.QueueDepth, c.Expired, c.Dropped)
 		}
 	default:
 		return i.status(ctx)
@@ -592,11 +702,11 @@ func (i *interaction) settings(ctx context.Context, args []string) error {
 			case i.bot.Refresh <- struct{}{}:
 			default:
 			}
-			return i.say("目录刷新已请求。刷新成功前继续使用现有目录。")
+			return i.say(i.tr("目录刷新已请求。刷新成功前继续使用现有目录。", "Catalog refresh requested. Existing catalog remains in use until refresh succeeds."))
 		}
-		return i.say("已请求过刷新，请等一分钟再试。")
+		return i.say(i.tr("已请求过刷新，请等一分钟再试。", "Refresh already requested. Wait one minute before trying again."))
 	} else if len(args) > 0 {
-		return i.say("用法 /settings [locale zh-hans|en | refresh]")
+		return i.say(i.tr("用法 /settings [locale zh-hans|en | refresh]", "Usage: /settings [locale zh-hans|en | refresh]"))
 	}
 	return i.preferenceView(ctx, "")
 }

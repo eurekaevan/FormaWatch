@@ -20,7 +20,7 @@ import (
 )
 
 var (
-	version = "0.8.0"
+	version = "0.8.5"
 	commit  = "unknown"
 	date    = "unknown"
 )
@@ -60,9 +60,11 @@ func execute(args []string) int {
 	flags.SetOutput(os.Stderr)
 	flags.Usage = func() { usage(os.Stderr); flags.PrintDefaults() }
 	path := flags.String("config", "formawatch.toml", "TOML configuration file")
-	dry := flags.Bool("dry-run", false, "preview results without sending Telegram messages")
-	var sendTest, telegramOnly, asJSON, databasePath bool
+	var dry, sendTest, telegramOnly, asJSON, databasePath bool
 	var marker string
+	if command == "run" || command == "check" || command == "doctor" {
+		flags.BoolVar(&dry, "dry-run", false, "preview results without sending Telegram messages")
+	}
 	if command == "run" {
 		flags.StringVar(&marker, "maintenance-marker", "", "wait for removal of this file before scheduling or contacting external services")
 	}
@@ -91,11 +93,11 @@ func execute(args []string) int {
 		fmt.Fprintln(os.Stderr, "configuration:", err)
 		return 2
 	}
-	if telegramOnly && (sendTest || *dry || !cfg.Telegram.Enabled) {
+	if telegramOnly && (sendTest || dry || !cfg.Telegram.Enabled) {
 		fmt.Fprintln(os.Stderr, "--telegram-only requires Telegram enabled and cannot send messages or run dry")
 		return 2
 	}
-	if sendTest && (*dry || !cfg.Telegram.Enabled) {
+	if sendTest && (dry || !cfg.Telegram.Enabled) {
 		fmt.Fprintln(os.Stderr, "--telegram-test requires Telegram enabled and dry-run off")
 		return 2
 	}
@@ -128,7 +130,7 @@ func execute(args []string) int {
 	log := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: *dry, MaintenanceMarker: marker}
+	service := app.Service{Config: cfg, Rules: rules, Log: log, Version: version, DryRun: dry, MaintenanceMarker: marker}
 	switch command {
 	case "doctor":
 		if telegramOnly {
@@ -178,10 +180,8 @@ func preflight(ctx context.Context, cfg config.Config) error {
 		return err
 	}
 	for _, rule := range rules {
-		if rule.WatchMode().Intelligent() {
-			if err := cfg.ValidateRule(rule); err != nil {
-				return fmt.Errorf("existing rule %s: %w", rule.ID, err)
-			}
+		if err := cfg.ValidateRule(rule); err != nil {
+			return fmt.Errorf("existing rule %s: %w", rule.ID, err)
 		}
 	}
 	fmt.Printf("database_path=%s\nschema=%d\ntarget_schema=%d\ntelegram_enabled=%t\n", path, current, target, cfg.Telegram.Enabled)
@@ -190,6 +190,11 @@ func preflight(ctx context.Context, cfg config.Config) error {
 
 func databaseCommand(command string, args []string) int {
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
+	flags.SetOutput(os.Stderr)
+	flags.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: formawatch %s [options]\n", command)
+		flags.PrintDefaults()
+	}
 	path := flags.String("database", "", "absolute database path")
 	var output string
 	if command == "db-backup" {
@@ -201,6 +206,10 @@ func databaseCommand(command string, args []string) int {
 		if err == nil {
 			flags.Usage()
 		}
+		return 2
+	}
+	if *path == "" || (command == "db-backup" && output == "") {
+		flags.Usage()
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

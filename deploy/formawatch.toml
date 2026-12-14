@@ -1,5 +1,5 @@
 [market]
-order_source = "top"
+order_source = "all"
 
 [database]
 path = "/var/lib/formawatch/formawatch.db"

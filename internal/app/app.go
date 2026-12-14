@@ -94,10 +94,8 @@ func (s Service) Run(ctx context.Context, once bool) error {
 		return fmt.Errorf("read monitoring rules: %w", err)
 	}
 	for _, rule := range rules {
-		if rule.WatchMode().Intelligent() {
-			if err := s.Config.ValidateRule(rule); err != nil {
-				return fmt.Errorf("existing rule %s: %w", rule.ID, err)
-			}
+		if err := s.Config.ValidateRule(rule); err != nil {
+			return fmt.Errorf("existing rule %s: %w", rule.ID, err)
 		}
 	}
 	marketClient := market.New(config.MarketURL, s.Version, s.Config.HTTP, s.Config.Market, client)

@@ -105,7 +105,7 @@ type Query struct {
 
 func (r Rule) Query() Query {
 	q := Query{r.Slug, r.Source, r.Platform, r.Language, r.Crossplay, -1}
-	if r.WatchMode() == NewLow {
+	if r.WatchMode() == NewLow || r.WatchMode().Intelligent() {
 		q.Source = "all"
 	}
 	if q.Source == "top" && r.Rank != nil {

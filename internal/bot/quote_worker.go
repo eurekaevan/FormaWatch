@@ -170,7 +170,7 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 		if r := recover(); r != nil {
 			metrics.Inc(task.ctx, metrics.JobPanics)
 			b.Log.Error("quote_worker_panic", "panic_type", fmt.Sprintf("%T", r))
-			task.notice = "处理请求时发生异常，请稍后重试。"
+			task.notice = task.page.tr("处理请求时发生异常，请稍后重试。", "An error occurred while processing the request. Please try again.")
 			select {
 			case results <- task:
 			case <-ctx.Done():
@@ -198,7 +198,7 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 	if err != nil {
 		if task.ctx.Err() == nil {
 			b.Log.Warn("quote_current_check_failed", "error", err)
-			task.notice = "读取状态失败，请稍后重试。"
+			task.notice = task.page.tr("读取状态失败，请稍后重试。", "Failed to read state. Please try again.")
 			select {
 			case results <- task:
 			case <-ctx.Done():
@@ -219,7 +219,7 @@ func (b *Bot) runQuoteTask(ctx context.Context, task quoteTask, results chan<- q
 			switch {
 			case err != nil && task.ctx.Err() == nil:
 				b.Log.Warn("analysis_attachment_current_check_failed", "error", err)
-				task.notice = "读取状态失败，附件未发送。"
+				task.notice = task.page.tr("读取状态失败，附件未发送。", "Failed to read state; attachment was not sent.")
 			case current:
 				task.page.sendAnalysisMedia(task.ctx)
 			}

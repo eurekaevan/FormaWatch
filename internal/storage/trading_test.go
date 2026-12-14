@@ -559,6 +559,75 @@ func TestDigestScheduleRevisionReplacesOnlyUnattemptedDelivery(t *testing.T) {
 	}
 }
 
+func TestLastDigestDeliveryFiltersSupersededAndQueued(t *testing.T) {
+	ctx := t.Context()
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "last-digest.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	key := BotKey{Bot: "bot", User: 42, Chat: 42}
+	now := time.Date(2026, 12, 10, 19, 0, 0, 0, time.UTC)
+	if d, ok, err := s.LastDigestDelivery(ctx, key, false); err != nil || ok {
+		t.Fatalf("empty = (%+v, %v, %v)", d, ok, err)
+	}
+	p := DigestPreference{Cadence: "daily", Zone: "UTC", Minute: 19 * 60, Pool: "favorite", Enabled: true}
+	if _, err := s.CommitUpdate(ctx, key.Bot, 1, BotAction{Key: key, Digest: &p}, now); err != nil {
+		t.Fatal(err)
+	}
+	p, err = s.DigestPreference(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Period 1: sent.
+	if err := s.QueueDigest(ctx, key, p, "daily/2026-12-10", "day1", now); err != nil {
+		t.Fatal(err)
+	}
+	n, err := s.ClaimDigest(ctx, key.Bot, "dest", now)
+	if err != nil || n.ID == 0 {
+		t.Fatal(n, err)
+	}
+	sentAt := now.Add(time.Minute)
+	if err := s.Complete(ctx, n, "dest", "sent", 101, "", time.Time{}, time.Time{}, sentAt); err != nil {
+		t.Fatal(err)
+	}
+	// Period 2: queued.
+	day2 := now.Add(24 * time.Hour)
+	if err := s.QueueDigest(ctx, key, p, "daily/2026-12-11", "day2", day2); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok, err := s.LastDigestDelivery(ctx, key, false); err != nil || !ok || d.State != "queued" || d.Period != "daily/2026-12-11" {
+		t.Fatalf("queued = (%+v, %v, %v)", d, ok, err)
+	}
+	// When excluding queued (during reschedule), fall back to the previous sent delivery.
+	if d, ok, err := s.LastDigestDelivery(ctx, key, true); err != nil || !ok || d.State != "sent" || d.Period != "daily/2026-12-10" {
+		t.Fatalf("excludeQueued = (%+v, %v, %v)", d, ok, err)
+	}
+	// Changing schedule cancels queued period 2; LastDigestDelivery ignores the superseded cancellation.
+	p.Minute = 20 * 60
+	if _, err := s.CommitUpdate(ctx, key.Bot, 2, BotAction{Key: key, Digest: &p}, day2.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok, err := s.LastDigestDelivery(ctx, key, false); err != nil || !ok || d.State != "sent" || d.Period != "daily/2026-12-10" {
+		t.Fatalf("after schedule change = (%+v, %v, %v)", d, ok, err)
+	}
+	// Period 3: expires while queued; expired cancellation IS reported.
+	p, err = s.DigestPreference(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day3 := day2.Add(24 * time.Hour)
+	if err := s.QueueDigest(ctx, key, p, "daily/2026-12-12", "day3", day3); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ClaimDigest(ctx, key.Bot, "dest", day3.Add(3*time.Hour)); err != nil || n.ID != 0 {
+		t.Fatal(n, err)
+	}
+	if d, ok, err := s.LastDigestDelivery(ctx, key, false); err != nil || !ok || d.State != "cancelled" || d.Error != "expired" || d.Period != "daily/2026-12-12" {
+		t.Fatalf("expired = (%+v, %v, %v)", d, ok, err)
+	}
+}
+
 func TestTradePageAndPositionRespectUserTimeAndCorrections(t *testing.T) {
 	ctx := t.Context()
 	s, err := Open(ctx, filepath.Join(t.TempDir(), "journal.db"))

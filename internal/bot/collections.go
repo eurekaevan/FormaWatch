@@ -25,14 +25,14 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 			return err
 		}
 		i.collections = append(i.collections, storage.CollectionChange{Kind: "favorite", Entry: key, Body: string(body), Remove: has})
-		notice := "已收藏此交易变体。"
+		notice := i.tr("已收藏此交易变体。", "Variant added to favorites.")
 		if has {
-			notice = "已取消收藏。"
+			notice = i.tr("已取消收藏。", "Removed from favorites.")
 		}
 		i.keepPage = true
 		if i.loading {
 			i.result.Toast = notice
-			notice = "正在获取挂牌价…"
+			notice = i.tr("正在获取挂牌价…", "Fetching prices…")
 		}
 		return i.itemPage(ctx, notice)
 	case "collection":
@@ -43,7 +43,7 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		group, n, _ := strings.Cut(arg, " ")
 		index, ok := parseInt(n)
 		if !ok || index < 0 || index >= len(i.session.Collection) {
-			return i.say("记录已经失效。")
+			return i.say(i.tr("记录已经失效。", "Entry expired."))
 		}
 		entry := i.session.Collection[index]
 		if kind == "collection-remove" {
@@ -57,7 +57,7 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		var saved domain.Rule
 		if err := json.Unmarshal([]byte(entry.Body), &saved); err != nil {
 			i.bot.Log.Warn("telegram_corrupt_collection_entry", "group", group, "entry", entry.Entry, "error", err)
-			return i.say("记录已损坏，无法打开。")
+			return i.say(i.tr("记录已损坏，无法打开。", "Entry is corrupted and cannot be opened."))
 		}
 		item, err := i.item(ctx, saved.Slug)
 		if err != nil {
@@ -78,12 +78,12 @@ func (i *interaction) collectionAction(ctx context.Context, kind, arg string) er
 		i.session.ItemFilters, i.session.RuleReturn = nil, ""
 		return i.nextAttribute(ctx, item)
 	case "clear-search":
-		return i.view("🗑 <b>清除最近搜索和访问记录？</b>", "clear-search", []choice{button("✅ 确认清除", "clear-search-confirm"), button("⬅ 返回", "collection search 0")})
+		return i.view(i.tr("🗑 <b>清除最近搜索和访问记录？</b>", "🗑 <b>Clear recent searches and viewed items?</b>"), "clear-search", []choice{button("✅ 确认清除", "clear-search-confirm"), button("⬅ 返回", "collection search 0")})
 	case "clear-search-confirm":
 		for _, group := range []string{"search", "visit"} {
 			i.collections = append(i.collections, storage.CollectionChange{Kind: group, Clear: true})
 		}
-		return i.view("✅ <b>已清除最近搜索和访问记录。</b>", "collection", []choice{button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
+		return i.view(i.tr("✅ <b>已清除最近搜索和访问记录。</b>", "✅ <b>Cleared recent searches and viewed items.</b>"), "collection", []choice{button("🔍 搜索商品", "cmd search"), button("🏠 主菜单", "cmd start")})
 	}
 	return nil
 }
@@ -139,7 +139,7 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 			if item.ID != "" {
 				label = displayName(item, i.locale(ctx))
 			}
-			if a := attributes(r); a != "" {
+			if a := i.attributes(r); a != "" {
 				label += " · " + a
 			}
 		}
@@ -159,7 +159,15 @@ func (i *interaction) collectionPage(ctx context.Context, group string, page int
 		}
 		for n, entry := range validEntries {
 			if count := rules[entry.Entry]; count > 0 {
-				rows[n][0].label = fmt.Sprintf("%d 条监控 · %s", count, rows[n][0].label)
+				if i.english {
+					unit := "watches"
+					if count == 1 {
+						unit = "watch"
+					}
+					rows[n][0].label = fmt.Sprintf("%d %s · %s", count, unit, rows[n][0].label)
+				} else {
+					rows[n][0].label = fmt.Sprintf("%d 条监控 · %s", count, rows[n][0].label)
+				}
 			}
 		}
 	}

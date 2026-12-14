@@ -491,7 +491,7 @@ func (b *Bot) processUpdate(ctx context.Context, u telegram.Update) (result erro
 			}
 			b.registerQuote(action.Key, job)
 			if !b.enqueueQuote(*quote) {
-				err = b.finishQuote(ctx, *quote, "分析队列已满，请稍后重试。")
+				err = b.finishQuote(ctx, *quote, quote.page.tr("分析队列已满，请稍后重试。", "Analysis queue is full. Please try again later."))
 			}
 		}
 	}
@@ -523,16 +523,194 @@ func (b *Bot) NotificationText(ctx context.Context, chat int64, text string) str
 		return text
 	}
 	key := storage.BotKey{Bot: b.Out.BotID(), User: chat, Chat: chat}
-	return (&interaction{bot: b, key: key}).localizedNotice(ctx, text)
+	i := interaction{bot: b, key: key}
+	i.english = i.locale(ctx) == "en"
+	return i.localizedNotice(ctx, text)
+}
+
+var (
+	noticePriceReplacer = strings.NewReplacer(
+		"本轮最低挂牌价：", "Lowest ask: ",
+		"当前挂牌价：", "Current price: ",
+		"挂牌价：", "Price: ",
+		"</b> / 笔（目标 ", "</b> (Target ",
+		"</b> / 笔（", "</b> (",
+		"</b> / 笔", "</b>",
+		" 件）", "/trade)",
+		"）", ")",
+	)
+	noticeDropReplacer = strings.NewReplacer(
+		"<b>本次跌幅</b>：", "<b>This drop</b>: ",
+		"<b>累计跌幅</b>：", "<b>Total drop</b>: ",
+		"（", " (",
+		"）", ")",
+	)
+	noticeMetaReplacer = strings.NewReplacer(
+		"<b>价格基准</b>：此前观测最低 ", "<b>Baseline</b>: Previous low ",
+		" · 初始监控 ", " · Initial ",
+		"<b>此前基准</b>：", "<b>Previous baseline</b>: ",
+		"<b>历史分布</b>：历史中位数 ", "<b>History</b>: Median ",
+		" · 低于中位数 ", " · Below median ",
+		"<b>触发分位 ", "<b>Trigger percentile ",
+		"</b>：", "</b>: ",
+		"<b>样本覆盖</b>：", "<b>Coverage</b>: ",
+		" 天 · 有效样本 ", "d · Valid samples ",
+		" · 时间覆盖 ", " · Time coverage ",
+		"<b>Mod Rank</b>：", "<b>Mod Rank</b>: ",
+		"<b>Rank</b>：", "<b>Rank</b>: ",
+	)
+	noticeReasons = map[string]string{
+		"高于此前记录的最高买价": "Above previous record high bid",
+		"严格低于窗口内最低卖价": "Strictly below window lowest ask",
+		"首次进入异常低价区间": "Entered abnormal discount zone",
+		"异常区间内进一步降价": "Further price drop in discount zone",
+	}
+	noticeStatuses = [][2]string{
+		{"（游戏内在线）", " (In game)"},
+		{"（网站在线）", " (Online)"},
+		{"（离线）", " (Offline)"},
+	}
+)
+
+func localizeNoticeLineEnglish(line string, zone *time.Location) string {
+	if strings.HasPrefix(line, "<code>/w ") || strings.HasPrefix(line, "🔗 <a href=") {
+		return line
+	}
+	switch line {
+	case "⚠️ <b>FormaWatch · 市场访问受限（HTTP 403）</b>":
+		return "⚠️ <b>FormaWatch · Market access limited (HTTP 403)</b>"
+	case "<blockquote>Warframe Market API 返回 HTTP 403，已自动暂停请求。":
+		return "<blockquote>Warframe Market API returned HTTP 403; requests are paused automatically."
+	case "⚡ <b>实时发现</b> · <i>发现来源：实时新订单 · 确认来源：REST 市场快照</i>":
+		return "⚡ <b>Real-time match</b> · <i>Detected: live order · Confirmed: REST market snapshot</i>"
+	case "<i>⚡ 触发来源：实时事件触发检查 · 确认来源：REST 市场快照</i>":
+		return "<i>⚡ Trigger: real-time event check · Confirmed: REST market snapshot</i>"
+	case "<i>🔄 触发来源：实时连接恢复校准 · 确认来源：REST 市场快照</i>":
+		return "<i>🔄 Trigger: reconnect sync · Confirmed: REST market snapshot</i>"
+	}
+	if _, rest, ok := strings.Cut(line, "试探恢复时间</b>：<code>"); ok {
+		if stamp, _, closed := strings.Cut(rest, "</code>"); closed {
+			if at, err := time.Parse(time.RFC3339, stamp); err == nil {
+				return "🕒 <b>Probe resume</b>: low-rate probes resume after <code>" + at.In(zone).Format("2006-01-02 15:04:05 MST") + "</code>.</blockquote>"
+			}
+		}
+		return line
+	}
+	if body, ok := strings.CutPrefix(line, "🔔 <b>"); ok {
+		if item, matched := strings.CutSuffix(body, " · 卖单达标</b>"); matched {
+			return "🔔 <b>" + item + " · Ask target met</b>"
+		}
+		if item, matched := strings.CutSuffix(body, " · 买单达标</b>"); matched {
+			return "🔔 <b>" + item + " · Bid target met</b>"
+		}
+		return line
+	}
+	if body, ok := strings.CutPrefix(line, "📉 <b>新低价 · "); ok {
+		body = strings.TrimPrefix(body, "简体中文名称暂无 / ")
+		return "📉 <b>New low · " + body
+	}
+	for _, h := range [][2]string{
+		{"📈 <b>历史新高 · ", "📈 <b>New high · "},
+		{"📉 <b>滚动低价 · ", "📉 <b>Rolling low · "},
+		{"🎯 <b>智能低价 · ", "🎯 <b>Smart low · "},
+	} {
+		if body, ok := strings.CutPrefix(line, h[0]); ok {
+			return h[1] + body
+		}
+	}
+	if strings.HasPrefix(line, "💰 <b>") {
+		return noticePriceReplacer.Replace(line)
+	}
+	if strings.HasPrefix(line, "📊 <b>本次跌幅</b>：") {
+		return noticeDropReplacer.Replace(line)
+	}
+	if body, ok := strings.CutPrefix(line, "💡 <i>"); ok {
+		if reason, closed := strings.CutSuffix(body, "</i>"); closed {
+			if en, found := noticeReasons[reason]; found {
+				return "💡 <i>" + en + "</i>"
+			}
+		}
+		return line
+	}
+	for _, actor := range [][2]string{
+		{"👤 <b>玩家</b>：", "👤 <b>Player</b>: "},
+		{"👤 <b>卖家</b>：", "👤 <b>Seller</b>: "},
+	} {
+		rest, ok := strings.CutPrefix(line, actor[0])
+		if !ok {
+			continue
+		}
+		var playerPart, stockPrefix, stockRest string
+		if left, right, split := strings.Cut(rest, " · 📦 <b>库存</b>："); split {
+			playerPart, stockPrefix, stockRest = left, " · 📦 <b>Stock</b>: ", right
+		} else if left, right, split := strings.Cut(rest, "· 可见库存 <code>"); split {
+			playerPart, stockPrefix, stockRest = left, " · Visible stock <code>", right
+		} else {
+			return line
+		}
+		for _, st := range noticeStatuses {
+			if prefix, matched := strings.CutSuffix(playerPart, st[0]); matched {
+				playerPart = prefix + st[1]
+				break
+			}
+		}
+		if qty, tail, ok := strings.Cut(stockRest, "（每笔 "); ok {
+			if unit, restTail, closed := strings.Cut(tail, " 件）"); closed {
+				stockRest = qty + " (" + unit + "/trade)" + restTail
+			}
+		}
+		return actor[1] + playerPart + stockPrefix + stockRest
+	}
+	if line == "<blockquote expandable>挂牌详情" {
+		return "<blockquote expandable>Listing details"
+	}
+	for _, marker := range []string{"采集时间</b>：", "采集时间："} {
+		prefix, rest, ok := strings.Cut(line, marker)
+		if !ok {
+			continue
+		}
+		trimmed := strings.TrimSpace(rest)
+		suffix := ""
+		if cut, hadQuote := strings.CutSuffix(trimmed, "</blockquote>"); hadQuote {
+			trimmed = strings.TrimSpace(cut)
+			suffix = "</blockquote>"
+		}
+		formatted := trimmed
+		if at, err := time.Parse(time.RFC3339, trimmed); err == nil {
+			formatted = at.In(zone).Format("2006-01-02 15:04:05 MST")
+		}
+		enMarker := "Collected: "
+		if strings.HasSuffix(marker, "</b>：") {
+			enMarker = "Collected</b>: "
+		}
+		return prefix + enMarker + formatted + suffix
+	}
+	if strings.HasPrefix(line, "<blockquote expandable>📌 <b>价格基准</b>：") ||
+		strings.HasPrefix(line, "<blockquote expandable>📊 <b>此前基准</b>：") ||
+		strings.HasPrefix(line, "📈 <b>历史分布</b>：") ||
+		strings.HasPrefix(line, "🎚 <b>触发分位 ") ||
+		strings.HasPrefix(line, "🗂 <b>样本覆盖</b>：") ||
+		strings.HasPrefix(line, "⭐ <b>Mod Rank</b>：") ||
+		strings.HasPrefix(line, "⭐ <b>Rank</b>：") {
+		return noticeMetaReplacer.Replace(line)
+	}
+	return line
 }
 
 func (i *interaction) localizedNotice(ctx context.Context, text string) string {
 	lines := strings.Split(text, "\n")
+	zone := i.location(ctx)
+	if i.english {
+		for n, line := range lines {
+			lines[n] = localizeNoticeLineEnglish(line, zone)
+		}
+		return strings.Join(lines, "\n")
+	}
 	for n, line := range lines {
 		if prefix, rest, ok := strings.Cut(line, "试探恢复时间</b>：<code>"); ok {
 			stamp, tail, closed := strings.Cut(rest, "</code>")
 			if at, err := time.Parse(time.RFC3339, stamp); closed && err == nil {
-				lines[n] = prefix + "试探恢复时间</b>：<code>" + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST") + "</code>" + tail
+				lines[n] = prefix + "试探恢复时间</b>：<code>" + at.In(zone).Format("2006-01-02 15:04:05 MST") + "</code>" + tail
 			}
 			continue
 		}
@@ -548,7 +726,7 @@ func (i *interaction) localizedNotice(ctx context.Context, text string) string {
 				suffix = "</blockquote>"
 			}
 			if at, err := time.Parse(time.RFC3339, trimmed); err == nil {
-				lines[n] = prefix + marker + at.In(i.location(ctx)).Format("2006-01-02 15:04:05 MST") + suffix
+				lines[n] = prefix + marker + at.In(zone).Format("2006-01-02 15:04:05 MST") + suffix
 			}
 			break
 		}
@@ -616,7 +794,15 @@ func utf16Len(text string) int { return telegram.UTF16Len(text) }
 
 // fitMessage caps outgoing HTML text within Telegram's 4096 UTF-16 code unit limit.
 func fitMessage(text string) string {
-	return telegram.FitHTML(text, 4096, "\n…（内容过长已截断）")
+	return fitMessageLocalized(text, false)
+}
+
+func fitMessageLocalized(text string, english bool) string {
+	suffix := "\n…（内容过长已截断）"
+	if english {
+		suffix = "\n… (truncated)"
+	}
+	return telegram.FitHTML(text, 4096, suffix)
 }
 
 func esc(s string) string { return telegram.Escape(s) }

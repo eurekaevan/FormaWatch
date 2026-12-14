@@ -182,7 +182,7 @@ func marketRank(rows []marketSummary, window statisticsWindow, now time.Time, so
 	return ranked
 }
 
-func marketCoverage(rows []marketSummary, window statisticsWindow, now time.Time) string {
+func marketCoverage(rows []marketSummary, window statisticsWindow, now time.Time, english bool) string {
 	var missing, stale, sparse int
 	for _, row := range rows {
 		switch {
@@ -194,19 +194,34 @@ func marketCoverage(rows []marketSummary, window statisticsWindow, now time.Time
 			sparse++
 		}
 	}
+	if english {
+		return fmt.Sprintf("Fresh & covered %d/%d · Missing %d · Stale %d · Low coverage %d",
+			len(rows)-missing-stale-sparse, len(rows), missing, stale, sparse)
+	}
 	return fmt.Sprintf("新鲜且覆盖达标 %d/%d · 缺数据 %d · 缓存过期 %d · 关单覆盖不足 %d",
 		len(rows)-missing-stale-sparse, len(rows), missing, stale, sparse)
 }
 
-func (r marketSummary) line(window statisticsWindow, zone *time.Location) string {
-	variant := statisticsVariantLabel(r.variant)
+func (r marketSummary) line(window statisticsWindow, zone *time.Location, english bool) string {
+	variant := statisticsVariantTitle(r.variant, english)
 	marketScope := strings.ToUpper(r.rule.Platform)
 	if r.rule.Crossplay {
-		marketScope += " 跨平台"
+		if english {
+			marketScope += " crossplay"
+		} else {
+			marketScope += " 跨平台"
+		}
 	}
 	change := "涨跌未知"
+	if english {
+		change = "N/A"
+	}
 	if r.change != nil {
 		change = fmt.Sprintf("%+.1f%%", 100**r.change)
+	}
+	if english {
+		return fmt.Sprintf("<b>%s</b> · %s · %s\n<code>%s</code> · Closed vol <code>%d</code> · Ref price <code>%.2f p</code>\nCoverage %d/%d buckets · Latest %s",
+			esc(r.rule.Slug), esc(marketScope), esc(variant), change, r.volume, r.price, r.current, window.count, r.latest.In(zone).Format("01-02 15:04 MST"))
 	}
 	return fmt.Sprintf("<b>%s</b> · %s · %s\n<code>%s</code> · 关单量 <code>%d</code> · 关单参考价 <code>%.2f p</code>\n覆盖 %d/%d 桶 · 最新 %s",
 		esc(r.rule.Slug), esc(marketScope), esc(variant), change, r.volume, r.price, r.current, window.count, r.latest.In(zone).Format("01-02 15:04 MST"))

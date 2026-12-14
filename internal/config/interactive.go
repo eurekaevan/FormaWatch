@@ -27,7 +27,7 @@ type Telegram struct {
 
 func telegramDefaults() Telegram {
 	return Telegram{PollTimeout: Duration{30 * time.Second}, ConversationTTL: Duration{10 * time.Minute},
-		DefaultLocale: "zh-hans", CatalogInterval: Duration{24 * time.Hour}, QueryTTL: Duration{15 * time.Second},
+		DefaultTimezone: "UTC", DefaultLocale: "zh-hans", CatalogInterval: Duration{24 * time.Hour}, QueryTTL: Duration{15 * time.Second},
 		SearchPageSize: 6, WatchPageSize: 6, MaxRules: 256, CommandRate: 1}
 }
 
@@ -61,6 +61,11 @@ func (t Telegram) validate() error {
 		if id <= 0 || id >= 1<<52 {
 			return errors.New("Telegram allowlists require positive private numeric IDs with at most 52 bits")
 		}
+	}
+	if t.Interactive && len(t.AllowedChatIDs) > 0 && !slices.ContainsFunc(t.AllowedUserIDs, func(id int64) bool {
+		return slices.Contains(t.AllowedChatIDs, id)
+	}) {
+		return errors.New("telegram.allowed_chat_ids must share at least one private ID with telegram.allowed_user_ids")
 	}
 	return nil
 }
